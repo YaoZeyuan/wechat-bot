@@ -8,6 +8,6 @@
 
 因此，希望能参考AI Coding / AI Code Review过程，实现 AI 对群聊内容的感知，完成审判和自由对话功能。
 
-同时，为验证跨语言开发能力，因此希望使用[Spring AI Alibaba框架](https://java2ai.com/)，基于Kotlin语言实现该agent。最好可以将后台重新实现为Spring Agent + MVC数据库形式，如果不合适(例如确实无法通过Java和Android设备通信)，那只实现Agent，对当前Python后台服务提供接口也可以。
+同时，为验证我的跨语言开发和Agent开发能力，因此希望使用[Spring AI Alibaba框架](https://java2ai.com/)，基于Kotlin语言实现该agent。最好可以将后台重新实现为Spring Agent + MVC数据库形式，如果不合适(例如确实无法通过Java和Android设备通信)，那只实现Agent，对当前Python后台服务提供接口也可以。
 
 如果当前环境缺少java/kotlin运行时, 也辛苦安装上
