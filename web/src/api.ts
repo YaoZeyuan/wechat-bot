@@ -11,6 +11,10 @@ import type {
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api'
 
+export function readerImageUrl(path: string) {
+  return path.replace(/^\/api\//, BASE.replace(/\/$/, '') + '/')
+}
+
 export async function previewChatSummary(groupId: string, day: string) {
   const response = await fetch(`${BASE}/reader/plugins/chat_summary/preview`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -67,6 +71,47 @@ export interface Conversation {
   timestamp_ms: number
 }
 
+export interface LocalReaderAccount {
+  account: string
+  database_path: string
+  current_login: boolean
+  keys_available: boolean
+  nickname?: string | null
+  wechat_id?: string | null
+  avatar_url?: string | null
+}
+
+export interface LocalKeyRefresh {
+  accounts: {
+    account: string
+    database_path: string
+    verified_databases: number
+    missing_databases: number
+  }[]
+  checked_databases: number
+  recovered_databases: number
+  scanned: boolean
+  note: string
+}
+
+export interface ReaderImage {
+  status: 'original' | 'preview' | 'thumbnail' | 'missing' | 'locked' | 'unsupported'
+  url?: string
+  detail?: string
+  bytes?: number
+}
+
+export interface RecentReaderMessage {
+  session_id: string
+  session_hash?: string
+  source_message_id: string
+  sender: string
+  timestamp_ms: number
+  text: string
+  kind: string
+  image?: ReaderImage | null
+}
+
 export interface HistoryMessage {
   messageId: string
   timestampMs: number
@@ -80,6 +125,7 @@ export interface HistoryMessage {
   type_code: number
   sender: { username: string | null; display_name: string | null }
   text: string
+  image?: ReaderImage | null
 }
 
 export interface SenderAiLog {
@@ -291,26 +337,17 @@ export const api = {
       `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset) })}`,
     ),
   conversationMessages: (session_id: string, offset: number) =>
-    request<{ items: HistoryMessage[]; has_more: boolean }>(
+    request<{ items: HistoryMessage[]; has_more: boolean; warnings?: string[]; account_ref: string }>(
       `/reader/history/messages?${new URLSearchParams({ session_id, offset: String(offset) })}`,
     ),
-  readerKeyProgress: () => request<{ enabled: boolean; stage: string; message: string; steps: { stage: string; message: string }[] }>('/reader/key/progress'),
-  readerProfile: () => request<{ database_path: string; account: string } | null>('/reader/profile'),
-  readerAccountSelection: () => request<{ database_path: string; account: string } | null>('/reader/account-selection'),
-  saveReaderAccountSelection: (database_path: string, account: string) =>
-    request<{ database_path: string; account: string }>('/reader/account-selection', {
-      method: 'PUT', body: JSON.stringify({ database_path, account }),
-    }),
-  pickReaderDirectory: () =>
-    request<{ directory: string }>('/reader/accounts/pick-directory', { method: 'POST', body: '{}' }),
-  scanReaderKey: (kind: 'database' | 'image', database_path: string, account: string, restart = false) =>
-    request<{ key?: string; image_xor_key?: string; image_aes_key?: string }>(`/reader/key/scan/${kind}${restart ? '?restart=true' : ''}`, {
-      method: 'POST', body: JSON.stringify({ database_path, account }),
-    }),
-  findReaderAccounts: (directory: string) =>
-    request<{ items: { account: string; database_path: string }[] }>('/reader/accounts', {
-      method: 'POST', body: JSON.stringify({ directory }),
-    }),
+  localReaderAccounts: () =>
+    request<{ items: LocalReaderAccount[]; selected: LocalReaderAccount | null; note?: string }>('/reader/local-accounts'),
+  refreshLocalReaderKeys: (force = false) =>
+    request<LocalKeyRefresh>(`/reader/local-keys/refresh?force=${force}`, { method: 'POST' }),
+  selectLocalReaderAccount: ({ account, database_path }: LocalReaderAccount) =>
+    request<LocalReaderAccount>('/reader/local-account', { method: 'PUT', body: JSON.stringify({ account, database_path }) }),
+  recentReaderMessages: (limit: number) =>
+    request<{ account: string; database_path?: string; items: RecentReaderMessage[]; warnings?: string[] }>(`/reader/recent?limit=${limit}`),
   submitMockMessage: (group_id: string, text: string) =>
     request<{ status: string }>('/reader/mock/messages', {
       method: 'POST',
@@ -334,11 +371,6 @@ export const api = {
   readerDeliveries: () => request<{ items: Delivery[] }>('/reader/deliveries'),
   retryReaderDelivery: (id: number) =>
     request<{ status: string }>(`/reader/deliveries/${id}/retry`, { method: 'POST', body: '{}' }),
-  probeReader: (payload: { query: string; port?: number; token?: string; session_id?: string; database_path?: string; account?: string; database_key?: string; image_xor_key?: string; image_aes_key?: string; save_profile?: boolean }) =>
-    request<{ groups: { id: string; name: string }[]; has_more: boolean; message_readable: boolean | null; has_messages: boolean | null }>('/reader/probe', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
   health: () => request<HealthResponse>('/health'),
   devices: () => request<DevicesResponse>('/devices'),
   getConfig: () => request<AppConfig>('/config'),

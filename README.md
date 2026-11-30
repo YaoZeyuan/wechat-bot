@@ -88,7 +88,7 @@ uv run dev-web
 1. 在独立测试机登录测试微信，开启开发者选项、USB 调试和 USB 安装。用数据线连接 Windows 电脑，在手机上允许 USB 调试，并运行 `adb devices` 确认状态为 `device`。
 2. 在 Android Studio 打开 `android-sender`，构建 `assembleDebug`，安装 `android-sender/build/outputs/apk/debug/` 里的调试 APK。在手机的无障碍设置启用 **WeChat Sender**。若微信控件树为空，可按下文的 TalkBack 兼容说明配置测试机。
 3. 在项目根目录生成 `config.json`，设定 `"sender_channel": "accessibility"`。如果 ADB 未加入 PATH，填入 `adb_dir`。启动上面的 Server 和 Web，在 [Sender 页](http://127.0.0.1:8133/sender) 选择文件传输助手，先勾选「仅演练」，再实际发送一条短文字并在微信里核对。
-4. 在 Windows 微信登录待读取的测试账号，进入 [微信初始化](http://127.0.0.1:8133/setup)，选择账号和数据库目录，填入已有数据库密钥并验证保存。在「聊天记录」打开目标群，点击「启用机器人」，再到「规则与任务」启动监听。
+4. 保持电脑版微信已登录，打开[微信初始化](http://127.0.0.1:8133/setup)，程序自动读取并缓存当前账号所需密钥；已有的逐库清单也可放入 `local-data/` 复用。单账号自动选中，发现多个账号时在页面选择。核对最近消息和图片后，可在「聊天记录」打开目标群并启用机器人。
 5. 到群配置页启用要验收的插件，让另一账号在测试群发送完整关键词。在群内核对回复，失败时到 [Sender 日志](http://127.0.0.1:8133/sender-history) 查看操作步骤和可用截图。
 
 ## 配置说明
@@ -206,11 +206,52 @@ Sender 的 JSON 任务中，单条 `text` 超过 500 字会按顺序分段发送
 
 「插件管理」展示插件版本、能力和默认状态。「打开百度」启用时会添加关键词
 
-在「微信初始化」页选择账号目录，选择结果会写入 `local-data/account-selection.json`，下次打开自动回填。填入数据库密钥后点击「验证并保存配置」，将目录、账号 ID、数据库密钥及可选的图片 XOR/AES 密钥写入 `local-data/reader-profile.json`。图片密钥可手动填入。整个 `local-data/` 已由 Git 忽略。后台监听优先使用验证过的配置，切换账号前先停止监听。
+### 自动读取本机微信聊天和图片
 
-已有一致的离线数据库副本及对应密钥时，可导出一个群的文本消息。命令需要明确指定副本路径，未保存该账号密钥时会交互询问。
+数据库取钥、图片密钥派生及所需辅助实现均随项目源码提供，运行时不依赖 WorkBuddy 或外部 Skill，也无需单独安装 `wcdb-key-tool`、ChatTrace。`docs/third-party/` 记录参考源码的出处与许可；正常安装项目的 Python 依赖即可使用这些本地模块。
 
-Windows 手动取钥需要在后端启用 `WECHAT_BOT_KEY_EXTRACTION=1`，并提供 `local-data/tools/wechat_key_tool.dll`（也可通过 `WECHAT_BOT_SCANNER_DLL` 指定）。登录完成后点击数据库取钥按钮；图片取钥要先打开朋友圈并查看几张图片。两种操作都由用户点击触发，保持微信进程运行。
+保持 Windows 微信已登录，打开「微信初始化」或独立预览页。首次缺少资料时，程序会自动只读查询微信进程，校验数据库密钥后保存到 `local-data/<账号 ID>/database-keys.json`。界面显示头像、昵称和微信号，多个候选账号由用户选择。切换微信登录账号后可点击「重新读取」。扫描需要 64 位 Python 和当前用户对微信进程的读取权限，单次上限 90 秒。来源与许可见 [wcdb-key-tool](docs/third-party/wcdb-key-tool-LICENSE.txt)。
+
+界面的「当前登录」根据 Windows Restart Manager 查询到的微信数据库占用状态标记，「已选择」表示项目当前读取的账号。已有密钥会先通过数据库页校验，验证成功便直接使用；其他历史账号暂时缺少密钥也不会导致反复扫描当前账号。微信关闭后，已有可用密钥仍可读取已保存的聊天。
+
+把已有的 `all_keys.json` 或 `database-keys.json` 放在 `local-data/`。有多份清单时按 `local-data/<账号 ID>/all_keys.json` 存放，账号自己的文件优先。每个条目的键是相对数据库路径，例如 `message/message_0.db`，值是包含 `enc_key`（64 个十六进制字符）和可选 `salt`（32 个十六进制字符）的对象。旧版已验证的账号配置仍可使用。整个 `local-data/` 由 Git 忽略。
+
+从 Windows 微信记录的数据目录和常用目录发现账号。也可把环境变量 `WECHAT_DATA_DIR` 指向数据根目录、账号目录或离线 `db_storage`。一个候选账号直接读取；多个候选时在 Web 页面选择，选择保存在 `local-data/account-selection.json`，CLI 和控制台共用。切换账号前先停止监听。
+
+账号选择页在选中前展示本人的微信头像和昵称，账号 ID 与目录用于核对同名账号。昵称来自该账号的 `contact/contact.db`，头像优先取 `head_image/head_image.db` 的本地缓存，也可使用本人联系人记录中的微信头像地址。若页面显示「未获取昵称」，请在微信中登录对应账号后点击「重新读取」，或提供包含联系人库条目的已有清单。程序按对应数据库逐一校验密钥，磁盘上其他账号的历史目录可能暂时只能显示 ID。
+
+```sh
+uv run python -m server.recent_history --limit 5
+uv run python -m server.recent_history --limit 10 --image-dir local-data/preview-images
+```
+
+返回最近消息的会话、发送者、时间、正文和来源消息 ID。某个消息分库缺少密钥时，结果会列出缺失的分片；所有分片都无法读取时返回错误。图片按消息查找本地缓存，区分原图、预览图、缩略图、文件缺失、缺少图片密钥和无法解码。如已有图片密钥，可在 `local-data/<账号 ID>/image-keys.json` 中填写 `image_aes_key`、`image_xor_key`。单账号也可使用 `local-data/image-keys.json`。
+
+新式 V2 图片首次读取时，会从本机微信 `kvcomm` 缓存文件名和账号 ID 派生候选图片密钥，使用该账号的完整图片样本校验后保存至 `image-keys.json`，优先使用缩略图校验，后续复用。此流程仅读取本地文件。可读的原图优先展示，原图为暂不支持的格式或本机缺失时尝试预览图和缩略图。[图片派生实现](server/image_keys.py) · [来源与 MIT 许可](docs/third-party/ChatTrace-LICENSE.txt)
+
+正常使用直接打开主控制台的[微信初始化](http://127.0.0.1:8133/setup)，再进入[聊天记录](http://127.0.0.1:8133/history)。初始化、聊天历史、后台监听与导出共用所选账号和本地密钥缓存；主聊天页支持展示图片及原图、预览图、缩略图状态。已有可用缓存的离线账号也可读取。切换账号后旧图片链接失效。
+
+旧 DLL 加载、重启取钥、进度接口及对应开关已经删除，旧代理诊断和手填密钥配置入口一并移除。当前自动取钥只有 Windows 数据库只读扫描与图片本地派生两条路径；已有的 `reader-profile.json` 仅保留读取兼容，新流程按账号写入逐库清单和图片密钥。
+
+独立预览工具仍可用于调试，只启动本机读取页面，首次需先构建前端。
+
+```sh
+cd web
+pnpm install --frozen-lockfile
+pnpm run build
+cd ..
+uv run python -m server.recent_history --web
+```
+
+打开[独立读取验证页](http://127.0.0.1:8134/history-check)查看最近 5 条和关联图片。默认端口为 8134，可用 `--port` 更改。
+
+命令行默认从主控制台所选账号导出一个群的文本消息，使用同一初始化与缓存流程：
+
+```sh
+uv run python -m server.export_history --group "群名或群 ID" --output local-data/history.jsonl
+```
+
+已有一致的离线数据库副本时，同时指定 `--snapshot` 和 `--account`，读取该账号已保存的密钥。缺少密钥会提示先初始化或导入清单，不再弹出手填密钥提示。
 
 ```sh
 uv run python -m server.export_history --snapshot local-data/snapshot --account wxid_example --group "群名" --output local-data/history.jsonl

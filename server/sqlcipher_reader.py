@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .ciphertalk import SourceError
-from .ciphertalk_cli import CipherTalkCLI
+from .database_keys import DatabaseKeys
 
 
 def protobuf_strings(data: bytes):
@@ -52,17 +52,16 @@ def protobuf_strings(data: bytes):
 
 class SqlCipherReader:
     @classmethod
-    def discover(cls):
-        env = CipherTalkCLI.local_settings()
-        if not all(env.get(key) for key in ("MIYU_DB_PATH", "MIYU_KEY_HEX", "MIYU_WXID")):
-            raise SourceError("请提供微信数据库路径、密钥和账号")
-        return cls(Path(env["MIYU_DB_PATH"]).expanduser().resolve(), env["MIYU_KEY_HEX"], env["MIYU_WXID"])
+    def from_key_manifest(cls, path: Path, account: str, manifest: Path):
+        return cls(path, None, account, database_keys=DatabaseKeys.load(manifest))
 
-    def __init__(self, path: Path, key_hex: str, account: str):
-        if not re.fullmatch("[0-9a-fA-F]{64}", key_hex):
+    def __init__(self, path: Path, key_hex: str | None, account: str, *, database_keys: DatabaseKeys | None = None):
+        if database_keys is None and not re.fullmatch("[0-9a-fA-F]{64}", key_hex or ""):
             raise SourceError("需要 64 位十六进制微信数据库密钥")
+        path = path.resolve()
         self.root = path / "db_storage" if (path / "db_storage").is_dir() else path
-        self.key = bytes.fromhex(key_hex)
+        self.key = bytes.fromhex(key_hex) if key_hex is not None else None
+        self.database_keys = database_keys
         self.account = account
 
     @lru_cache(maxsize=64)
@@ -76,8 +75,15 @@ class SqlCipherReader:
         except ImportError:
             raise SourceError("请安装 SQLCipher Python 依赖") from None
         try:
+            path = path.resolve()
+            if not path.is_relative_to(self.root):
+                raise SourceError("数据库文件不属于当前账号目录")
             with path.open("rb") as stream:
-                key = self.derive_key(stream.read(16))
+                salt = stream.read(16)
+            if self.database_keys is None:
+                key = self.derive_key(salt)
+            else:
+                key = self.database_keys.key_for(path.relative_to(self.root), salt)
             with closing(dbapi2.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
                 db.row_factory = dbapi2.Row
                 db.execute("PRAGMA cipher_log_level=NONE")

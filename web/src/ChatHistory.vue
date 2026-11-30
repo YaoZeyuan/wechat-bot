@@ -1,7 +1,13 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { api, downloadChatTranscript, type Conversation, type ConversationDetails, type HistoryMessage, type MonitoredGroup } from './api'
+import { api, downloadChatTranscript, type Conversation, type ConversationDetails, type HistoryMessage, type LocalReaderAccount, type MonitoredGroup } from './api'
+import MessageImage from './MessageImage.vue'
+
+const activeAccount = ref<LocalReaderAccount | null>(null)
+const accountBusy = ref(true)
+const accountError = ref('')
+const canRead = computed(() => !!activeAccount.value?.keys_available && !accountError.value)
 
 const filters = [
   { key: 'all', label: '全部' }, { key: 'private', label: '联系人' }, { key: 'group', label: '群聊' },
@@ -90,11 +96,13 @@ const listBusy = ref(false)
 const messagesBusy = ref(false)
 const listError = ref('')
 const messageError = ref('')
+const messageWarnings = ref<string[]>([])
 const ordered = computed(() => [...messages.value].reverse())
 let listVersion = 0
 let messageVersion = 0
 let messageOffset = 0
 let appliedQuery = ''
+let messageAccountRef = ''
 
 function date(value: number) {
   return value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : ''
@@ -107,6 +115,7 @@ function content(message: HistoryMessage) {
 }
 
 async function loadConversations(append = false) {
+  if (!canRead.value) return
   const version = ++listVersion
   listBusy.value = true
   listError.value = ''
@@ -144,12 +153,22 @@ async function openConversation(conversation: Conversation, append = false) {
     detailsVisible.value = false
     detailsVersion++
     messages.value = []
+    messageWarnings.value = []
     messageOffset = 0
     moreMessages.value = false
   }
   try {
     const result = await api.conversationMessages(conversation.id, messageOffset)
     if (version !== messageVersion) return
+    if (messageAccountRef && result.account_ref !== messageAccountRef) {
+      messages.value = []
+      conversations.value = []
+      moreMessages.value = moreConversations.value = false
+      accountError.value = '读取账号已切换，请返回微信初始化页确认账号后重新进入。'
+      return
+    }
+    messageAccountRef = result.account_ref
+    messageWarnings.value = [...new Set([...messageWarnings.value, ...(result.warnings ?? [])])]
     const seen = new Set(messages.value.map((message) => message.messageId))
     messages.value.push(...result.items.filter((message) => !seen.has(message.messageId)))
     messageOffset += result.items.length
@@ -205,6 +224,20 @@ async function showDetails() {
 }
 
 onMounted(async () => {
+  try {
+    const accounts = await api.localReaderAccounts()
+    activeAccount.value = accounts.selected
+    if (!accounts.selected) {
+      accountError.value = accounts.items.length ? '请先在微信初始化页选择要读取的账号。' : '尚未找到本地账号，请前往微信初始化页完成读取。'
+    } else if (!accounts.selected.keys_available) {
+      accountError.value = '所选账号尚无可用的数据库密钥，请前往微信初始化页重新读取。'
+    }
+  } catch (error) {
+    accountError.value = (error as Error).message
+  } finally {
+    accountBusy.value = false
+  }
+  if (!canRead.value) return
   void loadConversations()
   const id = route.query.session
   if (typeof id !== 'string' || !id) return
@@ -220,10 +253,15 @@ onMounted(async () => {
 <template>
   <main class="history-page">
     <header class="history-title">
-      <h1>聊天记录</h1>
-      <RouterLink to="/setup">读取配置</RouterLink>
+      <div>
+        <h1>聊天记录</h1>
+        <p v-if="activeAccount" class="reading-account">读取账号：{{ activeAccount.nickname || activeAccount.account }}<template v-if="activeAccount.wechat_id"> · {{ activeAccount.wechat_id }}</template></p>
+      </div>
+      <RouterLink to="/setup">微信初始化 / 切换账号</RouterLink>
     </header>
-    <div class="workspace">
+    <p v-if="accountBusy" role="status">正在读取账号…</p>
+    <a-alert v-else-if="accountError" type="warning">{{ accountError }} <RouterLink to="/setup">前往微信初始化</RouterLink></a-alert>
+    <div v-if="canRead" class="workspace">
       <aside class="conversations" aria-label="会话列表">
         <form class="search" @submit.prevent="loadConversations()">
           <input v-model="query" aria-label="搜索会话" placeholder="搜索联系人、群名或 ID" maxlength="100" />
@@ -271,6 +309,7 @@ onMounted(async () => {
           </header>
           <a-alert v-if="selected.kind === 'group' && robotError" type="error">{{ robotError }}</a-alert>
           <a-alert v-if="messageError" type="error">{{ messageError }}</a-alert>
+          <a-alert v-for="warning in messageWarnings" :key="warning" type="warning">{{ warning }}</a-alert>
           <div ref="timeline" class="timeline">
             <a-button v-if="moreMessages" class="older" :loading="messagesBusy" @click="openConversation(selected, true)">加载更早消息</a-button>
             <p v-if="messagesBusy && !messages.length" role="status">正在读取消息…</p>
@@ -279,7 +318,8 @@ onMounted(async () => {
               :class="{ outgoing: message.direction === 'out' }">
               <small><template v-if="message.message_label !== '系统消息'">{{ message.direction === 'out' ? '我' : message.sender.display_name || (selected.kind === 'private' ? selected.name : '未知发送者') }} · </template>{{ date(message.timestampMs) }}</small>
               <div class="bubble">
-                <template v-if="message.kind === 'quote'">
+                <MessageImage v-if="message.image" :image="message.image" />
+                <template v-else-if="message.kind === 'quote'">
                   <div v-if="message.text">{{ message.text }}</div>
                   <div v-for="(quote, index) in message.quotes" :key="index" class="quoted-message"
                     :style="{ marginInlineStart: `${index * 12}px` }">
@@ -390,6 +430,8 @@ onMounted(async () => {
 .history-page { max-width: 1440px; margin: auto; padding: 24px clamp(12px, 3vw, 40px); }
 .history-title, .chat-header { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .history-title { margin-bottom: 16px; }
+.history-title h1 { margin-bottom: 4px; }
+.reading-account { margin: 0; color: var(--color-text-3); overflow-wrap: anywhere; }
 .workspace {
   display: grid; grid-template-columns: minmax(230px, 310px) minmax(0, 1fr);
   height: clamp(440px, calc(100dvh - 190px), 900px);

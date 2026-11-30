@@ -103,7 +103,10 @@ async def log_api_request(request: Request, call_next):
         status = response.status_code
         response.headers["X-Request-ID"] = request_id
         content_type = response.headers.get("content-type", "")
-        if "json" in content_type and request.method != "HEAD":
+        if "json" in content_type and request.method != "HEAD" and request.url.path not in {
+            "/api/reader/recent", "/api/reader/local-accounts", "/api/reader/local-account",
+            "/api/reader/history/messages",
+        }:
             chunks = [chunk async for chunk in response.body_iterator]
             response_body = b"".join(chunks).decode("utf-8", errors="replace")
             async def replay():

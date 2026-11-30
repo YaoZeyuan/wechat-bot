@@ -4,9 +4,6 @@ import asyncio
 import hashlib
 import json
 import os
-import subprocess
-import sys
-import time
 import structlog
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -17,7 +14,7 @@ from . import global_ai
 from .plugin import ai_chat
 from .plugin import chat_summary
 from uuid import UUID, uuid4
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from pathlib import Path
 from typing import Literal
 from threading import Lock
@@ -26,9 +23,15 @@ from tempfile import NamedTemporaryFile
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from pydantic import BaseModel, Field, SecretStr
 
-from .ciphertalk import CipherTalk, SourceError
+from .ciphertalk import SourceError
 from .sqlcipher_reader import SqlCipherReader
-from .ciphertalk_cli import CipherTalkCLI
+from .database_keys import find_key_manifest
+from .account_profile import read_contact_profile
+from .local_accounts import ReaderProfile, discover_accounts, storage_path
+from .history_images import load_image_keys, read_message_image
+from .image_keys import ensure_image_keys
+from .recent_reader import recent_messages
+from .wechat_keys import local_account_status, refresh_local_keys
 from .automation import Automation, GroupLimitError, MAX_MONITORED_GROUPS, Rule
 from .plugins import HANDLERS, PLUGINS
 from . import group_plugins as builtin_plugins
@@ -36,6 +39,7 @@ from .polling import incoming_text, message_id, poll_group
 from .reply import SendTask
 
 router = APIRouter(prefix="/api/reader", tags=["desktop reader"])
+local_history_router = APIRouter()
 
 
 @router.get("/trial-preview")
@@ -246,35 +250,15 @@ log = structlog.get_logger("wechat_bot.reader")
 automation = Automation(Path(__file__).resolve().parent.parent / "automation.db")
 reader_status = {"enabled": False, "running": False, "error": None, "last_success_at": None, "interval_seconds": 5}
 monitoring_wake: asyncio.Event | None = None
-key_extraction_lock = Lock()
-key_progress = {"stage": "idle", "message": "", "steps": []}
 profile_path = Path(__file__).resolve().parent.parent / "local-data" / "reader-profile.json"
-
-
-def report_key_progress(stage: str, message: str):
-    steps = [] if stage == "preparing" else key_progress["steps"]
-    key_progress.update(stage=stage, message=message, steps=[*steps, {"stage": stage, "message": message}])
-    log.info("wechat_key_stage", stage=stage, message=message)
-
-
-@router.get("/key/progress")
-def get_key_progress() -> dict:
-    return {**key_progress, "enabled": os.getenv("WECHAT_BOT_KEY_EXTRACTION") == "1"}
 
 
 def poll_once():
     groups = {item["group_id"] for item in automation.monitored_groups() if item["enabled"]}
     if not groups:
         return False
-    profile = load_profile()
-    source = (
-        SqlCipherReader(Path(profile.database_path), profile.database_key.get_secret_value(), profile.account)
-        if profile else SqlCipherReader.discover()
-    )
-    source_id = (
-        hashlib.sha256(f"{profile.account}\0{profile.database_path}".encode()).hexdigest()[:24]
-        if profile else ""
-    )
+    source = history_source()
+    source_id = local_account_id(source)
     errors = []
     for group_id in sorted(groups):
         if not reader_status["enabled"]:
@@ -496,24 +480,6 @@ def retry_delivery(delivery_id: int) -> dict:
     return {"status": result}
 
 
-class SourceSettings(BaseModel):
-    port: int | None = Field(default=None, ge=1, le=65535)
-    token: SecretStr = SecretStr("")
-    query: str = Field(default="", max_length=100)
-    session_id: str | None = Field(default=None, max_length=256)
-    database_path: str | None = Field(default=None, max_length=1024)
-    account: str = Field(default="", max_length=256)
-    database_key: SecretStr = SecretStr("")
-    image_xor_key: SecretStr = SecretStr("")
-    image_aes_key: SecretStr = SecretStr("")
-    save_profile: bool = False
-
-
-class ReaderProfile(BaseModel):
-    database_path: str
-    account: str
-
-
 class StoredReaderProfile(ReaderProfile):
     database_key: SecretStr
     image_xor_key: SecretStr = SecretStr("")
@@ -531,10 +497,224 @@ def load_profile() -> StoredReaderProfile | None:
 
 
 def history_source() -> SqlCipherReader:
+    items, selected = local_account_choices()
+    return open_local_account(selected, len(items))
+
+
+def local_account_choices():
+    remembered = get_account_selection()
+    items = discover_accounts(remembered=remembered)
+    selected = items[0] if len(items) == 1 else None
+    if remembered and len(items) > 1:
+        path = storage_path(Path(remembered.database_path))
+        selected = next((item for item in items if item.account == remembered.account
+                         and Path(item.database_path) == path), None)
+    return items, selected
+
+
+def matching_profile(selection: ReaderProfile):
     profile = load_profile()
-    if profile is None:
-        raise SourceError("请先在微信初始化页验证并保存数据库配置")
-    return SqlCipherReader(Path(profile.database_path), profile.database_key.get_secret_value(), profile.account)
+    if (profile and profile.account == selection.account and
+            storage_path(Path(profile.database_path)) == Path(selection.database_path)):
+        return profile
+    return None
+
+
+def open_local_account(selected: ReaderProfile | None, count: int) -> SqlCipherReader:
+    if not selected:
+        if count:
+            raise SourceError("有多个账号，请在 Web 的「微信初始化」页选择账号，或运行 python -m server.recent_history --web 打开本地选择页")
+        raise SourceError("未发现微信数据目录；自定义位置可通过 WECHAT_DATA_DIR 指定")
+    path = Path(selected.database_path)
+    # A shared manifest is validated against the files under this candidate's root.
+    manifest = find_key_manifest(profile_path.parent, selected.account)
+    if manifest:
+        return SqlCipherReader.from_key_manifest(path, selected.account, manifest)
+    profile = matching_profile(selected)
+    if profile and profile.database_key.get_secret_value():
+        return SqlCipherReader(path, profile.database_key.get_secret_value(), selected.account)
+    raise SourceError("未找到所选账号的逐库密钥清单，请在「微信初始化」页点击「重新读取」；"
+                      "也可将已有的 all_keys.json 或 database-keys.json 放在 local-data/<账号 ID>/")
+
+
+def local_account_id(source):
+    return hashlib.sha256(f"{source.account}\0{source.root}".encode()).hexdigest()[:24]
+
+
+class LocalAccountDisplay(ReaderProfile):
+    nickname: str = ""
+    wechat_id: str = ""
+    avatar_url: str = ""
+    current_login: bool = False
+    keys_available: bool = False
+
+
+def display_local_account(candidate: ReaderProfile, count: int, *, current_login: bool = False,
+                          keys_available: bool = False) -> LocalAccountDisplay:
+    try:
+        source = open_local_account(candidate, count)
+        details = read_contact_profile(source)
+        if not keys_available and matching_profile(candidate):
+            with source.open(source.root / "contact" / "contact.db") as db:
+                db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            keys_available = True
+    except SourceError:
+        details = {}
+    return LocalAccountDisplay(**candidate.model_dump(), **details,
+                               current_login=current_login, keys_available=keys_available)
+
+
+def initialize_local_keys(*, force: bool = False) -> dict:
+    items, _ = local_account_choices()
+    pending = []
+    for candidate in items:
+        if not force:
+            try:
+                profile = matching_profile(candidate)
+                if profile and profile.database_key.get_secret_value():
+                    source = open_local_account(candidate, len(items))
+                    with source.open(source.root / "contact" / "contact.db") as db:
+                        db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                    continue
+            except SourceError:
+                pass
+        pending.append(candidate)
+    return refresh_local_keys(pending, profile_path.parent, force=force)
+
+
+@local_history_router.post("/local-keys/refresh")
+def refresh_local_key_files(force: bool = False):
+    try:
+        return initialize_local_keys(force=force)
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.get("/local-accounts")
+def list_local_accounts():
+    try:
+        items, selected = local_account_choices()
+        statuses = local_account_status(items, profile_path.parent)
+        choices = [display_local_account(item, len(items), **statuses.get((item.account, item.database_path), {}))
+                   for item in items]
+        current = next((choice for choice in choices if selected and choice.database_path == selected.database_path), None)
+        result = {"items": choices, "selected": current}
+        if any(not choice.nickname or not choice.avatar_url for choice in choices):
+            result["note"] = "部分账号资料尚未读全。请在电脑微信登录对应账号后点击「重新读取」。"
+        return result
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.put("/local-account", response_model=LocalAccountDisplay)
+def choose_local_account(selection: ReaderProfile):
+    try:
+        items, current = local_account_choices()
+        statuses = local_account_status(items, profile_path.parent)
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+    chosen = next((item for item in items if item == selection), None)
+    if not chosen:
+        raise HTTPException(404, "所选账号目录已不存在，请刷新列表")
+    monitoring = reader_status["enabled"] or reader_status["running"]
+    if chosen != current and (monitoring or (automation.path.is_file() and automation.monitoring_enabled())):
+        raise HTTPException(409, "切换账号前请先停止后台监听")
+    save_account_selection(chosen)
+    return display_local_account(chosen, len(items), **statuses.get((chosen.account, chosen.database_path), {}))
+
+
+def image_options(selected, count, *, source=None):
+    keys = {}
+    try:
+        keys = load_image_keys(profile_path.parent, selected.account, allow_shared=count == 1)
+        profile = matching_profile(selected)
+        if profile:
+            for field in ("image_xor_key", "image_aes_key"):
+                keys.setdefault(field, getattr(profile, field).get_secret_value())
+        if not keys.get("image_aes_key") or keys.get("image_xor_key") in ("", None):
+            keys.update(ensure_image_keys(source or open_local_account(selected, count), profile_path.parent))
+        return keys, None
+    except SourceError as exc:
+        return keys, str(exc)
+
+
+def attach_message_images(source, rows, *, session_id: str | None = None, image_dir: Path | None = None):
+    """Use one image pipeline for the main history page and the standalone preview."""
+    warnings = []
+    account_ref = local_account_id(source)
+    keys = None
+    for row in rows:
+        if row["kind"] != "image" and (row.get("type_code", 0) & 0xFFFFFFFF) != 3:
+            continue
+        image_session = session_id or row.get("session_id")
+        if not image_session:
+            row["image"] = {"status": "unsupported", "detail": "无法确定图片所在会话"}
+            continue
+        if keys is None:
+            accounts, _ = local_account_choices()
+            selected = ReaderProfile(account=source.account, database_path=str(source.root))
+            keys, warning = image_options(selected, len(accounts), source=source)
+            if warning:
+                warnings.append(warning)
+        source_message_id = row.get("source_message_id") or row["messageId"]
+        try:
+            image = read_message_image(source, image_session, source_message_id, **keys)
+        except SourceError as exc:
+            row["image"] = {"status": "unsupported", "detail": str(exc)}
+            continue
+        status = {"key_required": "locked", "unreadable": "unsupported", "not_image": "missing"}.get(image.status, image.status)
+        info = {"status": status}
+        if image.data:
+            params = urlencode({"account_ref": account_ref, "session_id": image_session,
+                                "message_id": source_message_id})
+            info.update({"url": "/api/reader/recent/image?" + params, "bytes": len(image.data)})
+            if image_dir:
+                image_dir.mkdir(parents=True, exist_ok=True)
+                suffix = image.media_type.split("/")[-1]
+                name = hashlib.sha256(params.encode()).hexdigest()[:24] + "." + suffix
+                file = image_dir / name
+                file.write_bytes(image.data)
+                info["file"] = str(file)
+        row["image"] = info
+    return warnings
+
+
+def recent_preview(limit: int, image_dir: Path | None = None):
+    source = history_source()
+    rows, warnings = recent_messages(source, limit)
+    warnings.extend(attach_message_images(source, rows, image_dir=image_dir))
+    return {"account": source.account, "database_path": str(source.root), "items": rows, "warnings": warnings}
+
+
+@local_history_router.get("/recent")
+def preview_recent(response: Response, limit: int = Query(5, ge=1, le=50)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return recent_preview(limit)
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.get("/recent/image")
+def preview_recent_image(account_ref: str = Query(min_length=24, max_length=24),
+                         session_id: str = Query(min_length=1, max_length=256),
+                         message_id: str = Query(min_length=1, max_length=64)):
+    try:
+        accounts, selected = local_account_choices()
+        source = open_local_account(selected, len(accounts))
+        if account_ref != local_account_id(source):
+            raise HTTPException(409, "读取账号已切换，请重新加载消息")
+        keys, _ = image_options(selected, len(accounts))
+        image = read_message_image(source, session_id, message_id, **keys)
+        if not image.data:
+            raise HTTPException(404, "这条消息没有可读取的本地图片")
+        return Response(image.data, media_type=image.media_type,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+router.include_router(local_history_router)
 
 
 @router.get("/groups")
@@ -704,9 +884,15 @@ def export_chat_history(
 def browse_messages(
     session_id: str = Query(min_length=1, max_length=256),
     offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100),
+    response: Response = None,
 ) -> dict:
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
     try:
-        result = history_source().history(session_id, offset=offset, limit=limit)
+        source = history_source()
+        result = source.history(session_id, offset=offset, limit=limit)
+        result["account_ref"] = local_account_id(source)
+        result["warnings"] = attach_message_images(source, result["items"], session_id=session_id)
     except SourceError as exc:
         log.warning("chat_history_read_failed", area="messages", error=str(exc))
         raise HTTPException(502, str(exc)) from None
@@ -714,7 +900,6 @@ def browse_messages(
     return result
 
 
-@router.get("/profile", response_model=ReaderProfile | None)
 def get_profile():
     try:
         return load_profile()
@@ -738,14 +923,6 @@ def save_local_json(path: Path, data: dict):
             temporary.unlink(missing_ok=True)
 
 
-def save_profile(profile: StoredReaderProfile):
-    secrets = ("database_key", "image_xor_key", "image_aes_key")
-    data = profile.model_dump(exclude=set(secrets))
-    data.update({field: getattr(profile, field).get_secret_value() for field in secrets})
-    save_local_json(profile_path, data)
-
-
-@router.get("/account-selection", response_model=ReaderProfile | None)
 def get_account_selection():
     path = profile_path.with_name("account-selection.json")
     try:
@@ -756,259 +933,9 @@ def get_account_selection():
         raise HTTPException(500, "无法读取已选择的账号") from None
 
 
-@router.put("/account-selection")
 def save_account_selection(selection: ReaderProfile) -> ReaderProfile:
     if not selection.database_path.strip() or not selection.account.strip():
         raise HTTPException(422, "请填写数据库目录和账号 ID")
     save_local_json(profile_path.with_name("account-selection.json"), selection.model_dump())
     log.info("reader_account_selection_saved")
     return selection
-
-
-class AccountSearch(BaseModel):
-    directory: str = Field(default="", max_length=1024)
-
-
-@router.post("/accounts/pick-directory")
-def pick_directory() -> dict:
-    log.info("reader_directory_picker_opening")
-    script = (
-        "import tkinter as tk; from tkinter import filedialog; "
-        "root=tk.Tk(); root.withdraw(); root.attributes('-topmost', True); "
-        "print(filedialog.askdirectory(parent=root, title='Choose WeChat data folder', mustexist=True)); "
-        "root.destroy()"
-    )
-    try:
-        result = subprocess.run(
-            [sys.executable, "-X", "utf8", "-c", script],
-            capture_output=True, encoding="utf-8", timeout=180, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except subprocess.TimeoutExpired:
-        log.warning("reader_directory_picker_timeout")
-        raise HTTPException(408, "目录选择超时，请重新打开选择窗口") from None
-    except (OSError, subprocess.CalledProcessError):
-        log.warning("reader_directory_picker_failed")
-        raise HTTPException(503, "无法打开本机目录选择窗口，可使用自动查找或展开手动输入") from None
-    directory = result.stdout.strip()
-    log.info("reader_directory_picker_finished", selected=bool(directory))
-    return {"directory": directory}
-
-
-@router.post("/key/extract")
-def extract_key() -> dict:
-    if os.getenv("WECHAT_BOT_KEY_EXTRACTION") != "1":
-        log.warning("wechat_key_extraction_disabled")
-        raise HTTPException(403, "未启用从微信进程获取密钥，请手动提供已有密钥")
-    if not key_extraction_lock.acquire(blocking=False):
-        raise HTTPException(409, "已经在获取密钥，请等待当前操作结束")
-    try:
-        report_key_progress("preparing", "正在检查本地密钥工具和原生库")
-        tool = CipherTalkCLI()
-        pid = tool.restart_wechat(report_key_progress)
-        report_key_progress("wechat_started", "微信已重新启动，正在加载密钥 DLL")
-        key = tool.extract_with_progress(pid, report_key_progress)
-        report_key_progress("complete", "已取得密钥，请验证数据库连接")
-        return {"key": key}
-    except SourceError as exc:
-        report_key_progress("failed", str(exc))
-        log.warning("wechat_key_extraction_failed", error=str(exc))
-        raise HTTPException(502, str(exc)) from None
-    finally:
-        key_extraction_lock.release()
-
-
-@router.post("/key/scan/{kind}")
-def scan_key(kind: Literal["database", "image"], selection: ReaderProfile, restart: bool = False) -> dict:
-    if os.getenv("WECHAT_BOT_KEY_EXTRACTION") != "1":
-        log.warning("wechat_key_extraction_disabled")
-        raise HTTPException(403, "后端未开启密钥提取")
-    if sys.platform != "win32":
-        raise HTTPException(501, "此密钥扫描工具只支持 Windows")
-    if restart and kind != "database":
-        raise HTTPException(422, "仅数据库密钥扫描支持重启")
-    if not key_extraction_lock.acquire(blocking=False):
-        raise HTTPException(409, "已有密钥提取正在执行")
-    try:
-        report_key_progress("preparing", "正在检查所选账号和本机扫描工具")
-        path = Path(selection.database_path).expanduser().resolve()
-        account_root = path.parent if path.name == "db_storage" else path
-        storage = path if path.name == "db_storage" else path / "db_storage"
-        if not selection.account.strip() or not (storage / "contact" / "contact.db").is_file():
-            raise SourceError("请先选择有效的微信账号和数据库目录")
-        dll = Path(os.getenv("WECHAT_BOT_SCANNER_DLL") or profile_path.parent / "tools" / "wechat_key_tool.dll")
-        if not dll.is_file():
-            raise SourceError("缺少本机扫描库，请把 wechat_key_tool.dll 放到 local-data/tools")
-        report_key_progress("scanning", "正在查找图片模板并扫描密钥" if kind == "image" else "正在读取已登录微信的数据库密钥")
-        if restart:
-            CipherTalkCLI.restart_wechat(report_key_progress)
-            report_key_progress("wechat_started", "微信已重新启动，请登录目标账号；后端正在等待密钥加载")
-        deadline = time.monotonic() + 60
-        for attempt in range(1, 61):
-            if restart:
-                log.info("wechat_login_scan_attempt", attempt=attempt)
-            result = subprocess.run(
-                [sys.executable, "-m", "server.wechat_scan_worker", str(dll.resolve()), kind, str(account_root)],
-                capture_output=True, encoding="utf-8",
-                timeout=min(30, max(1, deadline - time.monotonic())),
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if result.returncode:
-                raise SourceError(f"扫描工具异常退出（退出码 {result.returncode}）")
-            data = json.loads(result.stdout)
-            if restart and data.get("key"):
-                try:
-                    if data.get("account") and data["account"] != selection.account:
-                        raise SourceError("候选密钥属于其他账号")
-                    SqlCipherReader(storage, data["key"], selection.account).sessions(limit=1)
-                except SourceError:
-                    log.info("wechat_login_candidate_rejected", attempt=attempt)
-                    data.pop("key", None)
-                    data["error"] = "no_key"
-            diag = data.get("diagnostics") or {}
-            retry = data.get("error") == "no_key" and diag.get("auth") is not False and diag.get("db_ok") is not False
-            if not restart or not retry or time.monotonic() + 1 >= deadline:
-                break
-            time.sleep(1)
-        if data.get("dll_loaded"):
-            report_key_progress("dll_loaded", "扫描 DLL 已加载")
-        if data.get("challenge_created"):
-            report_key_progress("challenge_created", "扫描库已生成挑战，已提交签名并发起扫描")
-        diagnostics = data.get("diagnostics") or {}
-        if diagnostics:
-            log.info("wechat_key_scan_diagnostics", kind=kind, **diagnostics)
-            report_key_progress(
-                "diagnostics",
-                f"找到进程 {diagnostics.get('pids', '未知')} 个，打开 {diagnostics.get('opened', '未知')} 个，"
-                f"读取 {diagnostics.get('bytes', '未知')} 字节，找到 {diagnostics.get('candidates', '未知')} 个候选。",
-            )
-        if data.get("error"):
-            errors = {
-                "image_template_missing": "所选目录没有可用图片缓存，尚未加载 DLL。若选的是离线副本，微信打开的新图片不会写到该副本。",
-                "no_key": "已调用图片扫描，但没有返回 AES 密钥。请确认查看的图片缓存位于所选账号目录。",
-                "dll_load_failed": "扫描 DLL 未能加载，请检查文件和 Python 架构",
-                "challenge_failed": "扫描库初始化失败，请检查扫描库版本",
-                "diagnostics_unavailable": "扫描未返回数据库密钥，且扫描库未提供诊断结果。",
-            }
-            if kind == "database" and data["error"] == "no_key":
-                if diagnostics.get("auth") is False:
-                    errors["no_key"] = "扫描库验签失败，请检查 DLL 和扫描协议版本是否一致。"
-                elif diagnostics.get("db_ok") is False:
-                    errors["no_key"] = "扫描库无法用所选 contact.db 校验密钥，请核对目录和数据库文件。"
-                elif diagnostics.get("pids") == 0:
-                    errors["no_key"] = "扫描库未找到微信进程。请打开电脑版微信并登录目标账号。"
-                elif diagnostics.get("opened") == 0 or diagnostics.get("bytes") == 0:
-                    errors["no_key"] = "扫描库找到了微信，但未读取到进程数据。请确认后端和微信由同一 Windows 用户、以同一权限级别启动。"
-                else:
-                    errors["no_key"] = "已读取微信进程数据，但未找到能解开所选数据库的密钥。先核对账号和目录；如需重试，可手动完全退出微信、重新打开并登录，再点扫描。"
-            raise SourceError(errors.get(data["error"], "扫描库加载或调用失败，请检查扫描库与系统架构"))
-        if kind == "database":
-            if data.get("account") and data["account"] != selection.account:
-                raise SourceError("已登录账号与所选目录不一致，请先切换账号")
-            report_key_progress("validating", "已取得候选密钥，正在验证所选数据库")
-            SqlCipherReader(storage, data["key"], selection.account).sessions(limit=1)
-            data = {"key": data["key"]}
-        report_key_progress("complete", "已取得密钥，可验证并保存配置")
-        return data
-    except (SourceError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
-        message = str(exc) if isinstance(exc, SourceError) else "密钥扫描未完成，请检查本机工具或稍后重试"
-        report_key_progress("failed", message)
-        log.warning("wechat_key_extraction_failed", error=message, kind=kind, error_type=type(exc).__name__)
-        raise HTTPException(502, message) from None
-    finally:
-        key_extraction_lock.release()
-
-
-@router.post("/accounts")
-def find_accounts(settings: AccountSearch) -> dict:
-    """Discover account folders from directory metadata alone."""
-    documents = Path.home() / "Documents"
-    roots = [Path(settings.directory).expanduser()] if settings.directory else [
-        documents / "xwechat_files", documents / "WeChat Files",
-    ]
-    accounts = {}
-    try:
-        for root in roots:
-            if not root.is_dir():
-                continue
-            if root.name == "db_storage":
-                candidates = [root.parent]
-            elif (root / "db_storage").is_dir():
-                candidates = [root]
-            else:
-                candidates = [root, *root.iterdir()]
-            for folder in candidates:
-                storage = folder / "db_storage"
-                if not (storage / "contact" / "contact.db").is_file():
-                    continue
-                path = str(storage.resolve())
-                account = folder.name
-                prefix, separator, suffix = account.rpartition("_")
-                if separator and prefix.startswith("wxid_") and len(suffix) == 4 and all(
-                    char in "0123456789abcdefABCDEF" for char in suffix
-                ):
-                    account = prefix
-                accounts[path] = {"account": account, "database_path": path}
-    except OSError:
-        log.warning("reader_account_search_failed", custom_directory=bool(settings.directory))
-        raise HTTPException(422, "无法访问该目录，请检查路径和读取权限") from None
-    log.info("reader_account_search_finished", count=len(accounts), custom_directory=bool(settings.directory))
-    return {"items": sorted(accounts.values(), key=lambda item: item["database_path"])}
-
-
-@router.post("/probe")
-def probe(settings: SourceSettings) -> dict:
-    """Check a source without exposing its token or returning chat content."""
-    if settings.save_profile and not settings.database_path:
-        raise HTTPException(422, "请先选择数据库目录")
-    if settings.save_profile and (reader_status["enabled"] or reader_status["running"]):
-        raise HTTPException(409, "请先停止后台监听，再保存账号配置")
-    try:
-        if settings.database_path:
-            if not settings.account:
-                raise HTTPException(422, "请填写微信账号 ID")
-            path = Path(settings.database_path).expanduser().resolve()
-            key = settings.database_key.get_secret_value()
-            if not key:
-                profile = load_profile()
-                if profile and Path(profile.database_path) == path and profile.account == settings.account:
-                    key = profile.database_key.get_secret_value()
-            source = SqlCipherReader(path, key, settings.account)
-        elif settings.port is None:
-            source = SqlCipherReader.discover()
-        else:
-            source = CipherTalk(settings.port, settings.token.get_secret_value())
-        result = source.sessions(q=settings.query, limit=50)
-        groups = [
-            {"id": item["sessionId"], "name": item["displayName"]}
-            for item in result["items"]
-            if item["kind"] == "group"
-        ]
-        message_readable = None
-        has_messages = None
-        if settings.session_id:
-            if not settings.session_id.endswith("@chatroom"):
-                raise HTTPException(422, "请选择微信群")
-            messages = source.messages(settings.session_id, limit=1, includeRaw=False, includeMediaPaths=False)
-            has_messages = bool(messages.get("items"))
-            message_readable = True
-        if settings.save_profile:
-            previous = load_profile()
-            same_account = previous and previous.account == settings.account and Path(previous.database_path) == source.root
-            save_profile(StoredReaderProfile(
-                database_path=str(source.root), account=settings.account, database_key=SecretStr(key),
-                image_xor_key=settings.image_xor_key if settings.image_xor_key.get_secret_value() or not same_account else previous.image_xor_key,
-                image_aes_key=settings.image_aes_key if settings.image_aes_key.get_secret_value() or not same_account else previous.image_aes_key,
-            ))
-            save_account_selection(ReaderProfile(database_path=str(source.root), account=settings.account))
-    except SourceError as exc:
-        log.warning("desktop_probe_failed", error=str(exc))
-        raise HTTPException(502, str(exc)) from None
-    except (KeyError, TypeError):
-        log.warning("desktop_probe_invalid_response")
-        raise HTTPException(502, "密语代理返回了不兼容的会话数据") from None
-    log.info("desktop_probe_succeeded", group_count=len(groups), message_readable=message_readable)
-    return {
-        "groups": groups, "has_more": bool(result.get("hasMore")),
-        "message_readable": message_readable, "has_messages": has_messages,
-    }
