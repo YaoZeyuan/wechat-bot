@@ -7,10 +7,13 @@
 >
 > **一定会被封号！**
 >
+> **使用微信小号，不要用日常主号！**
+>
 > 搭建测试环境时，请按测试号最终会被封禁来准备。项目开发期间已有账号被锁定，下面是微信弹出的安全验证提示。
 
 ### 测试环境必选配置
 
+- **独立微信小号**。仅用于本项目测试，不要用主号测试❗❗❗
 - **独立测试机**。转转二手红米 14C，6 GB + 128 GB，参考成本 **519 元**。
 - **独立测试号码**。中国移动保号套餐，参考成本 **9 元/月**。
 
@@ -42,13 +45,13 @@ flowchart LR
 
 ## 环境要求
 
-| 组件 | 要求 |
-| --- | --- |
-| Python | 3.10 及以上（开发验证用 3.13） |
-| Node.js | 20.19+ 或 22.12+（Vite 8 的要求，验证用 22） |
+| 组件     | 要求                                                      |
+| -------- | --------------------------------------------------------- |
+| Python   | 3.10 及以上（开发验证用 3.13）                            |
+| Node.js  | 20.19+ 或 22.12+（Vite 8 的要求，验证用 22）              |
 | 安卓手机 | 开启开发者选项与 USB 调试，微信已登录，保持解锁与屏幕常亮 |
-| adb | Android SDK `platform-tools`，需在 PATH 中或写入配置 |
-| 操作系统 | Windows 实测，其他平台可使用相同的 uv 启动命令 |
+| adb      | Android SDK `platform-tools`，需在 PATH 中或写入配置      |
+| 操作系统 | Windows 实测，其他平台可使用相同的 uv 启动命令            |
 
 ## 快速开始
 
@@ -95,19 +98,19 @@ uv run dev-web
 
 `config.json` 是本机私有文件，**不要提交**。所有可配置项：
 
-| 字段 | 说明 |
-| --- | --- |
-| `adb_dir` | platform-tools 目录；留空则依赖系统 PATH 中的 adb |
-| `sender_channel` | 模板默认 `u2`，Web 系统分享和插件实发使用 `accessibility` |
-| `serial` | 设备序列号，留空自动选择；WiFi 连接填 `IP:端口` |
-| `default_target` | 默认会话名，模板为「文件传输助手」 |
-| `dry_run` | `true` 时只填文本不点发送，模板默认 `true` |
-| `step_delay` / `page_load_delay` | 点击间隔 / 页面切换等待（秒）；微信响应慢就调大 |
-| `wait_timeout` / `verify_timeout` | 控件等待 / 发送后校验超时（秒） |
-| `max_chars` | 单条文本长度上限，默认 1800，超出直接拒绝 |
-| `result_class` | 会话名控件的类名 |
-| `selectors` | 各步骤的控件候选，按顺序匹配；微信改版只改这里 |
-| `debug_dir` / `database` | 调试快照目录 / SQLite 文件 |
+| 字段                              | 说明                                                      |
+| --------------------------------- | --------------------------------------------------------- |
+| `adb_dir`                         | platform-tools 目录；留空则依赖系统 PATH 中的 adb         |
+| `sender_channel`                  | 模板默认 `u2`，Web 系统分享和插件实发使用 `accessibility` |
+| `serial`                          | 设备序列号，留空自动选择；WiFi 连接填 `IP:端口`           |
+| `default_target`                  | 默认会话名，模板为「文件传输助手」                        |
+| `dry_run`                         | `true` 时只填文本不点发送，模板默认 `true`                |
+| `step_delay` / `page_load_delay`  | 点击间隔 / 页面切换等待（秒）；微信响应慢就调大           |
+| `wait_timeout` / `verify_timeout` | 控件等待 / 发送后校验超时（秒）                           |
+| `max_chars`                       | 单条文本长度上限，默认 1800，超出直接拒绝                 |
+| `result_class`                    | 会话名控件的类名                                          |
+| `selectors`                       | 各步骤的控件候选，按顺序匹配；微信改版只改这里            |
+| `debug_dir` / `database`          | 调试快照目录 / SQLite 文件                                |
 
 文本在发送前会被规范化：CRLF 转 LF、移除 NUL 等控制字符，保留换行、制表符、emoji 与零宽字符；纯空白或空文本会被拒绝。
 
@@ -128,17 +131,17 @@ uv run dev-sender --dump                        # 导出当前界面层级，用
 
 ### HTTP API
 
-| 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| GET | `/api/health` | Python / u2 / FastAPI 版本与数据库状态 |
-| GET | `/api/devices` | adb 设备列表与连接状态 |
-| GET / PATCH | `/api/config` | 读取 / 修改本机配置 |
-| POST | `/api/send/preview` | 预览规范化后的文本、长度与告警 |
-| POST | `/api/send` | 执行发送（支持 `dry_run`） |
-| GET | `/api/logs` | 最近发送日志 |
-| GET | `/api/stats` | 今日发送次数统计 |
-| POST | `/api/sender/jobs` | 提交 Web 和插件共用的版本化发送任务 |
-| GET | `/api/sender/jobs/{request_id}` | 查询任务结果和中文步骤日志 |
+| 方法        | 路径                            | 用途                                   |
+| ----------- | ------------------------------- | -------------------------------------- |
+| GET         | `/api/health`                   | Python / u2 / FastAPI 版本与数据库状态 |
+| GET         | `/api/devices`                  | adb 设备列表与连接状态                 |
+| GET / PATCH | `/api/config`                   | 读取 / 修改本机配置                    |
+| POST        | `/api/send/preview`             | 预览规范化后的文本、长度与告警         |
+| POST        | `/api/send`                     | 执行发送（支持 `dry_run`）             |
+| GET         | `/api/logs`                     | 最近发送日志                           |
+| GET         | `/api/stats`                    | 今日发送次数统计                       |
+| POST        | `/api/sender/jobs`              | 提交 Web 和插件共用的版本化发送任务    |
+| GET         | `/api/sender/jobs/{request_id}` | 查询任务结果和中文步骤日志             |
 
 接口文档在 server 启动后的 `/docs`。
 
@@ -156,13 +159,13 @@ uv run dev-sender --dump                        # 导出当前界面层级，用
 
 以下文件包含本机环境或聊天数据，**已在 `.gitignore` 中排除，请勿提交**：
 
-| 路径 | 原因 |
-| --- | --- |
-| `config.json` | 本机 adb 路径、设备序列号、真实会话名 |
-| `debug/` | 手机界面截图与层级，可能含聊天内容、昵称、头像 |
-| `*.db`、`*.db-*` | 发送日志，含目标会话与消息正文 |
-| `.venv/`、`web/node_modules/`、`web/dist/` | 依赖与构建产物 |
-| `.workbuddy/`、`__pycache__/`、`*.log`、`.env*` | 本地工作记录、缓存与可能的凭据 |
+| 路径                                            | 原因                                           |
+| ----------------------------------------------- | ---------------------------------------------- |
+| `config.json`                                   | 本机 adb 路径、设备序列号、真实会话名          |
+| `debug/`                                        | 手机界面截图与层级，可能含聊天内容、昵称、头像 |
+| `*.db`、`*.db-*`                                | 发送日志，含目标会话与消息正文                 |
+| `.venv/`、`web/node_modules/`、`web/dist/`      | 依赖与构建产物                                 |
+| `.workbuddy/`、`__pycache__/`、`*.log`、`.env*` | 本地工作记录、缓存与可能的凭据                 |
 
 仓库里只保留 `config.example.json` 模板，不含任何真实设备、账号或会话信息。
 
