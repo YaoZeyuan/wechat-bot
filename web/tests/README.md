@@ -9,13 +9,10 @@
 ```powershell
 Set-Location web
 pnpm run build
-node tests/history-workspace.cjs
-node tests/reader-setup.cjs
-node tests/group-monitoring.cjs
-node tests/message-emoji.cjs
+node --test (Get-ChildItem -File tests/*.cjs).FullName
 ```
 
-行为测试直接加载实际 Vue SFC 脚本及 Vue 响应式状态，模拟 API、路由和必要的浏览器对象，不需要新增测试依赖。四组分别包含 14、21、6、3 项测试，共 44 项；不读取真实账号或操作微信。账号组覆盖本地缓存、主动刷新、轻量校验、最近消息按需读取及跨页面选择同步；聊天和账号组同时覆盖“拍一拍”系统通知标题。表情组挂载实际组件模板，覆盖配文与动图资源、失败重试、空资源地址；表情配文不会被误当作系统通知。
+行为测试加载实际 Vue 组件，模拟 API、路由和必要的浏览器对象。账号、聊天、群监听及表情测试覆盖本地缓存、会话切换、监听状态和媒体降级。设置与发送测试覆盖模型密钥保留、插件草稿、发送记录深链接、设备状态恢复及取消配对后的迟到响应。
 
 后端相关回归从仓库根目录运行：
 
@@ -54,7 +51,9 @@ node tests/message-emoji.cjs
 Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8135/__test__/scenario' -ContentType 'application/json' -Body '{"scenario":"partial","delay_ms":600}'
 ```
 
-重置后刷新浏览器页面。此接口还支持 `selected_account`、`fail_paths` 和 `monitoring` 覆盖值；`GET /__test__/state` 可核对内存状态及请求顺序。它们只存在于本测试服务。
+重置后刷新浏览器页面。还可以设置 `selected_account`、`fail_paths`、`monitoring` 和 `device_connected`。通过 `GET /__test__/state` 可核对内存状态及请求顺序。
+
+发送设备默认离线。在“发送记录”中打开预置的审判记录，可检查执行步骤和 HTML 报告入口。在“设备连接”中生成测试配对图，模拟配对成功后，点击“前往发送调试”，选择“仅演练”并提交一条样例文本。通过“查看任务记录”可回到刚才的同一项任务。配置、配对和发送操作均只更新本次测试服务的内存。
 
 建议浏览器检查：账号状态与失败恢复、会话筛选、图片晚加载、查看更早消息、群配置返回会话、插件未保存保护、新群默认暂停、间隔编辑保护，以及监听开启时切换账号的停止顺序。布局覆盖 1366 × 768、1920 × 1080 和窄窗口。
 

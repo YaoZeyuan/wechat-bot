@@ -7,7 +7,7 @@ connects to WeChat, proxies a request, or writes any fixture state to disk.
 
 POST /__test__/scenario with {"scenario":"partial", "delay_ms":600} resets
 fixtures. Scenarios: ready, empty, partial, error. Optional selected_account
-(string or null), fail_paths (exact API paths), and monitoring overrides permit
+(string or null), device_connected, fail_paths (exact API paths), and monitoring overrides permit
 targeted tests. GET /__test__/state exposes test state and recent request records.
 """
 
@@ -24,6 +24,7 @@ import re
 import threading
 import time
 from urllib.parse import parse_qs, unquote, urlsplit
+from uuid import uuid4
 
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
@@ -142,7 +143,16 @@ class Fixtures:
         self.pending_success = False
         self.robot = {"wxid": "fixture_alice"}
         self.ai = {"provider": "compatible", "base_url": "https://fixture.invalid/v1", "model": "fixture-model",
-                   "thinking": None, "timeout_seconds": 60, "summary_prompt": "按主题梳理对话。", "has_api_key": False}
+                   "thinking": None, "timeout_seconds": 60, "summary_prompt": "按主题梳理对话。", "has_api_key": False, "api_key": ""}
+        self.trial_ai = {**self.ai, "model": "fixture-trial", "api_key": ""}
+        self.device_connected = False
+        self.qr_polls = 0
+        self.config = {"default_target": "文件传输助手", "step_delay": 0.6, "dry_run": True}
+        self.history = []
+        self.jobs = {}
+        if scenario != "empty":
+            self.add_job("00000000-0000-4000-8000-000000000002", "manual", "uncertain", CONVERSATIONS[1]["name"])
+            self.add_job("00000000-0000-4000-8000-000000000001", "chat_trial", "completed", CONVERSATIONS[0]["name"])
         self.routes = {}
         self.fail_paths = set()
         self.requests = []
@@ -154,6 +164,23 @@ class Fixtures:
 
     def warnings(self):
         return ["测试场景：一份消息分库缺少密钥，当前仅展示可读取的记录。"] if self.scenario == "partial" else []
+
+    def add_job(self, job_id, source, status, target, item_count=1, dry_run=False):
+        if job_id not in self.jobs:
+            created = BASE_MS + len(self.history) * 1000
+            self.history.insert(0, {"id": job_id, "created_ms": created,
+                                    "source": source, "status": status, "target": {"name": target}})
+            steps = ["已创建任务", "HTML 报告已生成，正在发送到原群" if source == "chat_trial" else "已准备消息"]
+            if status == "completed":
+                steps.append("演练完成" if dry_run else "发送完成")
+                item_status = "checked" if dry_run else "sent"
+            else:
+                steps.append("发送结果待核对")
+                item_status = status
+            self.jobs[job_id] = {"request_id": job_id, "status": status, "steps": steps,
+                                 "step_times_ms": [created, created + 450, created + 760],
+                                 "items": [item_status] * item_count, "screens": []}
+        return self.jobs[job_id]
 
     def messages(self, session):
         texts = ["今天先把账号准备流程走通，再核对群机器人的状态反馈。", "好的，添加群后先完成配置，再明确启用。", "这里是新的页面布局，大家可以看看信息是否清楚。",
@@ -198,12 +225,14 @@ class Fixtures:
             if "selected_account" in body:
                 self.selected_account = body["selected_account"]
             self.fail_paths = set(body.get("fail_paths", []))
+            self.device_connected = bool(body.get("device_connected", False))
             self.status.update({key: value for key, value in body.get("monitoring", {}).items() if key in self.status})
             return 200, {"scenario": self.scenario, "fixture_only": True}, None
         if path == "/__test__/state" and method == "GET":
             return 200, {"scenario": self.scenario, "selected_account": self.selected_account, "monitoring": self.status,
                          "groups": self.groups, "requests": self.requests, "fixture_only": True}, None
-        self.requests.append({"method": method, "path": path, "body": body})
+        logged = {k: ("***" if k in {"api_key", "code"} and v else v) for k, v in body.items()}
+        self.requests.append({"method": method, "path": path, "body": logged})
         self.requests = self.requests[-200:]
         if path in self.fail_paths or (self.scenario == "error" and path.startswith("/api/reader/")):
             return 503, {"detail": "测试场景：读取服务暂时不可用，请重试。"}, None
@@ -319,29 +348,81 @@ class Fixtures:
                     plugin.update({key: value for key, value in body.items() if value is not None})
                     return 200, plugin, None
         if path == "/api/reader/robot-contacts" and method == "GET":
-            return 200, [{"id": member["id"], "nickname": member["original_name"], "remark": member["remark"]} for member in MEMBERS], None
+            contacts = [{"id": m["id"], "nickname": m["original_name"], "remark": m["remark"]} for m in MEMBERS]
+            term = query.get("q", [""])[0].casefold()
+            return 200, [contact for contact in contacts if any(term in value.casefold() for value in contact.values())], None
         if path == "/api/reader/robot-account" and method in ("GET", "PUT"):
             if method == "PUT":
                 self.robot.update(wxid=body.get("wxid", ""))
             return 200, self.robot, None
         if path in ("/api/reader/global-ai", "/api/reader/trial-ai") and method in ("GET", "PUT"):
+            model = self.trial_ai if path.endswith("trial-ai") else self.ai
             if method == "PUT":
-                self.ai.update({key: value for key, value in body.items() if key != "api_key"})
-                self.ai["has_api_key"] = bool(body.get("api_key"))
-            return 200, {**self.ai, "api_key": ""}, None
+                model.update({key: value for key, value in body.items() if key != "api_key"})
+                if body.get("api_key"):
+                    model["has_api_key"] = True
+                    model["api_key"] = body["api_key"]
+            return 200, model, None
         if path == "/api/reader/plugins" and method == "GET":
             return 200, [{**item, "default_enabled": item["enabled"]} for item in self.defaults], None
+        plugin_match = re.fullmatch(r"/api/reader/plugins/([^/]+)", path)
+        if plugin_match and method == "PUT":
+            plugin = next((p for p in self.defaults if p["id"] == plugin_match[1]), None)
+            if not plugin:
+                return 404, {"detail": "测试插件不存在"}, None
+            plugin.update(body)
+            return 200, {**plugin, "default_enabled": plugin["enabled"]}, None
         if path == "/api/reader/trial-preview/status" and method == "GET":
             return 200, {"status": "idle", "steps": []}, None
         if path == "/api/reader/trial-request-preview" and method == "GET":
             return 200, {"text": "仅用于检查参数预览界面的合成文本，不会调用模型。"}, None
+        device = {"serial": "fixture-device", "state": "device", "model": "测试手机"}
+        if path == "/api/sender/history" and method == "GET":
+            offset = int(query.get("offset", [0])[0])
+            return 200, self.history[offset:offset + 50], None
+        if path == "/api/sender/jobs" and method == "POST":
+            return 202, self.add_job(body["request_id"], "manual", "completed", body["target"]["name"],
+                                     len(body["messages"]), body["mode"] == "dry_run"), None
+        job_match = re.fullmatch(r"/api/sender/jobs/([^/]+)", path)
+        if job_match and method == "GET" and job_match[1] in self.jobs:
+            return 200, self.jobs[job_match[1]], None
+        report = re.fullmatch(r"/api/sender/history/([^/]+)/(ai|trial-html|retry)", path)
+        if report and report[1] in self.jobs:
+            if method == "GET" and report[2] == "ai":
+                return 200, [{"msg": "测试模型响应", "model": "fixture-trial", "status": 200}], None
+            if method == "GET" and report[2] == "trial-html":
+                return 200, "<p>测试审判报告</p>".encode(), "text/html; charset=utf-8"
+            if method == "POST" and report[2] == "retry":
+                original = next(item for item in self.history if item["id"] == report[1])
+                return 202, self.add_job(str(uuid4()), "retry", "completed", original["target"]["name"]), None
+        if path.startswith("/api/sender/assets/") and method == "PUT":
+            return 200, {"asset_id": path.rsplit("/", 1)[1]}, None
+        if path == "/api/sender/screen" and method == "GET" and self.device_connected:
+            return 200, EMOJI_GIF, "image/gif"
+        if path == "/api/config" and method == "PATCH":
+            self.config.update(body)
+            return 200, {"ok": True, "changed": body, "config": self.config}, None
+        if path == "/api/sender/adb/restart" and method == "POST":
+            return 200, {"connected": self.device_connected}, None
+        if path == "/api/sender/adb/qr" and method == "POST":
+            self.qr_polls = 0
+            return 200, {"id": "fixture-qr", "expires_in": 120, "image": "/api/__fixtures__/picture.svg"}, None
+        if path == "/api/sender/adb/qr/fixture-qr/poll" and method == "POST":
+            self.qr_polls += 1
+            if self.qr_polls == 1:
+                return 200, {"status": "waiting"}, None
+            self.device_connected = True
+            return 200, {"status": "paired", "device": device, "device_count": 1}, None
+        if path in ("/api/sender/adb/connect", "/api/sender/adb/pair") and method == "POST":
+            self.device_connected = True
+            return 200, {"device": device, "device_count": 1}, None
         readonly = {
-            "/api/sender/status": {"connected": False}, "/api/sender/progress": {"running": False, "steps": []},
-            "/api/sender/history": [], "/api/sender/health": {"adb": {"status": "unknown", "detail": "开发回归测试不连接设备"}},
+            "/api/sender/status": {"connected": self.device_connected}, "/api/sender/progress": {"running": False, "steps": []},
+            "/api/sender/health": {"adb": {"status": "ready" if self.device_connected else "unknown", "detail": "测试连接状态"}},
             "/api/health": {"ok": True, "python": "fixture", "uiautomator2": "fixture", "fastapi": "fixture", "database": "fixture-memory", "database_exists": False},
-            "/api/config": {"default_target": "文件传输助手", "step_delay": 0.6, "dry_run": True},
+            "/api/config": self.config,
             "/api/logs": {"items": []}, "/api/stats": {"total": 0, "ok": 0, "dry_run": 0},
-            "/api/devices": {"adb": None, "devices": [], "ready": False, "hint": "开发回归测试不连接设备"}, "/api/reader/deliveries": {"items": []},
+            "/api/devices": {"adb": "fixture-adb", "devices": [device] if self.device_connected else [], "ready": self.device_connected, "hint": "隔离测试设备"}, "/api/reader/deliveries": {"items": []},
         }
         if method == "GET" and path in readonly:
             return 200, readonly[path], None
@@ -372,7 +453,11 @@ def make_handler(fixtures):
                     length = int(self.headers.get("Content-Length", 0))
                     if not 0 <= length <= 1_000_000:
                         return self.respond(413, {"detail": "Test request too large"})
-                    body = json.loads(self.rfile.read(length)) if length else {}
+                    data = self.rfile.read(length)
+                    if self.command == "PUT" and path.startswith("/api/sender/assets/"):
+                        body = {"bytes": length}
+                    else:
+                        body = json.loads(data) if length else {}
                     if not isinstance(body, dict):
                         raise ValueError("Expected a JSON object")
                     with fixtures.lock:
