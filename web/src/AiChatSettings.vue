@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Input as AInput, InputNumber as AInputNumber, InputTag as AInputTag, Select as ASelect, Switch as ASwitch } from '@arco-design/web-vue'
 import { api, type AiChatRoute } from './api'
 
 const props = defineProps<{ groupId: string }>()
+const emit = defineEmits<{ dirty: [boolean]; busy: [boolean] }>()
 const routes = ref<AiChatRoute[]>([])
 const draft = ref<AiChatRoute>()
 const busy = ref(false)
@@ -12,6 +13,10 @@ const saved = ref(false)
 const options = computed(() => routes.value.map(route => ({ label: route.id, value: route.id })))
 const dirty = computed(() => !!draft.value &&
   JSON.stringify(draft.value) !== JSON.stringify(routes.value.find(route => route.id === draft.value?.id)))
+watch(dirty, value => emit('dirty', value), { immediate: true })
+watch(busy, value => emit('busy', value), { immediate: true })
+let disposed = false
+onUnmounted(() => { disposed = true; emit('dirty', false); emit('busy', false) })
 const thinking = [{ label: '关闭', value: 'disabled' }, { label: '开启', value: 'enabled' }, { label: '服务商默认', value: 'default' }]
 
 function select(id: string) {
@@ -25,7 +30,9 @@ async function load() {
   busy.value = true
   error.value = ''
   try {
-    routes.value = await api.aiChatRoutes(props.groupId)
+    const result = await api.aiChatRoutes(props.groupId)
+    if (disposed) return
+    routes.value = result
     select(routes.value[0]?.id ?? '')
   } catch (cause) {
     error.value = (cause as Error).message
@@ -40,7 +47,9 @@ async function save() {
   error.value = ''
   try {
     const id = draft.value.id
-    routes.value = await api.saveAiChatRoute(props.groupId, draft.value)
+    const result = await api.saveAiChatRoute(props.groupId, draft.value)
+    if (disposed) return
+    routes.value = result
     select(id)
     saved.value = true
   } catch (cause) {

@@ -52,7 +52,7 @@ class Automation:
         with self._schema_lock:
             if self._schema_ready:
                 return
-            db.executescript("""
+            db.executescript(f"""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS rules (
                     group_id TEXT NOT NULL, keyword TEXT NOT NULL, config TEXT NOT NULL,
@@ -89,11 +89,11 @@ class Automation:
                     )
                     AND json_extract(config, '$.enabled') = 1
                     AND group_id LIKE '%@chatroom'
-                    GROUP BY group_id ORDER BY group_id LIMIT 10;
+                    GROUP BY group_id ORDER BY group_id LIMIT {MAX_MONITORED_GROUPS};
                 INSERT OR IGNORE INTO automation_migrations VALUES ('separate_monitored_groups');
                 UPDATE monitored_groups SET enabled=0 WHERE group_id IN (
                     SELECT group_id FROM monitored_groups WHERE enabled=1
-                    ORDER BY group_id LIMIT -1 OFFSET 10
+                    ORDER BY group_id LIMIT -1 OFFSET {MAX_MONITORED_GROUPS}
                 );
                 CREATE TABLE IF NOT EXISTS delivery_inputs (
                     id INTEGER PRIMARY KEY, event TEXT NOT NULL, rule TEXT NOT NULL

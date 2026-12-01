@@ -1,0 +1,356 @@
+"""Serve the built UI with isolated, in-memory fixtures for browser regression.
+
+Run from any directory: python web/tests/preview_server.py --port 8135
+Requires an existing web/dist build. This is a development test harness, not a
+product demo mode. It never imports the application server, reads local-data,
+connects to WeChat, proxies a request, or writes any fixture state to disk.
+
+POST /__test__/scenario with {"scenario":"partial", "delay_ms":600} resets
+fixtures. Scenarios: ready, empty, partial, error. Optional selected_account
+(string or null), fail_paths (exact API paths), and monitoring overrides permit
+targeted tests. GET /__test__/state exposes test state and recent request records.
+"""
+
+from __future__ import annotations
+
+import argparse
+from copy import deepcopy
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+from pathlib import Path
+import re
+import threading
+import time
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+DIST = Path(__file__).resolve().parents[1] / "dist"
+SCENARIOS = {"ready", "empty", "partial", "error"}
+BASE_MS = 1_796_083_200_000
+ACCOUNTS = [
+    {"account": "fixture_alice", "database_path": "D:/fixture-only/alice/db_storage",
+     "nickname": "林知夏（测试）", "wechat_id": "fixture-alice", "current_login": True,
+     "keys_available": True, "avatar_url": "/api/__fixtures__/avatar-a.svg"},
+    {"account": "fixture_bob", "database_path": "D:/fixture-only/bob/db_storage",
+     "nickname": "陈一舟（测试）", "wechat_id": "fixture-bob", "current_login": False,
+     "keys_available": True, "avatar_url": "/api/__fixtures__/avatar-b.svg"},
+]
+CONVERSATIONS = [
+    {"id": "fixture_design@chatroom", "name": "产品设计讨论组", "kind": "group", "timestamp_ms": BASE_MS},
+    {"id": "fixture_reading@chatroom", "name": "周末读书会", "kind": "group", "timestamp_ms": BASE_MS - 180_000},
+    {"id": "fixture_frontend@chatroom", "name": "前端学习小组", "kind": "group", "timestamp_ms": BASE_MS - 360_000},
+    {"id": "fixture_friend", "name": "许见山（测试）", "kind": "private", "timestamp_ms": BASE_MS - 540_000},
+]
+MEMBERS = [
+    {"id": "fixture_alice", "name": "知夏", "group_nickname": "知夏", "original_name": "林知夏（测试）", "remark": ""},
+    {"id": "fixture_friend", "name": "见山", "group_nickname": "见山", "original_name": "许见山（测试）", "remark": "设计伙伴"},
+    {"id": "fixture_bob", "name": "一舟", "group_nickname": "一舟", "original_name": "陈一舟（测试）", "remark": ""},
+]
+
+
+def field(key, label, kind="input", **extra):
+    return {"key": key, "label": label, "type": kind, "max_length": 4000,
+            "placeholder": "", **extra}
+
+
+PLUGINS = [
+    {"id": "self_intro", "name": "机器人介绍", "description": "收到呼唤时介绍自己的能力，让群友知道可以如何使用机器人。",
+     "group": "基础能力", "enabled": True, "assistant_name": "小知", "intro_reply": "你好，我是群里的小助手。",
+     "fields": [field("assistant_name", "机器人称呼"), field("intro_reply", "介绍内容", "textarea")]},
+    {"id": "activity_stats", "name": "发言统计", "description": "查看群成员的每日活跃情况，了解群里的讨论节奏。", "group": "基础能力", "enabled": True, "fields": []},
+    {"id": "group_order", "name": "群聊秩序", "description": "管理本群管理员与处理记录，帮助维护清晰的群聊规则。", "group": "群管理", "enabled": False, "admin_ids": ["fixture_alice"], "fields": []},
+    {"id": "chat_trial", "name": "群聊审判", "description": "根据群规则核对消息与证据，生成可查看的审判报告。", "group": "AI 能力", "enabled": False,
+     "trial_hours": 1, "trial_limit": 300, "trial_cooldown": 120, "trial_warning_hours": 24, "trial_auto_warn": False,
+     "trial_judges": "", "trial_clerk": "", "trial_intro": "请根据群规判断。", "trial_prompt": "不得重复处罚已经处理的发言。", "trial_summary": "清晰列出证据。",
+     "fields": [field("trial_hours", "消息时间范围（小时）", "number", max=24), field("trial_limit", "最多消息条数", "number", max=5000),
+                field("trial_cooldown", "触发间隔（秒）", "number", max=86400), field("trial_auto_warn", "自动记录警告", "switch"),
+                field("trial_intro", "介绍", "textarea"), field("trial_prompt", "群规", "textarea"), field("trial_summary", "汇总要求", "textarea")]},
+    {"id": "ai_chat", "name": "AI 对话", "description": "按本群的触发词与模型设置回复对话。", "group": "AI 能力", "enabled": False, "fields": []},
+    {"id": "chat_summary", "name": "聊天梳理", "description": "按日期梳理群聊主题，生成便于回顾的内容。", "group": "AI 能力", "enabled": False, "global_enabled": False, "fields": []},
+]
+for plugin in PLUGINS:
+    plugin.setdefault("global_enabled", True)
+    plugin.update(version="fixture", capability="fixture", order=0)
+
+
+def svg_asset(name):
+    if name == "picture.svg":
+        return '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="260" viewBox="0 0 480 260"><rect width="480" height="260" rx="20" fill="#edf3fc"/><rect x="28" y="28" width="106" height="204" rx="12" fill="#d6e2f5"/><rect x="154" y="28" width="298" height="46" rx="10" fill="white"/><rect x="154" y="90" width="298" height="142" rx="10" fill="white"/><path d="M180 121h110m-110 26h238m-238 26h190" stroke="#adc2e6" stroke-width="10" stroke-linecap="round"/><text x="30" y="252" font-size="11" fill="#687386">SYNTHETIC UI FIXTURE</text></svg>'
+    letter, background = ("A", "#dfe9fb") if name == "avatar-a.svg" else ("B", "#dcf0e6")
+    return f'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="16" fill="{background}"/><text x="32" y="43" text-anchor="middle" fill="#45648b" font-family="sans-serif" font-size="30">{letter}</text></svg>'
+
+
+class Fixtures:
+    def __init__(self, scenario="ready", delay_ms=0):
+        self.lock = threading.RLock()
+        self.reset(scenario, delay_ms)
+
+    def reset(self, scenario, delay_ms=0):
+        if scenario not in SCENARIOS:
+            raise ValueError("Unknown fixture scenario")
+        self.scenario = scenario
+        self.delay_ms = max(0, min(int(delay_ms), 10_000))
+        self.accounts = deepcopy(ACCOUNTS) if scenario != "empty" else []
+        if scenario == "partial":
+            self.accounts[1]["keys_available"] = False
+        self.selected_account = self.accounts[0]["account"] if self.accounts else None
+        self.groups = [{"group_id": item["id"], "name": item["name"], "original_name": item["name"], "remark": "", "enabled": index == 0}
+                       for index, item in enumerate(CONVERSATIONS[:2])] if self.accounts else []
+        self.plugins = {}
+        self.defaults = deepcopy(PLUGINS)
+        self.status = {"enabled": False, "running": False, "error": None, "last_success_at": None,
+                       "interval_seconds": 5, "mock_enabled": False}
+        self.pending_success = False
+        self.robot = {"wxid": "fixture_alice"}
+        self.ai = {"provider": "compatible", "base_url": "https://fixture.invalid/v1", "model": "fixture-model",
+                   "thinking": None, "timeout_seconds": 60, "summary_prompt": "按主题梳理对话。", "has_api_key": False}
+        self.routes = {}
+        self.fail_paths = set()
+        self.requests = []
+
+    @property
+    def selected(self):
+        return next((account for account in self.accounts if account["account"] == self.selected_account), None)
+
+    def warnings(self):
+        return ["测试场景：一份消息分库缺少密钥，当前仅展示可读取的记录。"] if self.scenario == "partial" else []
+
+    def messages(self, session):
+        texts = ["今天先把账号准备流程走通，再核对群机器人的状态反馈。", "好的，添加群后先完成配置，再明确启用。", "这里是新的页面布局，大家可以看看信息是否清楚。",
+                 "搜索和返回时能保留上下文，使用起来会顺畅很多。", "图片暂时缺失时，文字内容仍然应当可以阅读。", "我补充了群规则，稍后一起核对。"]
+        items = []
+        for index in range(42):
+            member = MEMBERS[index % len(MEMBERS)]
+            message = {"messageId": f"{self.selected_account}:{session}:{index}", "timestampMs": BASE_MS - index * 120_000,
+                       "direction": "out" if member["id"] == self.selected_account else "in", "kind": "text", "type_code": 1,
+                       "sender": {"username": member["id"], "display_name": member["name"]}, "text": texts[index % len(texts)]}
+            if self.selected_account == "fixture_bob":
+                message["text"] = "[备用测试账号] " + message["text"]
+            if index in (2, 15):
+                message.update(kind="other", type_code=3, text="")
+                message["image"] = ({"status": "missing", "detail": "测试场景中的本地图片不存在"} if self.scenario == "partial"
+                                    else {"status": "original", "url": "/api/__fixtures__/picture.svg"})
+            if index == 4:
+                message.update(kind="quote", type_code=49, text="这条建议已经记录。", quotes=[{"sender": "见山", "text": "先确认群配置，再启动监听。"}])
+            items.append(message)
+        return items
+
+    def handle(self, method, path, query, body):
+        """Return (HTTP status, JSON value or bytes, optional content type)."""
+        if path == "/__test__/scenario" and method == "POST":
+            self.reset(body.get("scenario", "ready"), body.get("delay_ms", 0))
+            if "selected_account" in body:
+                self.selected_account = body["selected_account"]
+            self.fail_paths = set(body.get("fail_paths", []))
+            self.status.update({key: value for key, value in body.get("monitoring", {}).items() if key in self.status})
+            return 200, {"scenario": self.scenario, "fixture_only": True}, None
+        if path == "/__test__/state" and method == "GET":
+            return 200, {"scenario": self.scenario, "selected_account": self.selected_account, "monitoring": self.status,
+                         "groups": self.groups, "requests": self.requests, "fixture_only": True}, None
+        self.requests.append({"method": method, "path": path, "body": body})
+        self.requests = self.requests[-200:]
+        if path in self.fail_paths or (self.scenario == "error" and path.startswith("/api/reader/")):
+            return 503, {"detail": "测试场景：读取服务暂时不可用，请重试。"}, None
+        if method == "GET" and path in ("/api/__fixtures__/avatar-a.svg", "/api/__fixtures__/avatar-b.svg", "/api/__fixtures__/picture.svg"):
+            return 200, svg_asset(path.rsplit("/", 1)[-1]).encode(), "image/svg+xml"
+        if path == "/api/reader/local-accounts" and method == "GET":
+            return 200, {"items": self.accounts, "selected": self.selected, "note": ""}, None
+        if path == "/api/reader/local-account" and method == "PUT":
+            candidate = next((item for item in self.accounts if item["account"] == body.get("account") and item["database_path"] == body.get("database_path")), None)
+            if not candidate:
+                return 404, {"detail": "测试账号不存在"}, None
+            if self.status["enabled"] or self.status["running"]:
+                return 409, {"detail": "切换账号前请先停止后台监听"}, None
+            self.selected_account = candidate["account"]
+            self.status["last_success_at"] = None
+            return 200, candidate, None
+        if path == "/api/reader/local-keys/refresh" and method == "POST":
+            for account in self.accounts:
+                account["keys_available"] = True
+            return 200, {"accounts": [], "checked_databases": 3, "recovered_databases": 0, "scanned": False, "note": "仅测试内存状态，未读取任何进程或数据库。"}, None
+        if path == "/api/reader/recent" and method == "GET":
+            if not self.selected:
+                return 409, {"detail": "请先选择读取账号"}, None
+            recent = [{"session_id": CONVERSATIONS[0]["id"], "source_message_id": item["messageId"], "sender": item["sender"]["display_name"],
+                       "timestamp_ms": item["timestampMs"], "text": item["text"], "kind": item["kind"], "image": item.get("image")}
+                      for item in self.messages(CONVERSATIONS[0]["id"])[:int(query.get("limit", [5])[0])]]
+            return 200, {"account": self.selected_account, "database_path": self.selected["database_path"], "items": recent, "warnings": self.warnings()}, None
+        if path == "/api/reader/history/conversations" and method == "GET":
+            term, kind = query.get("q", [""])[0].lower(), query.get("kind", ["all"])[0]
+            items = [item for item in CONVERSATIONS if self.accounts and (kind == "all" or item["kind"] == kind) and term in (item["name"] + item["id"]).lower()]
+            offset = int(query.get("offset", [0])[0])
+            return 200, {"items": items[offset:offset + 20], "has_more": offset + 20 < len(items)}, None
+        if path == "/api/reader/history/details" and method == "GET":
+            item = next((item for item in CONVERSATIONS if item["id"] == query.get("session_id", [""])[0]), None)
+            return (200, {**item, "original_name": item["name"], "remark": ""}, None) if item else (404, {"detail": "会话不存在"}, None)
+        if path == "/api/reader/history/messages" and method == "GET":
+            if not self.selected:
+                return 409, {"detail": "请先选择读取账号"}, None
+            items = self.messages(query.get("session_id", [CONVERSATIONS[0]["id"]])[0])
+            offset = int(query.get("offset", [0])[0])
+            return 200, {"items": items[offset:offset + 18], "has_more": offset + 18 < len(items), "warnings": self.warnings(), "account_ref": self.selected_account.ljust(24, "0")}, None
+        if path == "/api/reader/history/export" and method == "GET":
+            return 200, "# 合成聊天记录\n\n本文件仅来自开发回归测试内存 fixture。\n".encode(), "text/plain; charset=utf-8"
+        if path == "/api/reader/status":
+            if method == "PUT":
+                enabled = bool(body.get("enabled"))
+                if enabled and not any(group["enabled"] for group in self.groups):
+                    return 409, {"detail": "请先启用至少一个监听群"}, None
+                if enabled != self.status["enabled"]:
+                    self.status["last_success_at"] = None
+                self.status.update(enabled=enabled, running=False, error=None)
+                if "interval_seconds" in body:
+                    interval = int(body["interval_seconds"])
+                    if not 1 <= interval <= 100:
+                        return 422, {"detail": "读取间隔需在 1–100 秒之间"}, None
+                    self.status["interval_seconds"] = interval
+                self.pending_success = enabled
+                return 200, self.status, None
+            if method == "GET":
+                if self.pending_success and self.status["enabled"]:
+                    self.status["last_success_at"] = datetime.now(timezone.utc).isoformat()
+                    self.pending_success = False
+                return 200, self.status, None
+        if path == "/api/reader/monitored-groups":
+            if method == "GET":
+                return 200, self.groups, None
+            if method == "PUT":
+                group = {key: body[key] for key in ("group_id", "name", "enabled")}
+                self.groups = [item for item in self.groups if item["group_id"] != group["group_id"]] + [group]
+                return 200, group, None
+        match = re.fullmatch(r"/api/reader/monitored-groups/([^/]+)(?:/(.*))?", path)
+        if match:
+            group_id, suffix = match.groups()
+            if suffix is None and method == "DELETE":
+                self.groups = [group for group in self.groups if group["group_id"] != group_id]
+                self.plugins.pop(group_id, None)
+                return 200, {"ok": True}, None
+            if suffix == "members" and method == "GET":
+                return 200, MEMBERS, None
+            plugins = self.plugins.setdefault(group_id, deepcopy(self.defaults))
+            if suffix == "plugins" and method == "GET":
+                return 200, plugins, None
+            if suffix and suffix.startswith("plugins/ai_chat/routes"):
+                routes = self.routes.setdefault(group_id, [{"id": "default", "provider": "compatible", "model_alias": "默认模型", "has_api_key": False,
+                    "base_url": "https://fixture.invalid/v1", "timeout_seconds": 60, "prefixes": ["小知"], "strip_prefixes": [],
+                    "model": {"id": "fixture-model", "thinking": None, "web_search": False}}])
+                if method == "PUT" and suffix.endswith("/default"):
+                    routes[0].update(body)
+                if method in ("GET", "PUT"):
+                    return 200, routes, None
+            if suffix and suffix.startswith("plugins/") and method == "PUT":
+                plugin = next((item for item in plugins if item["id"] == suffix.split("/")[1]), None)
+                if plugin:
+                    plugin.update({key: value for key, value in body.items() if value is not None})
+                    return 200, plugin, None
+        if path == "/api/reader/robot-contacts" and method == "GET":
+            return 200, [{"id": member["id"], "nickname": member["original_name"], "remark": member["remark"]} for member in MEMBERS], None
+        if path == "/api/reader/robot-account" and method in ("GET", "PUT"):
+            if method == "PUT":
+                self.robot.update(wxid=body.get("wxid", ""))
+            return 200, self.robot, None
+        if path in ("/api/reader/global-ai", "/api/reader/trial-ai") and method in ("GET", "PUT"):
+            if method == "PUT":
+                self.ai.update({key: value for key, value in body.items() if key != "api_key"})
+                self.ai["has_api_key"] = bool(body.get("api_key"))
+            return 200, {**self.ai, "api_key": ""}, None
+        if path == "/api/reader/plugins" and method == "GET":
+            return 200, [{**item, "default_enabled": item["enabled"]} for item in self.defaults], None
+        if path == "/api/reader/trial-preview/status" and method == "GET":
+            return 200, {"status": "idle", "steps": []}, None
+        if path == "/api/reader/trial-request-preview" and method == "GET":
+            return 200, {"text": "仅用于检查参数预览界面的合成文本，不会调用模型。"}, None
+        readonly = {
+            "/api/sender/status": {"connected": False}, "/api/sender/progress": {"running": False, "steps": []},
+            "/api/sender/history": [], "/api/sender/health": {"adb": {"status": "unknown", "detail": "开发回归测试不连接设备"}},
+            "/api/health": {"ok": True, "python": "fixture", "uiautomator2": "fixture", "fastapi": "fixture", "database": "fixture-memory", "database_exists": False},
+            "/api/config": {"default_target": "文件传输助手", "step_delay": 0.6, "dry_run": True},
+            "/api/logs": {"items": []}, "/api/stats": {"total": 0, "ok": 0, "dry_run": 0},
+            "/api/devices": {"adb": None, "devices": [], "ready": False, "hint": "开发回归测试不连接设备"}, "/api/reader/deliveries": {"items": []},
+        }
+        if method == "GET" and path in readonly:
+            return 200, readonly[path], None
+        return (404 if method == "GET" else 405), {"detail": "此隔离测试服务未实现该接口；请求不会转发到真实服务。"}, None
+
+
+def make_handler(fixtures):
+    class Handler(BaseHTTPRequestHandler):
+        def respond(self, status, data, content_type=None):
+            payload = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", content_type or "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Fixture-Only", "true")
+            self.end_headers()
+            if self.command != "HEAD":
+                try:
+                    self.wfile.write(payload)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        def dispatch(self):
+            parsed = urlsplit(self.path)
+            path = unquote(parsed.path)
+            if path.startswith(("/api/", "/__test__/")):
+                try:
+                    length = int(self.headers.get("Content-Length", 0))
+                    if not 0 <= length <= 1_000_000:
+                        return self.respond(413, {"detail": "Test request too large"})
+                    body = json.loads(self.rfile.read(length)) if length else {}
+                    if not isinstance(body, dict):
+                        raise ValueError("Expected a JSON object")
+                    with fixtures.lock:
+                        delay = fixtures.delay_ms if path.startswith("/api/") else 0
+                    if delay:
+                        time.sleep(delay / 1000)
+                    with fixtures.lock:
+                        response = deepcopy(fixtures.handle(self.command, path, parse_qs(parsed.query), body))
+                    return self.respond(*response)
+                except (ValueError, KeyError, TypeError) as exc:
+                    return self.respond(400, {"detail": f"Invalid fixture request: {exc}"})
+            if self.command not in ("GET", "HEAD"):
+                return self.respond(405, {"detail": "Only fixture API writes are allowed"})
+            target = (DIST / path.lstrip("/")).resolve()
+            if not target.is_relative_to(DIST.resolve()):
+                return self.respond(403, {"detail": "Path outside built UI"})
+            if not target.is_file() and not target.suffix:
+                target = DIST / "index.html"
+            if not target.is_file():
+                return self.respond(404, {"detail": "Build web/dist before starting this test server"})
+            kind = {".js": "application/javascript", ".css": "text/css", ".svg": "image/svg+xml"}.get(target.suffix)
+            return self.respond(200, target.read_bytes(), kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+
+        do_GET = dispatch
+        do_HEAD = dispatch
+        do_POST = dispatch
+        do_PUT = dispatch
+        do_PATCH = dispatch
+        do_DELETE = dispatch
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--port", type=int, default=8135)
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="ready")
+    parser.add_argument("--delay-ms", type=int, default=0)
+    args = parser.parse_args()
+    if not (DIST / "index.html").is_file():
+        parser.error("web/dist/index.html is missing; build the frontend first")
+    fixtures = Fixtures(args.scenario, args.delay_ms)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(fixtures))
+    print(f"Fixture-only browser test server: http://127.0.0.1:{args.port} ({args.scenario})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

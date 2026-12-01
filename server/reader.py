@@ -249,11 +249,15 @@ def set_global_ai(settings: global_ai.Settings):
 log = structlog.get_logger("wechat_bot.reader")
 automation = Automation(Path(__file__).resolve().parent.parent / "automation.db")
 reader_status = {"enabled": False, "running": False, "error": None, "last_success_at": None, "interval_seconds": 5}
+monitoring_control_lock = Lock()
+monitoring_generation = 0
 monitoring_wake: asyncio.Event | None = None
 profile_path = Path(__file__).resolve().parent.parent / "local-data" / "reader-profile.json"
 
 
-def poll_once():
+def poll_once(generation: int | None = None):
+    if generation is None:
+        generation = monitoring_generation
     groups = {item["group_id"] for item in automation.monitored_groups() if item["enabled"]}
     if not groups:
         return False
@@ -261,7 +265,7 @@ def poll_once():
     source_id = local_account_id(source)
     errors = []
     for group_id in sorted(groups):
-        if not reader_status["enabled"]:
+        if not reader_status["enabled"] or generation != monitoring_generation:
             break
         try:
             poll_group(source, automation, group_id, source_id)
@@ -270,35 +274,47 @@ def poll_once():
             log.warning("desktop_group_poll_failed", group_id=group_id, error=str(exc))
     if errors:
         raise SourceError(errors[0])
-    return bool(reader_status["enabled"])
+    return bool(reader_status["enabled"] and generation == monitoring_generation)
 
 
 @asynccontextmanager
 async def reader_lifespan(app):
-    global monitoring_wake
+    global monitoring_wake, monitoring_generation
     await asyncio.to_thread(automation.recover_interrupted)
     enabled = await asyncio.to_thread(automation.monitoring_enabled, os.getenv("WECHAT_BOT_POLL") == "1")
     interval = await asyncio.to_thread(automation.monitoring_interval)
-    reader_status.update(enabled=enabled, running=False, error=None, last_success_at=None, interval_seconds=interval)
+    with monitoring_control_lock:
+        monitoring_generation += 1
+        reader_status.update(enabled=enabled, running=False, error=None, last_success_at=None, interval_seconds=interval)
     stop = asyncio.Event()
     wake = monitoring_wake = asyncio.Event()
 
     async def worker():
         while not stop.is_set():
             wake.clear()
-            if reader_status["enabled"]:
-                reader_status["running"] = True
+            with monitoring_control_lock:
+                enabled = reader_status["enabled"]
+                generation = monitoring_generation
+                if enabled:
+                    reader_status["running"] = True
+            if enabled:
                 try:
-                    if await asyncio.to_thread(poll_once):
-                        reader_status["last_success_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-                    reader_status["error"] = None
+                    succeeded = await asyncio.to_thread(poll_once, generation)
+                    with monitoring_control_lock:
+                        if generation == monitoring_generation and reader_status["enabled"]:
+                            if succeeded:
+                                reader_status["last_success_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            reader_status["error"] = None
                 except Exception as exc:
                     error = str(exc) if isinstance(exc, SourceError) else type(exc).__name__
-                    if reader_status["error"] != error:
-                        log.warning("desktop_poll_unavailable", error=error)
-                    reader_status["error"] = error
+                    with monitoring_control_lock:
+                        if generation == monitoring_generation and reader_status["enabled"]:
+                            if reader_status["error"] != error:
+                                log.warning("desktop_poll_unavailable", error=error)
+                            reader_status["error"] = error
                 finally:
-                    reader_status["running"] = False
+                    with monitoring_control_lock:
+                        reader_status["running"] = False
             try:
                 await asyncio.wait_for(wake.wait(), timeout=reader_status["interval_seconds"])
             except TimeoutError:
@@ -316,7 +332,8 @@ async def reader_lifespan(app):
 
 @router.get("/status")
 def status() -> dict:
-    return {**reader_status, "mock_enabled": os.getenv("WECHAT_BOT_MOCK") == "1"}
+    with monitoring_control_lock:
+        return {**reader_status, "mock_enabled": os.getenv("WECHAT_BOT_MOCK") == "1"}
 
 
 class MonitoringSettings(BaseModel):
@@ -324,16 +341,27 @@ class MonitoringSettings(BaseModel):
     interval_seconds: int | None = Field(default=None, ge=1, le=100)
 
 
+def update_monitoring(settings: MonitoringSettings):
+    global monitoring_generation
+    # Serialize account selection and listener changes, including their persisted state.
+    with monitoring_control_lock:
+        changed = settings.enabled != reader_status["enabled"]
+        if settings.enabled and changed and not any(group["enabled"] for group in automation.monitored_groups()):
+            raise HTTPException(409, "请先启用至少一个监听群")
+        automation.set_monitoring(settings.enabled, settings.interval_seconds)
+        if changed:
+            monitoring_generation += 1
+            reader_status["error"] = None
+            if settings.enabled:
+                reader_status["last_success_at"] = None
+        reader_status["enabled"] = settings.enabled
+        if settings.interval_seconds is not None:
+            reader_status["interval_seconds"] = settings.interval_seconds
+
+
 @router.put("/status")
 async def set_status(settings: MonitoringSettings) -> dict:
-    if settings.enabled and not reader_status["enabled"] and not any(
-        group["enabled"] for group in await asyncio.to_thread(automation.monitored_groups)
-    ):
-        raise HTTPException(409, "请先启用至少一个监听群")
-    await asyncio.to_thread(automation.set_monitoring, settings.enabled, settings.interval_seconds)
-    reader_status.update(enabled=settings.enabled, error=None)
-    if settings.interval_seconds is not None:
-        reader_status["interval_seconds"] = settings.interval_seconds
+    await asyncio.to_thread(update_monitoring, settings)
     if monitoring_wake is not None:
         monitoring_wake.set()
     log.info("desktop_polling_changed", enabled=settings.enabled, interval_seconds=reader_status["interval_seconds"])
@@ -523,7 +551,7 @@ def matching_profile(selection: ReaderProfile):
 def open_local_account(selected: ReaderProfile | None, count: int) -> SqlCipherReader:
     if not selected:
         if count:
-            raise SourceError("有多个账号，请在 Web 的「微信初始化」页选择账号，或运行 python -m server.recent_history --web 打开本地选择页")
+            raise SourceError("有多个账号，请在 Web 的「账号与读取」页选择账号，或运行 python -m server.recent_history --web 打开本地选择页")
         raise SourceError("未发现微信数据目录；自定义位置可通过 WECHAT_DATA_DIR 指定")
     path = Path(selected.database_path)
     # A shared manifest is validated against the files under this candidate's root.
@@ -533,7 +561,7 @@ def open_local_account(selected: ReaderProfile | None, count: int) -> SqlCipherR
     profile = matching_profile(selected)
     if profile and profile.database_key.get_secret_value():
         return SqlCipherReader(path, profile.database_key.get_secret_value(), selected.account)
-    raise SourceError("未找到所选账号的逐库密钥清单，请在「微信初始化」页点击「重新读取」；"
+    raise SourceError("未找到所选账号的逐库密钥清单，请在「账号与读取」页重试读取；"
                       "也可将已有的 all_keys.json 或 database-keys.json 放在 local-data/<账号 ID>/")
 
 
@@ -608,18 +636,23 @@ def list_local_accounts():
 
 @local_history_router.put("/local-account", response_model=LocalAccountDisplay)
 def choose_local_account(selection: ReaderProfile):
-    try:
-        items, current = local_account_choices()
-        statuses = local_account_status(items, profile_path.parent)
-    except SourceError as exc:
-        raise HTTPException(422, str(exc)) from None
-    chosen = next((item for item in items if item == selection), None)
-    if not chosen:
-        raise HTTPException(404, "所选账号目录已不存在，请刷新列表")
-    monitoring = reader_status["enabled"] or reader_status["running"]
-    if chosen != current and (monitoring or (automation.path.is_file() and automation.monitoring_enabled())):
-        raise HTTPException(409, "切换账号前请先停止后台监听")
-    save_account_selection(chosen)
+    global monitoring_generation
+    with monitoring_control_lock:
+        try:
+            items, current = local_account_choices()
+            statuses = local_account_status(items, profile_path.parent)
+        except SourceError as exc:
+            raise HTTPException(422, str(exc)) from None
+        chosen = next((item for item in items if item == selection), None)
+        if not chosen:
+            raise HTTPException(404, "所选账号目录已不存在，请刷新列表")
+        monitoring = reader_status["enabled"] or reader_status["running"]
+        if chosen != current and (monitoring or (automation.path.is_file() and automation.monitoring_enabled())):
+            raise HTTPException(409, "切换账号前请先停止后台监听，并等待当前读取结束")
+        save_account_selection(chosen)
+        if chosen != current:
+            monitoring_generation += 1
+            reader_status.update(last_success_at=None, error=None)
     return display_local_account(chosen, len(items), **statuses.get((chosen.account, chosen.database_path), {}))
 
 

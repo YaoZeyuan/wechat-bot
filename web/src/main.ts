@@ -12,14 +12,15 @@ import ChatHistory from './ChatHistory.vue'
 import PluginCatalog from './PluginCatalog.vue'
 import SenderHistory from './SenderHistory.vue'
 import WirelessDebug from './WirelessDebug.vue'
+import WorkspaceEntry from './WorkspaceEntry.vue'
 
 if (window.location.pathname === '/history-check') {
-  createApp(ReaderSetup, { standalone: true }).use(Button).mount('#app')
+  createApp(ReaderSetup, { standalone: true }).use(Button).use(Alert).use(Modal).mount('#app')
 } else {
   const router = createRouter({
     history: createWebHistory(),
     routes: [
-      { path: '/', redirect: '/sender' },
+      { path: '/', component: WorkspaceEntry },
       { path: '/sender', component: App },
       { path: '/sender-history', component: SenderHistory },
       { path: '/wireless-debug', component: WirelessDebug },

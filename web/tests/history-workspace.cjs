@@ -1,0 +1,281 @@
+// Run with: node web/tests/history-workspace.cjs
+// Exercises the real setup script with Vue reactivity and an entirely local API fixture.
+// No browser storage, WeChat process, database, network or sending interface is used.
+const fs = require('node:fs')
+const path = require('node:path')
+const assert = require('node:assert/strict')
+const { test, beforeEach } = require('node:test')
+const ts = require('typescript')
+const vue = require('vue')
+const compiler = require('vue/compiler-sfc')
+
+const sourceDirectory = path.resolve(__dirname, '../src')
+const component = compiler.parse(fs.readFileSync(path.join(sourceDirectory, 'ChatHistory.vue'), 'utf8'))
+assert.deepEqual(component.errors, [])
+const template = compiler.compileTemplate({ source: component.descriptor.template.content, filename: 'ChatHistory.vue', id: 'history-regression' })
+assert.deepEqual(template.errors, [])
+
+function transpile(source) {
+  return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+}
+
+const cache = {}
+new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'historyWorkspaceState.ts'), 'utf8')))(cache)
+const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
+const createSetup = new Function('require', 'exports', transpile(component.descriptor.scriptSetup.content) + expose)
+
+const accountA = { account: 'fixture-a', database_path: 'fixture/account-a', keys_available: true, nickname: 'Fixture A' }
+const accountB = { account: 'fixture-b', database_path: 'fixture/account-b', keys_available: true, nickname: 'Fixture B' }
+const groups = [
+  { id: 'group-a', name: 'Group A', kind: 'group', timestamp_ms: 1 },
+  { id: 'group-b', name: 'Group B', kind: 'group', timestamp_ms: 2 },
+]
+function message(id) { return { messageId: id, text: 'Synthetic fixture', kind: 'text', direction: 'in', timestampMs: 1, sender: { username: 'fixture' }, type_code: 1 } }
+function page(items, has_more = false, account_ref = 'fixture-account-reference') { return { items, has_more, account_ref } }
+
+function timelineFixture(scrollHeight = 1000, clientHeight = 400) {
+  let top = 0
+  const element = { scrollHeight, clientHeight }
+  Object.defineProperty(element, 'scrollTop', {
+    get: () => top,
+    set: value => { top = Math.max(0, Math.min(value, element.scrollHeight - element.clientHeight)) },
+  })
+  return vue.markRaw(element)
+}
+
+function harness(options = {}) {
+  const route = vue.reactive({ path: '/history', query: options.query || {}, fullPath: '/history' })
+  const calls = { accounts: 0, messages: [], saves: [], pushes: [], lists: [] }
+  let onUnmount
+  let closed = false
+  const account = options.account || accountA
+  const api = {
+    localReaderAccounts: async () => { calls.accounts++; return { selected: account, items: [account] } },
+    conversations: async (q, kind, offset) => { calls.lists.push({ q, kind, offset }); return options.conversations ? options.conversations(q, kind, offset) : page(groups) },
+    conversationDetails: async id => ({ ...groups.find(group => group.id === id), id }),
+    conversationMessages: async (id, offset) => { calls.messages.push({ id, offset }); return options.messages ? options.messages(id, offset) : page([message(id + '-1')]) },
+    monitoredGroups: async () => options.configuredGroups || [],
+    saveMonitoredGroup: async value => { calls.saves.push(value); return value },
+  }
+  function assign(target) {
+    route.path = target.path
+    route.query = { ...(target.query || {}) }
+    route.fullPath = target.path + '?' + new URLSearchParams(Object.entries(route.query).filter(([, value]) => value !== undefined)).toString()
+  }
+  assign(route)
+  const history = [{ path: route.path, query: { ...route.query } }]
+  const router = {
+    push: async target => { calls.pushes.push(target); history.push(target); assign(target) },
+    replace: async target => { history[history.length - 1] = target; assign(target) },
+    back: async () => { if (history.length > 1) { history.pop(); assign(history[history.length - 1]) } },
+  }
+  const scope = vue.effectScope()
+  const vm = scope.run(() => createSetup(name => {
+    if (name === 'vue') return { ...vue, onMounted: () => {}, onBeforeUnmount: fn => { onUnmount = fn } }
+    if (name === 'vue-router') return { useRoute: () => route, useRouter: () => router }
+    if (name === './api') return { api }
+    if (name === './historyWorkspaceState') return cache
+    if (name === '@arco-design/web-vue' || name === './MessageImage.vue') return {}
+    throw new Error('Unexpected setup dependency: ' + name)
+  }, {}))
+  return {
+    vm, calls, route, router,
+    close() { if (!closed) { onUnmount(); scope.stop(); closed = true } },
+  }
+}
+
+async function settle() {
+  for (let step = 0; step < 8; step++) {
+    await vue.nextTick()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+}
+
+beforeEach(() => cache.clearHistoryWorkspace())
+
+test('deep links restore the conversation and filters; browser back follows the selected conversation', async t => {
+  const app = harness({ query: { session: 'group-a', q: 'Group', kind: 'group' } })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  assert.equal(app.vm.selected.value.id, 'group-a')
+  assert.equal(app.vm.query.value, 'Group')
+  assert.equal(app.vm.kind.value, 'group')
+  await app.vm.chooseConversation(groups[1]); await settle()
+  assert.equal(app.route.query.session, 'group-b')
+  assert.equal(app.route.query.q, 'Group')
+  await app.router.back(); await settle()
+  assert.equal(app.vm.selected.value.id, 'group-a')
+  assert.deepEqual(app.vm.messages.value.map(item => item.messageId), ['group-a-1'])
+  app.vm.query.value = 'B'
+  await app.vm.applySearch(); await settle()
+  assert.equal(app.route.query.q, 'B')
+  assert.equal(app.calls.lists.at(-1).q, 'B')
+})
+
+test('adding a group saves it paused and carries the return URL; existing paused groups are not rewritten', async t => {
+  const app = harness({ query: { session: 'group-a', q: 'Group', kind: 'group' } })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  await app.vm.configureRobot(); await settle()
+  assert.deepEqual(app.calls.saves, [{ group_id: 'group-a', name: 'Group A', enabled: false }])
+  assert.equal(app.route.path, '/group')
+  assert.match(app.route.query.returnTo, /session=group-a/)
+  assert.match(app.route.query.returnTo, /q=Group/)
+  app.close()
+  cache.clearHistoryWorkspace()
+  const existing = harness({ query: { session: 'group-a' }, configuredGroups: [{ group_id: 'group-a', name: 'Group A', enabled: false }] })
+  t.after(() => existing.close())
+  await existing.vm.initialize(); await settle()
+  await existing.vm.configureRobot(); await settle()
+  assert.equal(existing.calls.saves.length, 0)
+  assert.equal(existing.route.path, '/group')
+})
+
+test('return navigation restores messages only after checking the account; switching accounts discards the old workspace', async t => {
+  const first = harness({ query: { session: 'group-a', q: 'Group', kind: 'group' } })
+  await first.vm.initialize(); await settle(); first.close()
+  const restored = harness()
+  t.after(() => restored.close())
+  await restored.vm.initialize(); await settle()
+  assert.equal(restored.calls.accounts, 1)
+  assert.equal(restored.vm.restoredHistory.value, true)
+  assert.equal(restored.route.query.session, 'group-a')
+  assert.equal(restored.route.query.q, 'Group')
+  assert.deepEqual(restored.vm.messages.value.map(item => item.messageId), ['group-a-1'])
+  restored.close()
+  const changed = harness({ account: accountB })
+  t.after(() => changed.close())
+  await changed.vm.initialize(); await settle()
+  assert.equal(changed.vm.selected.value, undefined)
+  assert.equal(changed.vm.messages.value.length, 0)
+})
+
+test('the account switch invalidator also clears memory when switching back to the same account', async t => {
+  const first = harness({ query: { session: 'group-a' } })
+  await first.vm.initialize(); await settle(); first.close()
+  cache.clearHistoryWorkspace()
+  const next = harness()
+  t.after(() => next.close())
+  await next.vm.initialize(); await settle()
+  assert.equal(next.vm.selected.value, undefined)
+  assert.equal(next.vm.messages.value.length, 0)
+})
+
+test('a slow old conversation request cannot overwrite the newly selected conversation', async t => {
+  let resolveOld
+  const old = new Promise(resolve => { resolveOld = resolve })
+  const app = harness({ messages: id => id === 'group-a' ? old : page([message('new-b')]) })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  await app.vm.chooseConversation(groups[0]); await settle()
+  await app.vm.chooseConversation(groups[1]); await settle()
+  resolveOld(page([message('stale-a')]))
+  await settle()
+  assert.equal(app.vm.selected.value.id, 'group-b')
+  assert.deepEqual(app.vm.messages.value.map(item => item.messageId), ['new-b'])
+})
+
+test('conversation and message failures have working retries', async t => {
+  let listAttempts = 0
+  let messageAttempts = 0
+  const app = harness({
+    query: { session: 'group-a' },
+    conversations: () => { if (++listAttempts === 1) throw new Error('Fixture list unavailable'); return page(groups) },
+    messages: () => { if (++messageAttempts === 1) throw new Error('Fixture message unavailable'); return page([message('recovered')]) },
+  })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  assert.match(app.vm.listError.value, /Fixture list unavailable/)
+  assert.match(app.vm.messageError.value, /Fixture message unavailable/)
+  await app.vm.loadConversations()
+  app.vm.retryMessages(); await settle()
+  assert.equal(app.vm.listError.value, '')
+  assert.equal(app.vm.messageError.value, '')
+  assert.equal(app.vm.conversations.value.length, 2)
+  assert.deepEqual(app.vm.messages.value.map(item => item.messageId), ['recovered'])
+})
+
+test('message paging resumes at the retained offset after returning from another page', async t => {
+  const messages = (_id, offset) => offset === 0 ? page([message('m3'), message('m2')], true) : page([message('m1')])
+  const first = harness({ query: { session: 'group-a' }, messages })
+  await first.vm.initialize(); await settle(); first.close()
+  const restored = harness({ messages })
+  t.after(() => restored.close())
+  await restored.vm.initialize(); await settle()
+  assert.equal(restored.vm.moreMessages.value, true)
+  await restored.vm.openConversation(restored.vm.selected.value, true); await settle()
+  assert.deepEqual(restored.calls.messages, [{ id: 'group-a', offset: 2 }])
+  assert.deepEqual(restored.vm.ordered.value.map(item => item.messageId), ['m1', 'm2', 'm3'])
+  assert.equal(restored.vm.moreMessages.value, false)
+})
+
+test('a different backend account reference clears messages instead of mixing records', async t => {
+  let reads = 0
+  const app = harness({ query: { session: 'group-a' }, messages: () => page([message('fixture')], false, ++reads === 1 ? 'account-a-ref' : 'account-b-ref') })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  await app.vm.openConversation(app.vm.selected.value); await settle()
+  assert.match(app.vm.accountError.value, /账号已切换/)
+  assert.equal(app.vm.messages.value.length, 0)
+  assert.equal(app.vm.conversations.value.length, 0)
+})
+
+test('late images follow the latest messages after open or refresh, but stop when the user reads upward', async t => {
+  const app = harness({ query: { session: 'group-a' } })
+  t.after(() => app.close())
+  const timeline = timelineFixture()
+  app.vm.timeline.value = timeline
+  await app.vm.initialize(); await settle()
+  assert.equal(timeline.scrollTop, 600)
+  timeline.scrollHeight = 1400
+  await app.vm.onTimelineMediaLoad()
+  assert.equal(timeline.scrollTop, 1000, 'image layout growth should keep the latest message visible')
+
+  timeline.scrollHeight = 1800
+  const pendingLoad = app.vm.onTimelineMediaLoad()
+  app.vm.onTimelineWheel({ deltaY: -120 })
+  timeline.scrollTop = 700
+  app.vm.onTimelineScroll()
+  await pendingLoad
+  assert.equal(timeline.scrollTop, 700, 'upward intent must beat a queued media-load adjustment')
+  timeline.scrollHeight = 2000
+  await app.vm.onTimelineMediaLoad()
+  assert.equal(timeline.scrollTop, 700)
+
+  await app.vm.openConversation(app.vm.selected.value); await settle()
+  assert.equal(timeline.scrollTop, 1600)
+  timeline.scrollHeight = 2300
+  await app.vm.onTimelineMediaLoad()
+  assert.equal(timeline.scrollTop, 1900, 'an explicit refresh should follow the latest messages again')
+})
+
+test('older-message paging and restored reading positions are not pulled to the bottom by image loads', async t => {
+  const timeline = timelineFixture()
+  const app = harness({ query: { session: 'group-a' }, messages: (_id, offset) => {
+    if (offset === 0) return page([message('m3'), message('m2')], true)
+    timeline.scrollHeight = 1400
+    return page([message('m1')])
+  } })
+  t.after(() => app.close())
+  app.vm.timeline.value = timeline
+  await app.vm.initialize(); await settle()
+  app.vm.onTimelineWheel({ deltaY: -100 })
+  timeline.scrollTop = 100
+  app.vm.onTimelineScroll()
+  await app.vm.openConversation(app.vm.selected.value, true); await settle()
+  assert.equal(timeline.scrollTop, 500, 'prepending retains the previous reading position')
+  timeline.scrollHeight = 1600
+  await app.vm.onTimelineMediaLoad()
+  assert.equal(timeline.scrollTop, 500)
+  app.close()
+
+  const restored = harness()
+  t.after(() => restored.close())
+  const restoredTimeline = timelineFixture(1600)
+  restored.vm.timeline.value = restoredTimeline
+  await restored.vm.initialize(); await settle()
+  assert.equal(restoredTimeline.scrollTop, 500)
+  restoredTimeline.scrollHeight = 2000
+  await restored.vm.onTimelineMediaLoad()
+  assert.equal(restoredTimeline.scrollTop, 500, 'restored history stays at the retained position')
+})

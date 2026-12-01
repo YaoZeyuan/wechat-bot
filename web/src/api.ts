@@ -196,7 +196,7 @@ interface Delivery {
   created_at: string
 }
 
-interface ReaderStatus {
+export interface ReaderStatus {
   enabled: boolean
   interval_seconds: number
   running: boolean
