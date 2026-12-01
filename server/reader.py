@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from urllib.parse import quote, urlencode
 from pathlib import Path
 from typing import Literal
-from threading import Lock
+from threading import Lock, RLock
 from tempfile import NamedTemporaryFile
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
@@ -28,7 +28,8 @@ from .sqlcipher_reader import SqlCipherReader
 from .database_keys import find_key_manifest
 from .account_profile import read_contact_profile
 from .local_accounts import ReaderProfile, discover_accounts, storage_path
-from .history_images import load_image_keys, read_message_image
+from .history_images import load_image_keys, read_message_image, read_mini_program_cover
+from .history_emojis import read_message_emoji
 from .image_keys import ensure_image_keys
 from .recent_reader import recent_messages
 from .wechat_keys import local_account_status, refresh_local_keys
@@ -530,14 +531,13 @@ def history_source() -> SqlCipherReader:
 
 
 def local_account_choices():
-    remembered = get_account_selection()
-    items = discover_accounts(remembered=remembered)
-    selected = items[0] if len(items) == 1 else None
-    if remembered and len(items) > 1:
-        path = storage_path(Path(remembered.database_path))
-        selected = next((item for item in items if item.account == remembered.account
-                         and Path(item.database_path) == path), None)
-    return items, selected
+    # Every history/image request comes through here. Directory discovery and
+    # account-status probing belong to explicit refresh, never to this hot path.
+    with account_catalog_lock:
+        catalog = account_catalog()
+        items = [ReaderProfile(account=item.account, database_path=item.database_path)
+                 for item in catalog.items]
+        return items, selected_catalog_account(items)
 
 
 def matching_profile(selection: ReaderProfile):
@@ -577,12 +577,167 @@ class LocalAccountDisplay(ReaderProfile):
     keys_available: bool = False
 
 
+class AccountCatalog(BaseModel):
+    version: Literal[1] = 1
+    data_directory: str = ""
+    refreshed_at: str | None = None
+    inventory_complete: bool = False
+    items: list[LocalAccountDisplay] = Field(default_factory=list)
+
+
+account_catalog_lock = RLock()
+account_refresh_lock = Lock()
+_account_catalog_memory = None
+_account_activity_serial = 0
+_account_activity = {}
+
+
+def touch_cached_account(candidate):
+    global _account_activity_serial
+    _account_activity_serial += 1
+    key = (profile_path, candidate.account, candidate.database_path)
+    _account_activity[key] = _account_activity_serial
+
+
+def account_activity(candidate):
+    return _account_activity.get((profile_path, candidate.account, candidate.database_path), 0)
+
+
+def configured_account_directory():
+    directory = os.getenv("WECHAT_DATA_DIR", "").strip()
+    return str(Path(directory).expanduser().resolve()) if directory else ""
+
+
+def same_account(first, second):
+    return bool(first and second and first.account == second.account
+                and Path(first.database_path) == Path(second.database_path))
+
+
+def configured_selection():
+    remembered = get_account_selection()
+    if remembered is None:
+        return None
+    # Explicitly project only identity; the legacy profile also contains keys.
+    selection = ReaderProfile(account=remembered.account,
+                              database_path=str(storage_path(Path(remembered.database_path))))
+    directory = configured_account_directory()
+    if directory and not Path(selection.database_path).is_relative_to(Path(directory)):
+        return None
+    return selection
+
+
+def selected_catalog_account(items):
+    remembered = configured_selection()
+    if remembered:
+        # A missing selected directory is an error for that account. It must not
+        # silently turn another cached account into the selected identity.
+        return next((item for item in items if same_account(item, remembered)), remembered)
+    if len(items) == 1:
+        selected = ReaderProfile(account=items[0].account, database_path=items[0].database_path)
+        # Automatic selection can occur in the JSON-producing CLI as well.
+        # Keep its stdout reserved for the command result.
+        save_local_json(profile_path.with_name("account-selection.json"), selected.model_dump())
+        return selected
+    return None
+
+
+def save_account_catalog(catalog):
+    global _account_catalog_memory
+    path = profile_path.with_name("account-cache.json")
+    save_local_json(path, catalog.model_dump())
+    stat = path.stat()
+    _account_catalog_memory = (path, stat.st_mtime_ns, stat.st_size, catalog.model_copy(deep=True))
+
+
+def account_catalog():
+    """Read the persisted snapshot, bootstrapping only once per configured root."""
+    global _account_catalog_memory
+    cache = profile_path.with_name("account-cache.json")
+    corrupt = False
+    try:
+        stat = cache.stat()
+        saved = _account_catalog_memory
+        if (saved and saved[:3] == (cache, stat.st_mtime_ns, stat.st_size)
+                and saved[3].data_directory == configured_account_directory()):
+            return saved[3].model_copy(deep=True)
+        catalog = AccountCatalog.model_validate_json(cache.read_text(encoding="utf-8"))
+        if catalog.data_directory == configured_account_directory():
+            _account_catalog_memory = (cache, stat.st_mtime_ns, stat.st_size, catalog.model_copy(deep=True))
+            return catalog
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        corrupt = True
+    remembered = configured_selection()
+    if corrupt and not remembered:
+        raise SourceError("本地账号列表缓存无法读取，请点击「刷新账号列表」重新生成")
+    # Upgrading an existing installation should not enumerate every historical
+    # account merely to display the already selected, readable one.
+    if remembered:
+        choices = [display_local_account(remembered, 1)]
+        catalog = AccountCatalog(data_directory=configured_account_directory(), items=choices)
+    else:
+        items = discover_accounts()
+        statuses = local_account_status(items, profile_path.parent) if items else {}
+        choices = [display_local_account(item, len(items), **statuses.get((item.account, item.database_path), {}))
+                   for item in items]
+        catalog = AccountCatalog(data_directory=configured_account_directory(),
+                                 refreshed_at=datetime.now(timezone.utc).isoformat(), inventory_complete=True, items=choices)
+    save_account_catalog(catalog)
+    selected_catalog_account(catalog.items)
+    return catalog
+
+
+def account_catalog_result(catalog, *, cached):
+    selected = selected_catalog_account(catalog.items)
+    choices = list(catalog.items)
+    current = next((item for item in choices if same_account(item, selected)), None)
+    if selected and current is None:
+        current = LocalAccountDisplay(**selected.model_dump())
+        choices.append(current)
+    result = {"items": choices, "selected": current, "cached": cached,
+              "refreshed_at": catalog.refreshed_at}
+    if any(not choice.nickname or not choice.avatar_url for choice in choices):
+        result["note"] = "部分账号资料尚未读全。登录对应账号并准备读取后，可主动刷新账号列表。"
+    return result
+
+
+def update_cached_account(candidate):
+    """Update only the account the user is preparing/selecting; retain peers."""
+    with account_catalog_lock:
+        catalog = account_catalog()
+        previous = next((item for item in catalog.items if same_account(item, candidate)), None)
+        display = display_local_account(candidate, len(catalog.items),
+                                        current_login=bool(previous and previous.current_login))
+        if previous:
+            for field in ("nickname", "wechat_id", "avatar_url"):
+                if not getattr(display, field):
+                    setattr(display, field, getattr(previous, field))
+        catalog.items = [display if same_account(item, candidate) else item for item in catalog.items]
+        if previous is None:
+            catalog.items.append(display)
+        save_account_catalog(catalog)
+        touch_cached_account(candidate)
+        return display
+
+
+def cache_account_readability(identity, readable):
+    with account_catalog_lock:
+        catalog = account_catalog()
+        candidate = next((item for item in catalog.items if same_account(item, identity)), None)
+        if candidate:
+            if candidate.keys_available != readable:
+                candidate.keys_available = readable
+                save_account_catalog(catalog)
+            touch_cached_account(candidate)
+
+
 def display_local_account(candidate: ReaderProfile, count: int, *, current_login: bool = False,
                           keys_available: bool = False) -> LocalAccountDisplay:
     try:
         source = open_local_account(candidate, count)
         details = read_contact_profile(source)
-        if not keys_available and matching_profile(candidate):
+        if not keys_available:
             with source.open(source.root / "contact" / "contact.db") as db:
                 db.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
             keys_available = True
@@ -593,9 +748,10 @@ def display_local_account(candidate: ReaderProfile, count: int, *, current_login
 
 
 def initialize_local_keys(*, force: bool = False) -> dict:
-    items, _ = local_account_choices()
+    items, selected = local_account_choices()
+    targets = [selected] if selected else items
     pending = []
-    for candidate in items:
+    for candidate in targets:
         if not force:
             try:
                 profile = matching_profile(candidate)
@@ -607,7 +763,10 @@ def initialize_local_keys(*, force: bool = False) -> dict:
             except SourceError:
                 pass
         pending.append(candidate)
-    return refresh_local_keys(pending, profile_path.parent, force=force)
+    result = refresh_local_keys(pending, profile_path.parent, force=force)
+    for candidate in targets:
+        update_cached_account(candidate)
+    return result
 
 
 @local_history_router.post("/local-keys/refresh")
@@ -621,16 +780,72 @@ def refresh_local_key_files(force: bool = False):
 @local_history_router.get("/local-accounts")
 def list_local_accounts():
     try:
-        items, selected = local_account_choices()
-        statuses = local_account_status(items, profile_path.parent)
-        choices = [display_local_account(item, len(items), **statuses.get((item.account, item.database_path), {}))
-                   for item in items]
-        current = next((choice for choice in choices if selected and choice.database_path == selected.database_path), None)
-        result = {"items": choices, "selected": current}
-        if any(not choice.nickname or not choice.avatar_url for choice in choices):
-            result["note"] = "部分账号资料尚未读全。请在电脑微信登录对应账号后点击「重新读取」。"
-        return result
+        with account_catalog_lock:
+            return account_catalog_result(account_catalog(), cached=True)
     except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.post("/local-accounts/refresh")
+def refresh_local_accounts():
+    try:
+        with account_refresh_lock:
+            started_revision = _account_activity_serial
+            remembered = configured_selection()
+            items = discover_accounts(remembered=remembered)
+            statuses = local_account_status(items, profile_path.parent) if items else {}
+            choices = [display_local_account(item, len(items), **statuses.get((item.account, item.database_path), {}))
+                       for item in items]
+            with account_catalog_lock:
+                # The expensive refresh must not block normal reads or account
+                # switching. Resolve the selection again at commit time.
+                remembered = configured_selection()
+                # A readiness probe or account switch may have finished after
+                # this scan began. Preserve that account's more recent result.
+                if profile_path.with_name("account-cache.json").is_file():
+                    try:
+                        previous = account_catalog()
+                    except SourceError:
+                        previous = None
+                    if previous:
+                        recent = [item for item in previous.items if account_activity(item) > started_revision]
+                        # Probes update readability/profile data, not login
+                        # state. Keep the login observation from this refresh.
+                        choices = [next((item.model_copy(update={"current_login": choice.current_login})
+                                         for item in recent if same_account(item, choice)), choice)
+                                   for choice in choices]
+                        choices.extend(item for item in recent if not any(same_account(item, choice) for choice in choices))
+                if remembered and not any(same_account(item, remembered) for item in choices):
+                    choices.append(LocalAccountDisplay(**remembered.model_dump()))
+                catalog = AccountCatalog(data_directory=configured_account_directory(),
+                                         refreshed_at=datetime.now(timezone.utc).isoformat(), inventory_complete=True, items=choices)
+                # Commit only a complete refresh. A discovery/status failure
+                # leaves the previous snapshot and selected identity untouched.
+                save_account_catalog(catalog)
+                return account_catalog_result(catalog, cached=False)
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.get("/local-account/check")
+def check_local_account(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    selected = None
+    try:
+        items, selected = local_account_choices()
+        source = open_local_account(selected, len(items))
+        # Bounded real queries establish that the workspace can open contacts
+        # and sessions. Message shards and images remain lazy per conversation.
+        with source.open(source.root / "contact" / "contact.db") as db:
+            db.execute("SELECT username FROM contact LIMIT 1").fetchone()
+        with source.open(source.root / "session" / "session.db") as db:
+            db.execute("SELECT username FROM SessionTable LIMIT 1").fetchone()
+        cache_account_readability(selected, True)
+        return {"account": source.account, "database_path": str(source.root),
+                "readable": True, "warnings": []}
+    except SourceError as exc:
+        if selected is not None:
+            cache_account_readability(selected, False)
         raise HTTPException(422, str(exc)) from None
 
 
@@ -640,7 +855,6 @@ def choose_local_account(selection: ReaderProfile):
     with monitoring_control_lock:
         try:
             items, current = local_account_choices()
-            statuses = local_account_status(items, profile_path.parent)
         except SourceError as exc:
             raise HTTPException(422, str(exc)) from None
         chosen = next((item for item in items if item == selection), None)
@@ -649,17 +863,23 @@ def choose_local_account(selection: ReaderProfile):
         monitoring = reader_status["enabled"] or reader_status["running"]
         if chosen != current and (monitoring or (automation.path.is_file() and automation.monitoring_enabled())):
             raise HTTPException(409, "切换账号前请先停止后台监听，并等待当前读取结束")
+        if not Path(chosen.database_path).is_dir():
+            raise HTTPException(404, "所选账号目录已不存在，请刷新列表")
+        display = update_cached_account(chosen)
         save_account_selection(chosen)
         if chosen != current:
             monitoring_generation += 1
             reader_status.update(last_success_at=None, error=None)
-    return display_local_account(chosen, len(items), **statuses.get((chosen.account, chosen.database_path), {}))
+    return display
 
 
 def image_options(selected, count, *, source=None):
     keys = {}
     try:
-        keys = load_image_keys(profile_path.parent, selected.account, allow_shared=count == 1)
+        with account_catalog_lock:
+            catalog = account_catalog()
+            allow_shared = count == 1 and catalog.inventory_complete and len(catalog.items) == 1
+        keys = load_image_keys(profile_path.parent, selected.account, allow_shared=allow_shared)
         profile = matching_profile(selected)
         if profile:
             for field in ("image_xor_key", "image_aes_key"):
@@ -677,6 +897,24 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
     account_ref = local_account_id(source)
     keys = None
     for row in rows:
+        is_emoji = row["kind"] == "emoji" or (row.get("type_code", 0) & 0xFFFFFFFF) == 47
+        if is_emoji or row["kind"] == "mini_program":
+            media_session = session_id or row.get("session_id")
+            source_message_id = row.get("source_message_id") or row.get("messageId")
+            if is_emoji:
+                row["emoji"] = {"label": row.get("message_label") or "表情", "url": ""}
+            if media_session and source_message_id:
+                params = urlencode({"account_ref": account_ref, "session_id": media_session,
+                                    "message_id": source_message_id})
+                if is_emoji:
+                    row["emoji"]["url"] = "/api/reader/recent/emoji?" + params
+                else:
+                    row["mini_program"]["cover_url"] = "/api/reader/recent/mini-program-cover?" + params
+            elif is_emoji:
+                row["emoji"]["detail"] = "无法确定表情所在会话"
+            # Resolve media lazily when the browser requests the visible image.
+            # Reading the message list must not wait on CDN requests or decoding.
+            continue
         if row["kind"] != "image" and (row.get("type_code", 0) & 0xFFFFFFFF) != 3:
             continue
         image_session = session_id or row.get("session_id")
@@ -732,15 +970,58 @@ def preview_recent(response: Response, limit: int = Query(5, ge=1, le=50)):
 def preview_recent_image(account_ref: str = Query(min_length=24, max_length=24),
                          session_id: str = Query(min_length=1, max_length=256),
                          message_id: str = Query(min_length=1, max_length=64)):
+    return _local_image_response(account_ref, session_id, message_id, read_message_image)
+
+
+@local_history_router.get("/recent/mini-program-cover")
+def preview_mini_program_cover(account_ref: str = Query(min_length=24, max_length=24),
+                               session_id: str = Query(min_length=1, max_length=256),
+                               message_id: str = Query(min_length=1, max_length=64)):
+    return _local_image_response(account_ref, session_id, message_id, read_mini_program_cover)
+
+
+def _local_image_response(account_ref, session_id, message_id, read_media):
     try:
         accounts, selected = local_account_choices()
         source = open_local_account(selected, len(accounts))
         if account_ref != local_account_id(source):
             raise HTTPException(409, "读取账号已切换，请重新加载消息")
-        keys, _ = image_options(selected, len(accounts))
-        image = read_message_image(source, session_id, message_id, **keys)
+        keys, _ = image_options(selected, len(accounts), source=source)
+        image = read_media(source, session_id, message_id, **keys)
+        _, current = local_account_choices()
+        if not same_account(selected, current):
+            raise HTTPException(409, "读取账号已切换，请重新加载消息")
         if not image.data:
             raise HTTPException(404, "这条消息没有可读取的本地图片")
+        return Response(image.data, media_type=image.media_type,
+                        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+    except SourceError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@local_history_router.get("/recent/emoji")
+def preview_recent_emoji(account_ref: str = Query(min_length=24, max_length=24),
+                         session_id: str = Query(min_length=1, max_length=256),
+                         message_id: str = Query(min_length=1, max_length=64)):
+    try:
+        accounts, selected = local_account_choices()
+        source = open_local_account(selected, len(accounts))
+        if account_ref != local_account_id(source):
+            raise HTTPException(409, "读取账号已切换，请重新加载消息")
+        image = read_message_emoji(source, session_id, message_id,
+                                   local_data=profile_path.parent, allow_download=True)
+        # A resource download may outlive an account switch in another page.
+        _, current = local_account_choices()
+        if not same_account(selected, current):
+            raise HTTPException(409, "读取账号已切换，请重新加载消息")
+        if not image.data:
+            details = {
+                "missing": "未找到可用表情：本地尚未缓存，或资源地址已失效",
+                "key_required": "表情缓存暂时无法解密，且没有可用的在线资源",
+                "unreadable": "表情文件暂时无法解码，或不是支持的图片格式",
+                "not_image": "这条记录没有可读取的表情资源",
+            }
+            raise HTTPException(404, details.get(image.status, "这条记录没有可读取的表情资源"))
         return Response(image.data, media_type=image.media_type,
                         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
     except SourceError as exc:

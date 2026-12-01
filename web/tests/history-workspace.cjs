@@ -21,8 +21,9 @@ function transpile(source) {
 
 const cache = {}
 new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'historyWorkspaceState.ts'), 'utf8')))(cache)
-const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
+const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
 const createSetup = new Function('require', 'exports', transpile(component.descriptor.scriptSetup.content) + expose)
+const createContext = new Function('require', 'exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'readerContext.ts'), 'utf8')))
 
 const accountA = { account: 'fixture-a', database_path: 'fixture/account-a', keys_available: true, nickname: 'Fixture A' }
 const accountB = { account: 'fixture-b', database_path: 'fixture/account-b', keys_available: true, nickname: 'Fixture B' }
@@ -57,6 +58,9 @@ function harness(options = {}) {
     monitoredGroups: async () => options.configuredGroups || [],
     saveMonitoredGroup: async value => { calls.saves.push(value); return value },
   }
+  const ctx = {}
+  createContext(name => name === 'vue' ? vue : { api }, ctx)
+  if (options.previousAccount) ctx.setReaderAccount(options.previousAccount)
   function assign(target) {
     route.path = target.path
     route.query = { ...(target.query || {}) }
@@ -75,11 +79,12 @@ function harness(options = {}) {
     if (name === 'vue-router') return { useRoute: () => route, useRouter: () => router }
     if (name === './api') return { api }
     if (name === './historyWorkspaceState') return cache
-    if (name === '@arco-design/web-vue' || name === './MessageImage.vue') return {}
+    if (name === './readerContext') return ctx
+    if (['@arco-design/web-vue', './MessageImage.vue', './MessageEmoji.vue', './MessageRedPacket.vue'].includes(name)) return {}
     throw new Error('Unexpected setup dependency: ' + name)
   }, {}))
   return {
-    vm, calls, route, router,
+    vm, calls, route, router, ctx,
     close() { if (!closed) { onUnmount(); scope.stop(); closed = true } },
   }
 }
@@ -92,6 +97,49 @@ async function settle() {
 }
 
 beforeEach(() => cache.clearHistoryWorkspace())
+
+test('pat notices display as system events without guessing an actor from the body or private conversation', t => {
+  const app = harness()
+  t.after(() => app.close())
+  const notice = { ...message('pat'), kind: 'other', message_label: '拍一拍',
+    text: '"小明" 拍了拍 "阿青"', sender: { username: null, display_name: null } }
+  assert.equal(app.vm.messageAuthor(notice), '系统消息')
+  app.vm.selected.value = { id: 'friend', name: '私聊联系人', kind: 'private' }
+  assert.equal(app.vm.messageAuthor(notice), '系统消息')
+  assert.equal(app.vm.messageAuthor({ ...notice, direction: 'out', sender: { username: 'self', display_name: '自己' } }), '系统消息')
+  assert.equal(app.vm.messageAuthor({ ...notice, message_label: '系统消息' }), '系统消息')
+})
+
+test('ordinary sender fallbacks are unchanged even when the text mentions a pat', t => {
+  const app = harness()
+  t.after(() => app.close())
+  const ordinary = { ...message('ordinary'), text: '[拍一拍] 小明拍了拍阿青', sender: { username: null, display_name: null } }
+  assert.equal(app.vm.messageAuthor(ordinary), '未知发送者')
+  assert.equal(app.vm.messageAuthor({ ...ordinary, direction: 'out' }), '我')
+  assert.equal(app.vm.messageAuthor({ ...ordinary, sender: { username: 'friend', display_name: '阿青' } }), '阿青')
+  app.vm.selected.value = { id: 'friend', name: '私聊联系人', kind: 'private' }
+  assert.equal(app.vm.messageAuthor(ordinary), '私聊联系人')
+})
+
+test('emoji captions cannot impersonate system notices, and explicit notice flags take precedence', t => {
+  const app = harness()
+  t.after(() => app.close())
+  const emoji = { ...message('emoji'), kind: 'emoji', type_code: 47,
+    sender: { username: 'friend', display_name: '阿青' }, message_label: '拍一拍', is_system_notice: false }
+  assert.equal(app.vm.messageAuthor(emoji), '阿青')
+  assert.equal(app.vm.messageAuthor({ ...emoji, message_label: '系统消息' }), '阿青')
+  assert.equal(app.vm.messageAuthor({ ...emoji, is_system_notice: undefined }), '阿青')
+  assert.equal(app.vm.messageAuthor({ ...emoji, kind: 'other', is_system_notice: undefined }), '阿青')
+  assert.equal(app.vm.messageAuthor({ ...message('notice'), message_label: null, is_system_notice: true }), '系统消息')
+})
+
+test('opening history synchronizes the header selection with the account actually read', async t => {
+  const app = harness({ account: accountB, previousAccount: accountA })
+  t.after(() => app.close())
+  await app.vm.initialize(); await settle()
+  assert.equal(app.vm.activeAccount.value.account, accountB.account)
+  assert.equal(app.ctx.selectedReaderAccount.value.account, accountB.account)
+})
 
 test('deep links restore the conversation and filters; browser back follows the selected conversation', async t => {
   const app = harness({ query: { session: 'group-a', q: 'Group', kind: 'group' } })

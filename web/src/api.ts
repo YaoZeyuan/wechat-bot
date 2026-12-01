@@ -81,6 +81,14 @@ export interface LocalReaderAccount {
   avatar_url?: string | null
 }
 
+export interface LocalReaderAccounts {
+  items: LocalReaderAccount[]
+  selected: LocalReaderAccount | null
+  note?: string
+  cached?: boolean
+  refreshed_at?: string | null
+}
+
 export interface LocalKeyRefresh {
   accounts: {
     account: string
@@ -101,6 +109,18 @@ export interface ReaderImage {
   bytes?: number
 }
 
+export interface ReaderEmoji {
+  label: string
+  url: string
+  detail?: string
+}
+
+export interface ReaderMiniProgram {
+  name: string
+  title: string
+  cover_url?: string
+}
+
 export interface RecentReaderMessage {
   session_id: string
   session_hash?: string
@@ -109,16 +129,22 @@ export interface RecentReaderMessage {
   timestamp_ms: number
   text: string
   kind: string
+  message_label?: string | null
+  is_system_notice?: boolean
+  type_code?: number
   image?: ReaderImage | null
+  emoji?: ReaderEmoji | null
+  mini_program?: ReaderMiniProgram | null
 }
 
 export interface HistoryMessage {
   messageId: string
   timestampMs: number
   direction: 'in' | 'out'
-  kind: 'text' | 'link' | 'quote' | 'other'
+  kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'other'
   quotes?: { sender: string; text: string }[]
   message_label?: string | null
+  is_system_notice?: boolean
   forwarded?: { depth: number; sender: string; time: string; text: string; quotes: { sender: string; text: string }[] }[]
   link?: { url: string; title: string; description: string; source: string; cover: string } | null
   file_name?: string | null
@@ -126,6 +152,8 @@ export interface HistoryMessage {
   sender: { username: string | null; display_name: string | null }
   text: string
   image?: ReaderImage | null
+  emoji?: ReaderEmoji | null
+  mini_program?: ReaderMiniProgram | null
 }
 
 export interface SenderAiLog {
@@ -341,7 +369,11 @@ export const api = {
       `/reader/history/messages?${new URLSearchParams({ session_id, offset: String(offset) })}`,
     ),
   localReaderAccounts: () =>
-    request<{ items: LocalReaderAccount[]; selected: LocalReaderAccount | null; note?: string }>('/reader/local-accounts'),
+    request<LocalReaderAccounts>('/reader/local-accounts'),
+  refreshLocalReaderAccounts: () =>
+    request<LocalReaderAccounts>('/reader/local-accounts/refresh', { method: 'POST' }),
+  checkLocalReaderAccount: () =>
+    request<{ account: string; database_path: string; readable: boolean; warnings: string[] }>('/reader/local-account/check'),
   refreshLocalReaderKeys: (force = false) =>
     request<LocalKeyRefresh>(`/reader/local-keys/refresh?force=${force}`, { method: 'POST' }),
   selectLocalReaderAccount: ({ account, database_path }: LocalReaderAccount) =>

@@ -113,9 +113,9 @@ class ReaderMonitoringTests(unittest.IsolatedAsyncioTestCase):
         new = ReaderProfile(account="wxid_new", database_path="new/db_storage")
         self.state.update(last_success_at="2026-01-01T00:00:00+00:00", error="旧账号错误")
         with patch.object(reader, "local_account_choices", return_value=([old, new], old)), \
-                patch.object(reader, "local_account_status", return_value={}), \
+                patch.object(Path, "is_dir", return_value=True), \
                 patch.object(reader, "save_account_selection") as save, \
-                patch.object(reader, "display_local_account", return_value=new):
+                patch.object(reader, "update_cached_account", return_value=new):
             self.assertEqual(reader.choose_local_account(new), new)
             save.assert_called_once_with(new)
         self.assertIsNone(self.state["last_success_at"])

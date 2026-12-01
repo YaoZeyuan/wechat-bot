@@ -105,6 +105,7 @@ async def log_api_request(request: Request, call_next):
         content_type = response.headers.get("content-type", "")
         if "json" in content_type and request.method != "HEAD" and request.url.path not in {
             "/api/reader/recent", "/api/reader/local-accounts", "/api/reader/local-account",
+            "/api/reader/local-accounts/refresh", "/api/reader/local-account/check",
             "/api/reader/history/messages",
         }:
             chunks = [chunk async for chunk in response.body_iterator]

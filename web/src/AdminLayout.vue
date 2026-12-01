@@ -46,10 +46,10 @@ async function restartAdb() {
   } catch (cause) { Message.error((cause as Error).message) }
   finally { restartingAdb.value = false }
 }
-function refreshAccount() { void refreshReaderContext().catch(() => undefined) }
+function refreshAccount(fresh = false) { void refreshReaderContext(fresh).catch(() => undefined) }
 function onVisible() {
   if (document.hidden) return
-  refreshAccount()
+  refreshAccount(true)
   void refreshPhoneStatus()
 }
 watch(() => route.path, () => {

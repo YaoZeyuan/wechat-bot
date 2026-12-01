@@ -28,6 +28,43 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
 SCENARIOS = {"ready", "empty", "partial", "error"}
+
+
+def fixture_emoji_gif():
+    """A two-frame animated GIF made from synthetic colored pixels, no assets."""
+    size = 48
+    data = bytearray(b"GIF89a" + size.to_bytes(2, "little") * 2 + b"\x81\x00\x00")
+    data.extend(bytes.fromhex("ffffff3264dce9b64bf0f4ff"))
+    data.extend(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00")
+    for left, color in ((6, 1), (24, 2)):
+        data.extend(b"\x21\xf9\x04\x04\x32\x00\x00\x00")
+        data.extend(b"," + b"\x00" * 4 + size.to_bytes(2, "little") * 2 + b"\x00\x02")
+        # A clear code before each pixel keeps the LZW code width at three bits.
+        codes = []
+        for y in range(size):
+            for x in range(size):
+                pixel = color if left <= x < left + 18 and 15 <= y < 33 else 3
+                codes.extend((4, pixel))
+        codes.append(5)
+        packed = bytearray()
+        bits = value = 0
+        for code in codes:
+            value |= code << bits
+            bits += 3
+            while bits >= 8:
+                packed.append(value & 255)
+                value >>= 8
+                bits -= 8
+        if bits:
+            packed.append(value)
+        for offset in range(0, len(packed), 255):
+            block = packed[offset:offset + 255]
+            data.extend(bytes([len(block)]) + block)
+        data.append(0)
+    return bytes(data + b";")
+
+
+EMOJI_GIF = fixture_emoji_gif()
 BASE_MS = 1_796_083_200_000
 ACCOUNTS = [
     {"account": "fixture_alice", "database_path": "D:/fixture-only/alice/db_storage",
@@ -109,6 +146,7 @@ class Fixtures:
         self.routes = {}
         self.fail_paths = set()
         self.requests = []
+        self.refreshed_at = datetime.now(timezone.utc).isoformat()
 
     @property
     def selected(self):
@@ -121,19 +159,35 @@ class Fixtures:
         texts = ["今天先把账号准备流程走通，再核对群机器人的状态反馈。", "好的，添加群后先完成配置，再明确启用。", "这里是新的页面布局，大家可以看看信息是否清楚。",
                  "搜索和返回时能保留上下文，使用起来会顺畅很多。", "图片暂时缺失时，文字内容仍然应当可以阅读。", "我补充了群规则，稍后一起核对。"]
         items = []
+        mini_index = 2 if self.selected_account == "fixture_bob" else 6
         for index in range(42):
             member = MEMBERS[index % len(MEMBERS)]
             message = {"messageId": f"{self.selected_account}:{session}:{index}", "timestampMs": BASE_MS - index * 120_000,
-                       "direction": "out" if member["id"] == self.selected_account else "in", "kind": "text", "type_code": 1,
+                       "direction": "out" if member["id"] == self.selected_account else "in", "kind": "text", "type_code": 1, "is_system_notice": False,
                        "sender": {"username": member["id"], "display_name": member["name"]}, "text": texts[index % len(texts)]}
             if self.selected_account == "fixture_bob":
                 message["text"] = "[备用测试账号] " + message["text"]
-            if index in (2, 15):
+            if index in (2, 15) and index != mini_index:
                 message.update(kind="other", type_code=3, text="")
                 message["image"] = ({"status": "missing", "detail": "测试场景中的本地图片不存在"} if self.scenario == "partial"
                                     else {"status": "original", "url": "/api/__fixtures__/picture.svg"})
-            if index == 4:
+            if index == 5:
                 message.update(kind="quote", type_code=49, text="这条建议已经记录。", quotes=[{"sender": "见山", "text": "先确认群配置，再启动监听。"}])
+            if index == mini_index:
+                cover_url = f"/api/reader/recent/mini-program-cover?message_id=fixture_{index}"
+                message.update(kind="mini_program", type_code=(33 << 32) | 49, text="小组阅读书目",
+                               message_label="小程序", mini_program={"name": "腾讯文档", "title": "小组阅读书目",
+                                                                   "cover_url": cover_url})
+            if index == 4:
+                message.update(kind="red_packet", type_code=(2001 << 32) | 49, text="祝大家周末愉快", message_label="微信红包")
+            if index == 0:
+                message.update(kind="other", type_code=(62 << 32) | 49, message_label="拍一拍",
+                               direction="in", sender={"username": None, "display_name": None}, is_system_notice=True,
+                               text='"小明（测试）" 拍了拍 "阿青（测试）"')
+            if index in (1, 3):
+                caption = "自定义表情" if index == 1 else "摊手"
+                message.update(kind="emoji", type_code=47, text="", message_label=caption,
+                               emoji={"label": caption, "url": f"/api/reader/recent/emoji?message_id=fixture_{index}"})
             items.append(message)
         return items
 
@@ -156,7 +210,16 @@ class Fixtures:
         if method == "GET" and path in ("/api/__fixtures__/avatar-a.svg", "/api/__fixtures__/avatar-b.svg", "/api/__fixtures__/picture.svg"):
             return 200, svg_asset(path.rsplit("/", 1)[-1]).encode(), "image/svg+xml"
         if path == "/api/reader/local-accounts" and method == "GET":
-            return 200, {"items": self.accounts, "selected": self.selected, "note": ""}, None
+            return 200, {"items": self.accounts, "selected": self.selected, "note": "", "cached": True, "refreshed_at": self.refreshed_at}, None
+        if path == "/api/reader/local-accounts/refresh" and method == "POST":
+            self.refreshed_at = datetime.now(timezone.utc).isoformat()
+            return 200, {"items": self.accounts, "selected": self.selected, "note": "", "cached": False, "refreshed_at": self.refreshed_at}, None
+        if path == "/api/reader/local-account/check" and method == "GET":
+            if not self.selected:
+                return 422, {"detail": "请先选择读取账号"}, None
+            if not self.selected["keys_available"]:
+                return 422, {"detail": "测试账号缺少可用的联系人或会话索引密钥"}, None
+            return 200, {"account": self.selected_account, "database_path": self.selected["database_path"], "readable": True, "warnings": []}, None
         if path == "/api/reader/local-account" and method == "PUT":
             candidate = next((item for item in self.accounts if item["account"] == body.get("account") and item["database_path"] == body.get("database_path")), None)
             if not candidate:
@@ -173,10 +236,20 @@ class Fixtures:
         if path == "/api/reader/recent" and method == "GET":
             if not self.selected:
                 return 409, {"detail": "请先选择读取账号"}, None
-            recent = [{"session_id": CONVERSATIONS[0]["id"], "source_message_id": item["messageId"], "sender": item["sender"]["display_name"],
-                       "timestamp_ms": item["timestampMs"], "text": item["text"], "kind": item["kind"], "image": item.get("image")}
+            recent = [{"session_id": CONVERSATIONS[0]["id"], "source_message_id": item["messageId"], "sender": item["sender"]["display_name"] or "",
+                       "timestamp_ms": item["timestampMs"], "text": item["text"], "kind": item["kind"], "image": item.get("image"),
+                       "emoji": item.get("emoji"), "mini_program": item.get("mini_program"),
+                       "message_label": item.get("message_label"), "is_system_notice": item.get("is_system_notice", False)}
                       for item in self.messages(CONVERSATIONS[0]["id"])[:int(query.get("limit", [5])[0])]]
             return 200, {"account": self.selected_account, "database_path": self.selected["database_path"], "items": recent, "warnings": self.warnings()}, None
+        if path == "/api/reader/recent/emoji" and method == "GET":
+            if self.scenario == "partial":
+                return 404, {"detail": "合成场景：表情资源暂不可用"}, None
+            return 200, EMOJI_GIF, "image/gif"
+        if path == "/api/reader/recent/mini-program-cover" and method == "GET":
+            if self.scenario == "partial":
+                return 404, {"detail": "合成场景：本地封面暂不可用"}, None
+            return 200, svg_asset("picture.svg").encode(), "image/svg+xml"
         if path == "/api/reader/history/conversations" and method == "GET":
             term, kind = query.get("q", [""])[0].lower(), query.get("kind", ["all"])[0]
             items = [item for item in CONVERSATIONS if self.accounts and (kind == "all" or item["kind"] == kind) and term in (item["name"] + item["id"]).lower()]

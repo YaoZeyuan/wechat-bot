@@ -6,6 +6,7 @@ from contextlib import closing
 from pathlib import Path
 
 from sqlcipher3 import dbapi2
+import zstandard
 
 from server.ciphertalk import SourceError
 from server.recent_reader import recent_messages
@@ -68,6 +69,20 @@ class RecentReaderTests(unittest.TestCase):
         self.assertEqual(rows[0]["kind"], "image")
         self.assertEqual((rows[1]["text"], rows[1]["sender"]), ("later", "member"))
 
+    def test_recent_preview_preserves_notice_labels_without_replacing_sender_identity(self):
+        pat = '<msg><appmsg><type>62</type><title>"测试甲" 拍了拍 "测试乙"</title></appmsg></msg>'
+        self.shard(0, "fixture@chatroom", [
+            (1, 1, 1, (62 << 32) | 49, pat),
+            (2, 2, 2, 10000, "测试成员加入了群聊"),
+            (3, 3, 3, 1, "member:\n普通文本提到拍一拍"),
+        ])
+        rows, warnings = self.read(3)
+        self.assertEqual(warnings, [])
+        self.assertEqual([row["message_label"] for row in rows], [None, "系统消息", "拍一拍"])
+        self.assertEqual([row["sender"] for row in rows], ["member", "member", "member"])
+        self.assertEqual(rows[0]["text"], "普通文本提到拍一拍")
+        self.assertEqual(rows[2]["text"], '"测试甲" 拍了拍 "测试乙"')
+
     def test_partial_results_empty_database_and_missing_keys(self):
         absent = self.shard(0, "first", [(1, 1, 1, 1, "a")])
         empty = self.shard(1, "later", [])
@@ -80,6 +95,70 @@ class RecentReaderTests(unittest.TestCase):
         self.keys["session/session.db"] = {"enc_key": "11" * 32}
         with self.assertRaisesRegex(SourceError, "没有可读的消息分库"):
             self.read(5)
+
+    def test_recent_emoji_caption_and_notice_flag_do_not_expose_resource_metadata(self):
+        xml = '<msg><emoji productid="pack" desc="拍一拍" md5="0123456789abcdef0123456789abcdef" aeskey="private-key" cdnurl="https://example.test/private-token"/></msg>'
+        self.shard(0, "fixture@chatroom", [(1, 1, 1, 47, xml)])
+        rows, warnings = self.read(1)
+        self.assertEqual(warnings, [])
+        self.assertEqual((rows[0]["kind"], rows[0]["message_label"], rows[0]["text"]), ("emoji", "拍一拍", ""))
+        self.assertFalse(rows[0]["is_system_notice"])
+        self.assertNotIn("private-key", json.dumps(rows))
+        self.assertNotIn("private-token", json.dumps(rows))
+
+    def test_mini_program_history_and_preview_preserve_display_fields(self):
+        session = "fixture@chatroom"
+        xml = """<msg><appmsg><type>33</type><title><![CDATA[课程作业 & 资料]]></title>
+            <sourcedisplayname>腾讯文档</sourcedisplayname><url>https://example.test/private-token</url>
+            <weappinfo><pagepath>pages/sheet?key=private-token</pagepath>
+            <username>private-mini-user</username></weappinfo></appmsg></msg>"""
+        compressed = zstandard.ZstdCompressor().compress(("member:\n" + xml).encode())
+        self.shard(0, session, [(1, 1, 1, (33 << 32) | 49, compressed)])
+        preview, warnings = self.read(1)
+        source = SqlCipherReader.from_key_manifest(self.root, "account", self.manifest)
+        history = source.messages(session)["items"]
+        self.assertEqual(warnings, [])
+        for row in (history[0], preview[0]):
+            self.assertEqual((row["kind"], row["message_label"], row["text"]), ("mini_program", "小程序", "课程作业 & 资料"))
+            self.assertEqual(row["mini_program"], {"name": "腾讯文档", "title": "课程作业 & 资料"})
+            self.assertNotIn("private-", json.dumps(row))
+        self.assertIsNone(history[0]["link"])
+        self.assertIsNone(history[0]["file_name"])
+        partial = SqlCipherReader.app_card("<appmsg><type>36</type><title>练习</title></appmsg>")
+        self.assertEqual(partial["mini_program"], {"name": "", "title": "练习"})
+        link = SqlCipherReader.app_card("<appmsg><type>5</type><title>文章</title><url>https://example.test/read</url></appmsg>")
+        self.assertNotIn("mini_program", link)
+
+    def test_red_packet_history_and_preview_keep_greeting_without_payment_metadata(self):
+        session = "fixture@chatroom"
+        packet = """<msg><appmsg><type>2001</type><title>收到红包，请在手机上查看</title>
+            <url>https://example.test/private-token</url><wcpayinfo>
+            <receivertitle><![CDATA[ 春节平安 & 如意 ]]></receivertitle><sendertitle>发送方标题</sendertitle>
+            <nativeurl>wxpay://fixture/private-token</nativeurl></wcpayinfo></appmsg></msg>"""
+        compressed = zstandard.ZstdCompressor().compress(("member:\n" + packet).encode())
+        self.shard(0, session, [(1, 1, 1, (2001 << 32) | 49, compressed)])
+        preview, warnings = self.read(1)
+        source = SqlCipherReader.from_key_manifest(self.root, "account", self.manifest)
+        history = source.messages(session)["items"]
+        self.assertEqual(warnings, [])
+        for row in (history[0], preview[0]):
+            self.assertEqual((row["kind"], row["message_label"], row["text"]), ("red_packet", "微信红包", "春节平安 & 如意"))
+            self.assertFalse(row["is_system_notice"])
+            self.assertNotIn("private-token", json.dumps(row))
+        self.assertIsNone(history[0]["link"])
+        self.assertIsNone(history[0]["file_name"])
+        self.assertEqual(history[0]["sender"]["username"], "member")
+        self.assertEqual(preview[0]["sender"], "member")
+
+    def test_red_packet_greeting_fallback_is_limited_to_red_packet_messages(self):
+        xml = """<appmsg><type>2001</type><title>点击查看红包</title><wcpayinfo>
+            <receivertitle> </receivertitle><sendertitle>万事如意</sendertitle>
+            <sendid>private-id</sendid></wcpayinfo></appmsg>"""
+        self.assertEqual(SqlCipherReader.app_card(xml)["title"], "万事如意")
+        self.assertEqual(SqlCipherReader.app_card(xml.replace("万事如意", ""))["title"], "")
+        self.assertIsNone(SqlCipherReader.app_card(xml.replace("<type>2001", "<type>2000")))
+        quote = f"<appmsg><type>57</type><refermsg><type>49</type><content>{xml}</content></refermsg></appmsg>"
+        self.assertEqual(SqlCipherReader.app_card(quote)["quotes"][0]["text"], "[红包] 万事如意")
 
     def test_unresolved_conversation_keeps_message_without_attributing_an_account(self):
         self.shard(2, "no-session-id", [(1, 5, 9, 1, "text")], resolve_name=False)

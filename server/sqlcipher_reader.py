@@ -1,5 +1,7 @@
 """Read WeChat 4 Windows databases directly using SQLCipher."""
 
+import base64
+import binascii
 import hashlib
 import heapq
 import re
@@ -49,6 +51,40 @@ def protobuf_strings(data: bytes):
         if wire == 2:
             yield tag >> 3, data[index:end]
         index = end
+
+
+def emoji_caption(value: str) -> tuple[str, str]:
+    """Return the zh_cn caption and a fallback (plain text or the default locale)."""
+    value = value.strip()
+    plain = ("", value[:300])
+    if not value.startswith("C") or not value.isascii():
+        return plain
+    # A locale table starts with an embedded message containing a string field.
+    # Check its header so short, ordinary labels that also look like Base64 survive.
+    encoded = "".join(value.split())
+    head = encoded[:16]
+    try:
+        prefix = base64.b64decode(head + "=" * (-len(head) % 4), validate=True)
+    except binascii.Error:
+        return plain
+    if not re.match(rb"\x0a[\x80-\xff]*[\x00-\x7f][\x0a\x12]", prefix):
+        return plain
+
+    captions = {}
+    try:
+        data = base64.b64decode(encoded + "=" * (-len(encoded) % 4), validate=True)
+        for field, entry in protobuf_strings(data):
+            if field == 1:
+                parts = dict(protobuf_strings(entry))
+                locale = parts.get(1, b"").lower().replace(b"-", b"_")
+                if locale in (b"zh_cn", b"default"):
+                    caption = parts.get(2, b"").decode("utf-8").strip()
+                    if caption:
+                        captions.setdefault(locale, caption[:300])
+    except ValueError:
+        return "", ""
+    return captions.get(b"zh_cn", ""), captions.get(b"default", "")
+
 
 class SqlCipherReader:
     @classmethod
@@ -288,7 +324,7 @@ class SqlCipherReader:
 
     @staticmethod
     def decode_content(content, sender, type_code):
-        if type_code in (1, 49, 10000, 10002) and isinstance(content, bytes):
+        if type_code in (1, 47, 49, 10000, 10002) and isinstance(content, bytes):
             if content.startswith(bytes.fromhex("28b52ffd")):
                 import zstandard
 
@@ -310,24 +346,67 @@ class SqlCipherReader:
         card = self.app_card(content, lookup_quote) if type_code == 49 and isinstance(content, str) else None
         if type_code in (10000, 10002):
             card = {"label": "系统消息", "title": self.system_message(content)}
+        emoji = self.emoji_attributes(content) if type_code == 47 else None
         link = card if card and card.get("url") else None
         quote = card if card and "quotes" in card else None
         summary = card if card and "label" in card else None
-        return {
+        kind = {1: "text", 47: "emoji"}.get(type_code, "other")
+        if quote:
+            kind = "quote"
+        elif link:
+            kind = "link"
+        elif summary:
+            kind = summary.get("kind", kind)
+        message = {
             "messageId": f'{shard}:{row["local_id"]}',
             "timestampMs": row["create_time"] * 1000,
             "direction": "out" if sender == self.account else "in",
-            "kind": "text" if type_code == 1 else "quote" if quote else "link" if link else "other",
+            "kind": kind,
             "type_code": row["local_type"],
             "sender": {"username": sender},
             "mentioned_user_ids": self.mentioned_user_ids(row["message_source"]) if type_code in (1, 49) else [],
             "text": quote["title"] if quote else summary["title"] if summary else content if type_code == 1 and isinstance(content, str) else "",
             "link": link,
             "file_name": card["title"] if card and not link and not quote and not summary else None,
-            "message_label": summary["label"] if summary else None,
+            "message_label": self.emoji_label(emoji) if type_code == 47 else summary["label"] if summary else None,
+            "is_system_notice": type_code in (10000, 10002) or bool(type_code == 49 and card and card.get("label") == "拍一拍"),
             "forwarded": summary.get("forwarded", []) if summary else [],
             "quotes": quote["quotes"] if quote else [],
         }
+        if kind == "mini_program":
+            message["mini_program"] = summary["mini_program"]
+        return message
+
+    @classmethod
+    def emoji_attributes(cls, content):
+        """Parse private resource metadata; callers must not include this in history JSON."""
+        content = cls.decode_content(content, None, 47)
+        if not isinstance(content, str) or len(content) > 1024 * 1024 or "<" not in content:
+            return {}
+        text = content[content.index("<"):].strip()
+        if "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper():
+            return {}
+        try:
+            root = ET.fromstring(text)
+        except (ET.ParseError, ValueError):
+            return {}
+        node = root if root.tag == "emoji" else root.find(".//emoji")
+        if node is None:
+            return {}
+        attributes = dict(node.attrib)
+        # Older clients may store the caption as a sibling rather than an attribute.
+        for field in ("desc", "attachedtext"):
+            attributes[field] = (attributes.get(field) or node.findtext(field)
+                                 or root.findtext(".//" + field) or "").strip()
+        return attributes
+
+    @staticmethod
+    def emoji_label(attributes):
+        if not attributes or not attributes.get("productid", "").strip():
+            return "自定义表情"
+        desc_cn, desc_fallback = emoji_caption(attributes.get("desc", ""))
+        attached_cn, attached_fallback = emoji_caption(attributes.get("attachedtext", ""))
+        return desc_cn or attached_cn or desc_fallback or attached_fallback or "商店表情"
 
     @classmethod
     def mentioned_user_ids(cls, source):
@@ -381,6 +460,15 @@ class SqlCipherReader:
         return root if root.tag == "appmsg" else root.find("appmsg")
 
     @staticmethod
+    def red_packet_greeting(packet):
+        if packet is not None:
+            for field in ("receivertitle", "sendertitle"):
+                greeting = (packet.findtext(".//" + field) or "").strip()
+                if greeting:
+                    return greeting
+        return ""
+
+    @staticmethod
     def quote_lines(app, lookup_quote=None, *, first_tag="refermsg"):
         labels = {"3": "图片", "34": "语音", "43": "视频", "47": "动画表情", "42": "名片", "48": "位置"}
         lines = []
@@ -426,7 +514,7 @@ class SqlCipherReader:
                             pass
                 if kind == "2001" or nested_kind == "2001":
                     packet = nested if nested is not None else body
-                    greeting = (packet.findtext(".//receivertitle") or packet.findtext(".//sendertitle") or "").strip() if packet is not None else ""
+                    greeting = SqlCipherReader.red_packet_greeting(packet)
                     raw = f"[红包] {greeting}" if greeting else "[红包]"
                 else:
                     raw = (nested.findtext("title") or "").strip() if nested is not None else ""
@@ -487,6 +575,15 @@ class SqlCipherReader:
             if app is None:
                 return None
             kind = (app.findtext("type") or "").strip()
+            if kind in {"33", "36"}:
+                title = (app.findtext("title") or "").strip()[:300]
+                name = ((app.findtext("sourcedisplayname") or "").strip()
+                        or (app.findtext("weappinfo/nickname") or "").strip())[:120]
+                return {"kind": "mini_program", "label": "小程序", "title": title,
+                        "mini_program": {"name": name, "title": title}}
+            if kind == "2001":
+                return {"kind": "red_packet", "label": "微信红包",
+                        "title": SqlCipherReader.red_packet_greeting(app.find("wcpayinfo"))}
             if kind == "57":
                 return {"title": (app.findtext("title") or "").strip(), "quotes": SqlCipherReader.quote_lines(app, lookup_quote)}
             if kind == "51":

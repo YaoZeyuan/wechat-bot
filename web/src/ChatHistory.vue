@@ -4,7 +4,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { Dropdown as ADropdown, Doption as ADoption } from '@arco-design/web-vue'
 import { api, downloadChatTranscript, type Conversation, type ConversationDetails, type HistoryMessage, type LocalReaderAccount, type MonitoredGroup } from './api'
 import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot } from './historyWorkspaceState'
+import { refreshReaderContext } from './readerContext'
 import MessageImage from './MessageImage.vue'
+import MessageEmoji from './MessageEmoji.vue'
+import MessageRedPacket from './MessageRedPacket.vue'
+import MessageMiniProgram from './MessageMiniProgram.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -130,6 +134,14 @@ function date(value: number) {
 
 function shortDate(value: number) {
   return value ? new Date(value).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' }) : ''
+}
+
+function messageAuthor(message: HistoryMessage) {
+  const systemNotice = message.is_system_notice ?? (message.kind !== 'emoji' && message.type_code % 4294967296 !== 47
+    && (message.message_label === '系统消息' || message.message_label === '拍一拍'))
+  if (systemNotice) return '系统消息'
+  return message.direction === 'out' ? '我'
+    : message.sender.display_name || (selected.value?.kind === 'private' ? selected.value.name : '未知发送者')
 }
 
 function content(message: HistoryMessage) {
@@ -435,7 +447,7 @@ async function initialize() {
   accountError.value = ''
   ready = false
   try {
-    const accounts = await api.localReaderAccounts()
+    const accounts = await refreshReaderContext(true)
     if (disposed || version !== accountVersion) return
     activeAccount.value = accounts.selected
     if (!accounts.selected) {
@@ -639,9 +651,12 @@ onBeforeUnmount(() => {
             </div>
             <article v-for="message in ordered" :key="message.messageId" class="message-row"
               :class="{ outgoing: message.direction === 'out' }">
-              <small><template v-if="message.message_label !== '系统消息'">{{ message.direction === 'out' ? '我' : message.sender.display_name || (selected.kind === 'private' ? selected.name : '未知发送者') }} · </template>{{ date(message.timestampMs) }}</small>
-              <div class="bubble">
-                <MessageImage v-if="message.image" :image="message.image" />
+              <small>{{ messageAuthor(message) }} · {{ date(message.timestampMs) }}</small>
+              <MessageRedPacket v-if="message.kind === 'red_packet'" :greeting="message.text" :outgoing="message.direction === 'out'" />
+              <MessageMiniProgram v-else-if="message.mini_program" :program="message.mini_program" />
+              <div v-else class="bubble">
+                <MessageEmoji v-if="message.emoji" :emoji="message.emoji" />
+                <MessageImage v-else-if="message.image" :image="message.image" />
                 <template v-else-if="message.kind === 'quote'">
                   <div v-if="message.text">{{ message.text }}</div>
                   <div v-for="(quote, index) in message.quotes" :key="index" class="quoted-message"

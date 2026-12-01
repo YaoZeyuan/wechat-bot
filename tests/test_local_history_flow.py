@@ -6,9 +6,11 @@ import os
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from contextlib import closing, redirect_stderr, redirect_stdout
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -109,6 +111,20 @@ class LocalHistoryFlowTests(unittest.TestCase):
         entries["contact/contact.db"] = {"enc_key": key.hex(), "salt": salt.hex()}
         manifest.write_text(json.dumps(entries))
 
+    def add_sessions(self, account, seed):
+        path = self.accounts / account / "db_storage" / "session" / "session.db"
+        path.parent.mkdir()
+        key, salt = bytes([seed] * 32), bytes([seed + 1] * 16)
+        with closing(dbapi2.connect(path)) as db:
+            db.execute(f"""PRAGMA key = "x'{(key + salt).hex()}'" """)
+            db.execute("CREATE TABLE SessionTable(username TEXT, last_timestamp INTEGER, sort_timestamp INTEGER)")
+            db.execute("INSERT INTO SessionTable VALUES (?, ?, ?)", (CHAT, STAMP, STAMP))
+            db.commit()
+        manifest = self.data / account / "database-keys.json"
+        entries = json.loads(manifest.read_text())
+        entries["session/session.db"] = {"enc_key": key.hex(), "salt": salt.hex()}
+        manifest.write_text(json.dumps(entries))
+
     def request(self, method, url, body=None):
         parts = urlsplit(url)
         scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -186,7 +202,7 @@ class LocalHistoryFlowTests(unittest.TestCase):
 
             self.make_account("wxid_second", 32)
             self.add_contacts("wxid_second", 42)
-            _, choices = self.request("GET", "/api/reader/local-accounts")
+            _, choices = self.request("POST", "/api/reader/local-accounts/refresh")
             other = next(item for item in choices["items"] if item["account"] == "wxid_second")
             self.assertEqual(self.request("PUT", "/api/reader/local-account", other)[0], 200)
             self.assertEqual(self.request("GET", image_url)[0], 409)
@@ -312,15 +328,16 @@ class LocalHistoryFlowTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(len(result["items"]), 1)
 
-    def test_login_tag_is_independent_of_selection_and_is_not_persisted(self):
+    def test_login_snapshot_is_independent_of_selection_and_not_saved_in_selection_file(self):
         self.make_account("wxid_first", 8)
+        self.add_contacts("wxid_first", 18)
         self.make_account("wxid_second", 9)
         items, _ = reader.local_account_choices()
         self.account_status.return_value = {
             (items[0].account, items[0].database_path): {"current_login": False, "keys_available": True},
             (items[1].account, items[1].database_path): {"current_login": True, "keys_available": False},
         }
-        status, accounts = self.request("GET", "/api/reader/local-accounts")
+        status, accounts = self.request("POST", "/api/reader/local-accounts/refresh")
         self.assertEqual(status, 200)
         first, second = accounts["items"]
         self.assertFalse(first["current_login"])
@@ -358,7 +375,7 @@ class LocalHistoryFlowTests(unittest.TestCase):
         reader.initialize_local_keys(force=True)
         self.assertEqual([item.account for item in self.key_refresh.call_args.args[0]], ["wxid_legacy"])
 
-    def test_web_selects_single_then_requires_multi_choice_and_rejects_stale_image(self):
+    def test_web_keeps_auto_selected_account_after_refresh_and_rejects_stale_image(self):
         first = self.make_account("wxid_first", 11)
         status, choices = self.request("GET", "/api/reader/local-accounts")
         self.assertEqual(status, 200)
@@ -369,10 +386,10 @@ class LocalHistoryFlowTests(unittest.TestCase):
         self.assertEqual(self.request("GET", url), (200, first))
 
         second = self.make_account("wxid_second", 21)
-        status, choices = self.request("GET", "/api/reader/local-accounts")
+        status, choices = self.request("POST", "/api/reader/local-accounts/refresh")
         self.assertEqual(status, 200)
-        self.assertIsNone(choices["selected"])
-        self.assertEqual(self.request("GET", "/api/reader/recent")[0], 422)
+        self.assertEqual(choices["selected"]["account"], "wxid_first")
+        self.assertEqual(self.request("GET", "/api/reader/recent")[0], 200)
         selected = next(item for item in choices["items"] if item["account"] == "wxid_second")
         self.assertEqual(self.request("PUT", "/api/reader/local-account", selected), (200, selected))
         self.assertEqual(self.request("GET", "/api/reader/local-accounts")[1]["selected"], selected)
@@ -397,7 +414,7 @@ class LocalHistoryFlowTests(unittest.TestCase):
         self.assertEqual(self.request("PUT", "/api/reader/local-account", second)[0], 200)
         self.assertEqual(self.request("GET", "/api/reader/recent?limit=1")[0], 422)
 
-    def test_account_cards_have_owner_details_before_selection_and_only_persist_identity(self):
+    def test_account_cards_have_owner_details_and_selection_file_only_persists_identity(self):
         for index, account in enumerate(("wxid_first", "wxid_second"), start=1):
             self.make_account(account, index)
             self_dir = self.accounts / account / "db_storage" / "contact"
@@ -432,8 +449,217 @@ class LocalHistoryFlowTests(unittest.TestCase):
         (self.data / first["account"] / "database-keys.json").unlink()
         status, choices = self.request("GET", "/api/reader/local-accounts")
         self.assertEqual(status, 200)
+        self.assertEqual(choices["items"][0]["nickname"], "同名")
+        status, choices = self.request("POST", "/api/reader/local-accounts/refresh")
+        self.assertEqual(status, 200)
         self.assertEqual(choices["items"][0]["nickname"], "")
         self.assertEqual(choices["items"][0]["wechat_id"], "")
         self.assertEqual(choices["items"][0]["avatar_url"], "")
         self.assertIn("登录对应账号", choices["note"])
         self.assertEqual(choices["selected"], second)
+
+    def test_cached_list_history_and_images_never_rediscover_or_probe_other_accounts(self):
+        image = self.make_account("wxid_cached", 31)
+        self.add_contacts("wxid_cached", 41)
+        self.make_account("wxid_other", 32)
+        self.add_contacts("wxid_other", 42)
+        _, choices = self.request("GET", "/api/reader/local-accounts")
+        chosen = choices["items"][0]
+        self.assertEqual(self.request("PUT", "/api/reader/local-account", chosen)[0], 200)
+        cache = self.data / "account-cache.json"
+        persisted = json.loads(cache.read_text(encoding="utf-8"))
+        self.assertEqual(set(persisted), {"version", "data_directory", "refreshed_at", "inventory_complete", "items"})
+        self.assertEqual(set(persisted["items"][0]),
+                         {"account", "database_path", "nickname", "wechat_id", "avatar_url", "current_login", "keys_available"})
+        with patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")), \
+                patch.object(reader, "local_account_status", side_effect=AssertionError("Unexpected status scan")), \
+                patch.object(reader, "display_local_account", side_effect=AssertionError("Unexpected profile query")):
+            # Forget process-local state to model a server restart. The disk
+            # snapshot still avoids every directory/process/profile scan.
+            reader._account_catalog_memory = None
+            status, after_restart = self.request("GET", "/api/reader/local-accounts")
+            self.assertEqual(status, 200)
+            self.assertEqual(after_restart["selected"], chosen)
+            with patch.object(Path, "read_text", autospec=True, side_effect=Path.read_text) as reads:
+                self.assertEqual(self.request("GET", "/api/reader/local-accounts")[0], 200)
+                # Only the tiny selected-identity file is reread, never avatars.
+                self.assertLessEqual(reads.call_count, 1)
+            status, recent = self.request("GET", "/api/reader/recent?limit=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(self.request("GET", recent["items"][0]["image"]["url"]), (200, image))
+            self.assertEqual(self.request("GET", f"/api/reader/history/messages?session_id={CHAT}&limit=1")[0], 200)
+
+    def test_old_installation_bootstraps_only_its_selected_account(self):
+        self.make_account("wxid_selected", 33)
+        self.add_contacts("wxid_selected", 43)
+        self.make_account("wxid_other", 34)
+        chosen = reader.ReaderProfile(account="wxid_selected",
+                                      database_path=str(self.accounts / "wxid_selected" / "db_storage"))
+        reader.save_account_selection(chosen)
+        with patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")), \
+                patch.object(reader, "local_account_status", side_effect=AssertionError("Unexpected process lookup")), \
+                patch.object(reader, "display_local_account", wraps=reader.display_local_account) as profiles:
+            status, listing = self.request("GET", "/api/reader/local-accounts")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["account"] for item in listing["items"]], ["wxid_selected"])
+        self.assertEqual(listing["selected"]["nickname"], "本人")
+        profiles.assert_called_once_with(chosen, 1)
+        self.assertIsNone(listing["refreshed_at"])
+
+    def test_manual_refresh_is_the_only_way_to_discover_new_accounts_and_failure_keeps_cache(self):
+        self.make_account("wxid_first", 35)
+        with patch.object(reader, "discover_accounts", wraps=reader.discover_accounts) as discovery:
+            status, listing = self.request("GET", "/api/reader/local-accounts")
+            self.assertEqual(status, 200)
+            self.assertEqual(listing["selected"]["account"], "wxid_first")
+            self.make_account("wxid_second", 36)
+            self.assertEqual(len(self.request("GET", "/api/reader/local-accounts")[1]["items"]), 1)
+            self.assertEqual(discovery.call_count, 1)
+            status, refreshed = self.request("POST", "/api/reader/local-accounts/refresh")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(refreshed["items"]), 2)
+            self.assertFalse(refreshed["cached"])
+            self.assertEqual(refreshed["selected"]["account"], "wxid_first")
+            self.assertEqual(discovery.call_count, 2)
+        self.key_refresh.assert_not_called()
+        cache = self.data / "account-cache.json"
+        previous = cache.read_bytes()
+        with patch.object(reader, "discover_accounts", side_effect=SourceError("fixture unavailable")):
+            self.assertEqual(self.request("POST", "/api/reader/local-accounts/refresh")[0], 422)
+        self.assertEqual(cache.read_bytes(), previous)
+        self.assertEqual(self.request("GET", "/api/reader/local-accounts")[1]["selected"]["account"], "wxid_first")
+
+    def test_missing_selected_directory_does_not_select_another_cached_account(self):
+        self.make_account("wxid_first", 37)
+        self.request("GET", "/api/reader/local-accounts")
+        self.make_account("wxid_second", 38)
+        self.request("POST", "/api/reader/local-accounts/refresh")
+        owner = self.accounts / "wxid_first"
+        owner.rename(self.root / "removed-account")
+        with patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")):
+            self.assertEqual(self.request("GET", "/api/reader/local-account/check")[0], 422)
+            self.assertEqual(self.request("GET", "/api/reader/local-accounts")[1]["selected"]["account"], "wxid_first")
+        refreshed = self.request("POST", "/api/reader/local-accounts/refresh")[1]
+        self.assertEqual(refreshed["selected"]["account"], "wxid_first")
+        self.assertFalse(refreshed["selected"]["keys_available"])
+
+    def test_lightweight_check_reads_only_contact_and_session_and_repairs_cached_status(self):
+        self.make_account("wxid_first", 39)
+        self.add_contacts("wxid_first", 49)
+        self.add_sessions("wxid_first", 59)
+        self.request("GET", "/api/reader/local-accounts")
+        source = reader.history_source()
+        selected = reader.ReaderProfile(account=source.account, database_path=str(source.root))
+        reader.cache_account_readability(selected, False)
+        tracked_open = Mock(wraps=source.open)
+        source.open = tracked_open
+        with patch.object(reader, "open_local_account", return_value=source), \
+                patch.object(reader, "recent_messages", side_effect=AssertionError("Unexpected global recent query")), \
+                patch.object(reader, "attach_message_images", side_effect=AssertionError("Unexpected image derivation")), \
+                patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")):
+            status, checked = self.request("GET", "/api/reader/local-account/check")
+        self.assertEqual(status, 200)
+        self.assertTrue(checked["readable"])
+        self.assertEqual(checked["warnings"], [])
+        self.assertEqual([call.args[0].name for call in tracked_open.call_args_list], ["contact.db", "session.db"])
+        self.assertTrue(self.request("GET", "/api/reader/local-accounts")[1]["selected"]["keys_available"])
+        (self.data / "wxid_first" / "database-keys.json").unlink()
+        self.assertEqual(self.request("GET", "/api/reader/local-account/check")[0], 422)
+        selected = self.request("GET", "/api/reader/local-accounts")[1]["selected"]
+        self.assertFalse(selected["keys_available"])
+        self.assertEqual(selected["nickname"], "本人")
+
+    def test_key_preparation_only_updates_the_selected_account(self):
+        self.make_account("wxid_first", 40)
+        self.add_contacts("wxid_first", 50)
+        self.make_account("wxid_second", 41)
+        self.add_contacts("wxid_second", 51)
+        _, listing = self.request("GET", "/api/reader/local-accounts")
+        self.request("PUT", "/api/reader/local-account", listing["items"][1])
+        with patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")), \
+                patch.object(reader, "local_account_status", side_effect=AssertionError("Unexpected all-account status")), \
+                patch.object(reader, "display_local_account", wraps=reader.display_local_account) as display:
+            self.assertEqual(self.request("POST", "/api/reader/local-keys/refresh")[0], 200)
+        targets = self.key_refresh.call_args.args[0]
+        self.assertEqual([item.account for item in targets], ["wxid_second"])
+        self.assertEqual([call.args[0].account for call in display.call_args_list], ["wxid_second"])
+        self.assertEqual(self.request("GET", "/api/reader/local-accounts")[1]["items"][0], listing["items"][0])
+
+    def test_corrupt_cache_recovers_selected_only_or_requires_manual_refresh(self):
+        self.make_account("wxid_first", 42)
+        self.request("GET", "/api/reader/local-accounts")
+        cache = self.data / "account-cache.json"
+        cache.write_text("{broken", encoding="utf-8")
+        with patch.object(reader, "discover_accounts", side_effect=AssertionError("Unexpected discovery")):
+            self.assertEqual(self.request("GET", "/api/reader/local-accounts")[0], 200)
+        cache.write_text("{broken-again", encoding="utf-8")
+        (self.data / "account-selection.json").unlink()
+        self.assertEqual(self.request("GET", "/api/reader/local-accounts")[0], 422)
+        self.assertEqual(self.request("POST", "/api/reader/local-accounts/refresh")[0], 200)
+
+    def test_changing_data_directory_does_not_reuse_old_account_cache(self):
+        self.make_account("wxid_first", 43)
+        self.request("GET", "/api/reader/local-accounts")
+        alternate = self.root / "alternate"
+        alternate.mkdir()
+        with patch.dict(os.environ, {"WECHAT_DATA_DIR": str(alternate)}):
+            status, listing = self.request("GET", "/api/reader/local-accounts")
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["items"], [])
+        self.assertIsNone(listing["selected"])
+
+    def test_slow_manual_refresh_does_not_block_reads_or_override_newer_check_and_selection(self):
+        self.make_account("wxid_first", 44)
+        self.add_contacts("wxid_first", 54)
+        self.add_sessions("wxid_first", 64)
+        self.make_account("wxid_second", 45)
+        self.add_contacts("wxid_second", 55)
+        listing = self.request("GET", "/api/reader/local-accounts")[1]
+        self.request("PUT", "/api/reader/local-account", listing["items"][0])
+        self.assertFalse(listing["items"][0]["current_login"])
+        first_identity = listing["items"][0]
+        self.account_status.return_value = {
+            (first_identity["account"], first_identity["database_path"]): {"current_login": True, "keys_available": True},
+        }
+        entered, release = threading.Event(), threading.Event()
+        original_display = reader.display_local_account
+
+        def slow_display(candidate, *args, **kwargs):
+            display = original_display(candidate, *args, **kwargs)
+            if candidate.account == "wxid_first":
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("Fixture refresh was not released")
+            return display
+
+        with patch.object(reader, "display_local_account", side_effect=slow_display), \
+                ThreadPoolExecutor(max_workers=3) as executor:
+            refresh = executor.submit(reader.refresh_local_accounts)
+            try:
+                self.assertTrue(entered.wait(2))
+                read = executor.submit(reader.list_local_accounts)
+                self.assertEqual(read.result(timeout=2)["selected"].account, "wxid_first")
+                (self.data / "wxid_first" / "database-keys.json").unlink()
+                self.assertEqual(self.request("GET", "/api/reader/local-account/check")[0], 422)
+                self.assertEqual(self.request("PUT", "/api/reader/local-account", listing["items"][1])[0], 200)
+            finally:
+                release.set()
+            result = refresh.result(timeout=3)
+        self.assertEqual(result["selected"].account, "wxid_second")
+        first = next(item for item in result["items"] if item.account == "wxid_first")
+        self.assertFalse(first.keys_available)
+        self.assertEqual(first.nickname, "本人")
+        self.assertTrue(first.current_login)
+        self.assertTrue(self.request("GET", "/api/reader/local-accounts")[1]["items"][0]["current_login"])
+
+    def test_selected_only_bootstrap_does_not_treat_partial_inventory_as_single_account(self):
+        self.make_account("wxid_first", 46)
+        self.make_account("wxid_second", 47)
+        chosen = reader.ReaderProfile(account="wxid_first",
+                                      database_path=str(self.accounts / "wxid_first" / "db_storage"))
+        reader.save_account_selection(chosen)
+        reader.list_local_accounts()
+        with patch.object(reader, "load_image_keys", return_value={}) as load:
+            reader.image_options(chosen, 1)
+        load.assert_called_once_with(self.data, "wxid_first", allow_shared=False)
+        self.assertFalse(reader.account_catalog().inventory_complete)

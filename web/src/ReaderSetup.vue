@@ -2,20 +2,27 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api, readerImageUrl, type LocalReaderAccount, type RecentReaderMessage } from './api'
-import { readerIdentity, refreshReaderContext, selectedReaderAccount, setReaderAccount } from './readerContext'
+import { readerIdentity, refreshReaderContext, scanLocalAccounts, selectedReaderAccount, setReaderAccount } from './readerContext'
 import { clearHistoryWorkspace } from './historyWorkspaceState'
 import MessageImage from './MessageImage.vue'
+import MessageEmoji from './MessageEmoji.vue'
+import MessageRedPacket from './MessageRedPacket.vue'
+import MessageMiniProgram from './MessageMiniProgram.vue'
 import ConsoleIcon from './ConsoleIcon.vue'
 
 const props = defineProps<{ standalone?: boolean }>()
 const accounts = ref<LocalReaderAccount[]>([])
 const activeAccount = ref<LocalReaderAccount | null>(null)
-const busy = ref<'accounts' | 'keys' | 'select' | 'recent' | 'stopping' | ''>('accounts')
+const busy = ref<'accounts' | 'keys' | 'select' | 'check' | 'recent' | 'stopping' | ''>('accounts')
 const accountError = ref('')
 const note = ref('')
 const messages = ref<RecentReaderMessage[]>([])
 const warnings = ref<string[]>([])
 const previewError = ref('')
+const readinessError = ref('')
+const previewWarnings = ref<string[]>([])
+const previewChecked = ref(false)
+const refreshedAt = ref<string | null>(null)
 const checked = ref(false)
 const failedAvatars = ref(new Set<string>())
 const switchTarget = ref<LocalReaderAccount | null>(null)
@@ -26,33 +33,67 @@ const now = ref(Date.now())
 let clock: number | undefined
 let disposed = false
 const elapsed = computed(() => Math.max(0, Math.floor((now.value - startedAt.value) / 1000)))
-const canBrowse = computed(() => checked.value && !previewError.value && !!activeAccount.value)
-const stage = computed(() => busy.value === 'accounts' ? '发现本地账号' : busy.value === 'keys' ? '准备读取数据' : busy.value === 'recent' ? '验证聊天记录' : busy.value === 'stopping' ? '等待监听结束' : '切换读取账号')
-const statusTitle = computed(() => busy.value ? stage.value : canBrowse.value ? warnings.value.length ? '数据部分可用' : '可以开始浏览了' : previewError.value ? '聊天记录暂时无法读取' : activeAccount.value ? '准备读取数据' : '选择你的读取账号')
-const statusDescription = computed(() => busy.value ? '准备过程只会展示实际阶段，请稍候。' : canBrowse.value ? '已完成最近消息查询。浏览聊天不需要连接手机。' : activeAccount.value ? '检查本地缓存与消息数据库，完成后即可进入工作区。' : '选择一个本地账号，查看它的聊天记录和群聊。')
+const canBrowse = computed(() => checked.value && !readinessError.value && !!activeAccount.value)
+const stage = computed(() => busy.value === 'accounts' ? '加载本地账号' : busy.value === 'keys' ? '准备读取数据' : busy.value === 'check' ? '验证当前账号' : busy.value === 'recent' ? '读取最近消息' : busy.value === 'stopping' ? '等待监听结束' : '切换读取账号')
+const statusTitle = computed(() => busy.value ? stage.value : canBrowse.value ? warnings.value.length ? '数据部分可用' : '可以开始浏览了' : readinessError.value ? '当前账号暂时无法读取' : activeAccount.value ? '准备读取数据' : '选择你的读取账号')
+const statusDescription = computed(() => busy.value ? busy.value === 'recent' ? '最近消息需要查询多个消息库，可能比打开单个会话耗时更长。' : '准备过程只会展示实际阶段，请稍候。' : canBrowse.value ? '已验证当前账号的联系人和会话索引，可进入聊天。具体消息与图片在浏览时读取。' : activeAccount.value ? '只检查当前账号的本地数据，不扫描其他账号。' : '选择一个本地账号，查看它的聊天记录和群聊。')
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
 function label(account: LocalReaderAccount) { return account.nickname?.trim() || account.wechat_id?.trim() || '未获取昵称' }
+function recentMessageAuthor(message: RecentReaderMessage) {
+  const systemNotice = message.is_system_notice ?? (message.kind !== 'emoji' && (message.type_code ?? 0) % 4294967296 !== 47
+    && (message.message_label === '系统消息' || message.message_label === '拍一拍'))
+  return systemNotice ? '系统消息' : message.sender || '未知发送者'
+}
 function begin(value: typeof busy.value) {
   if (!busy.value) startedAt.value = Date.now()
   busy.value = value
 }
 function selected(candidate: LocalReaderAccount) { return readerIdentity(candidate) === readerIdentity(activeAccount.value) }
+function confirmResult(account: LocalReaderAccount, result: { account: string; database_path?: string }) {
+  if (result.account !== account.account || (result.database_path && result.database_path !== account.database_path)
+    || readerIdentity(activeAccount.value) !== readerIdentity(account)
+    || readerIdentity(selectedReaderAccount.value) !== readerIdentity(account)) {
+    throw new Error('读取账号已在其他页面变更，请刷新账号列表后重新确认。')
+  }
+}
+
+async function checkAccount(account: LocalReaderAccount) {
+  begin('check')
+  checked.value = false
+  readinessError.value = ''
+  warnings.value = []
+  try {
+    const result = await api.checkLocalReaderAccount()
+    if (disposed) return
+    confirmResult(account, result)
+    if (!result.readable) throw new Error('当前账号的联系人或会话索引不可读，请重试读取。')
+    warnings.value = result.warnings ?? []
+    checked.value = true
+    if (!account.keys_available) {
+      const verified = { ...account, keys_available: true }
+      activeAccount.value = verified
+      accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(verified) ? verified : item)
+      setReaderAccount(verified)
+    }
+  } catch (error) {
+    if (!disposed) readinessError.value = (error as Error).message
+  } finally { if (!disposed) busy.value = '' }
+}
 
 async function readRecent(account: LocalReaderAccount) {
+  if (busy.value || !activeAccount.value) return
   begin('recent')
-  checked.value = false
+  previewChecked.value = false
   previewError.value = ''
-  warnings.value = []
+  previewWarnings.value = []
   messages.value = []
   try {
     const result = await api.recentReaderMessages(5)
     if (disposed) return
-    if (result.account !== account.account || (result.database_path && result.database_path !== account.database_path)) {
-      throw new Error('读取账号已在其他页面变更，请刷新账号列表后重新确认。')
-    }
+    confirmResult(account, result)
     messages.value = result.items
-    warnings.value = result.warnings ?? []
-    checked.value = true
+    previewWarnings.value = result.warnings ?? []
+    previewChecked.value = true
   } catch (error) {
     if (!disposed) previewError.value = (error as Error).message
   } finally {
@@ -60,26 +101,29 @@ async function readRecent(account: LocalReaderAccount) {
   }
 }
 
-async function discoverAccounts(prepare: boolean | 'auto' = false, force = false) {
+async function discoverAccounts(prepare: boolean | 'auto' = false, force = false, scan = false) {
+  if (busy.value && busy.value !== 'accounts') return
   begin('accounts')
   accountError.value = ''
   previewError.value = ''
+  readinessError.value = ''
   checked.value = false
+  previewChecked.value = false
   messages.value = []
   warnings.value = []
+  previewWarnings.value = []
   failedAvatars.value.clear()
   note.value = ''
   const previousIdentity = readerIdentity(activeAccount.value ?? selectedReaderAccount.value)
   try {
-    let result = await refreshReaderContext(true)
+    let result = await (scan ? scanLocalAccounts() : refreshReaderContext(true))
     if (disposed) return
     accounts.value = result.items
     if (previousIdentity && previousIdentity !== readerIdentity(result.selected)) clearHistoryWorkspace()
     activeAccount.value = result.selected
     note.value = result.note ?? ''
-    const needsKeys = result.selected ? !result.selected.keys_available
-      : result.items.some(candidate => candidate.current_login && !candidate.keys_available)
-    if (result.items.length && (force || prepare === true || (prepare === 'auto' && needsKeys))) {
+    refreshedAt.value = result.refreshed_at ?? null
+    if (result.items.length && (force || prepare === true)) {
       busy.value = 'keys'
       try {
         const initialized = await api.refreshLocalReaderKeys(force)
@@ -89,13 +133,17 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
         accounts.value = result.items
         activeAccount.value = result.selected
         note.value = [initialized.note, result.note].filter(Boolean).join(' ')
+        refreshedAt.value = result.refreshed_at ?? null
       } catch (error) {
         if (!disposed) accountError.value = (error as Error).message
       }
     }
-    if (!disposed && result.selected?.keys_available) await readRecent(result.selected)
+    if (!disposed && result.selected) await checkAccount(result.selected)
   } catch (error) {
-    if (!disposed) accountError.value = (error as Error).message
+    if (!disposed) {
+      accountError.value = (error as Error).message
+      if (scan && activeAccount.value) await checkAccount(activeAccount.value)
+    }
   } finally {
     if (!disposed) busy.value = ''
   }
@@ -108,15 +156,17 @@ async function applySelection(candidate: LocalReaderAccount) {
   setReaderAccount(selection)
   if (disposed) return
   activeAccount.value = selection
+  accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(selection) ? selection : item)
   checked.value = false
+  readinessError.value = ''
+  previewChecked.value = false
+  messages.value = []
+  previewError.value = ''
+  previewWarnings.value = []
+  warnings.value = []
   note.value = props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'
   switchTarget.value = null
-  if (selection.keys_available) await readRecent(selection)
-  else {
-    messages.value = []
-    previewError.value = ''
-    warnings.value = []
-  }
+  await checkAccount(selection)
 }
 
 async function chooseAccount(candidate: LocalReaderAccount) {
@@ -170,7 +220,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
   <main class="page reader-setup">
     <header class="topbar">
       <div><span class="eyebrow">连接你的聊天数据</span><h1>账号与读取</h1><p class="sub">选择本地账号，准备数据，然后开始浏览。</p></div>
-      <a-button :loading="busy === 'accounts'" :disabled="!!busy" @click="discoverAccounts()">刷新账号列表</a-button>
+      <a-button :loading="busy === 'accounts'" :disabled="!!busy" @click="discoverAccounts(false, false, true)">刷新账号列表</a-button>
     </header>
     <div class="account-reminder"><span class="reminder-mark">!</span><span>请使用微信小号，不要使用日常主号。</span><button class="text-button" @click="helpOpen = !helpOpen">{{ helpOpen ? '收起说明' : '使用说明' }}</button></div>
     <section v-if="helpOpen" class="card usage-help">
@@ -182,13 +232,14 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
     </section>
     <div class="setup-grid">
       <section class="card accounts-panel" :aria-busy="busy === 'accounts'">
-        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2><span class="section-caption">保存在这台电脑上</span></header>
-        <div v-if="busy === 'accounts' && !accounts.length" class="loading-accounts" role="status"><div v-for="index in 2" :key="index" class="skeleton-account"><span></span><div></div></div><p>正在查找账号…</p></div>
+        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2><span class="section-caption">优先使用本地缓存</span></header>
+        <p class="cache-caption">账号资料与登录标记仅在主动刷新时更新。<span v-if="refreshedAt">上次刷新：{{ dateFormat.format(new Date(refreshedAt)) }}</span></p>
+        <div v-if="busy === 'accounts' && !accounts.length" class="loading-accounts" role="status"><div v-for="index in 2" :key="index" class="skeleton-account"><span></span><div></div></div><p>正在加载账号…</p></div>
         <div v-else-if="!accounts.length" class="setup-empty">
           <span class="empty-symbol"><ConsoleIcon name="account" /></span>
           <h3>{{ accountError ? '暂时无法读取账号' : '还没有发现本地账号' }}</h3>
           <p>{{ accountError ? '检查服务与数据目录后重试。' : '在电脑微信登录测试小号后，刷新账号列表。' }}</p>
-          <a-button :disabled="!!busy" @click="discoverAccounts()">重新查找</a-button>
+          <a-button :disabled="!!busy" @click="discoverAccounts(false, false, true)">重新查找</a-button>
         </div>
         <p v-if="accounts.length > 1 && !activeAccount" class="selection-hint">找到多个账号，请选择本次要读取的账号。</p>
         <ul v-if="accounts.length" class="account-list">
@@ -202,7 +253,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
                 <strong>{{ label(candidate) }}</strong>
                 <span v-if="candidate.wechat_id?.trim()" class="wechat-id">{{ candidate.wechat_id.trim() }}</span>
                 <span v-else class="wechat-id">{{ candidate.nickname ? '微信号暂未获取' : candidate.account }}</span>
-                <div class="account-badges"><span v-if="candidate.current_login" class="login-tag">当前登录</span><span v-if="selected(candidate)" class="selected-tag">当前读取</span></div>
+                <div class="account-badges"><span v-if="candidate.current_login" class="login-tag">上次检测登录</span><span v-if="selected(candidate)" class="selected-tag">当前读取</span></div>
               </div>
               <span v-if="selected(candidate)" class="selection-check" aria-label="当前读取账号">✓</span>
               <a-button v-else size="small" :disabled="!!busy" @click="chooseAccount(candidate)">使用此账号</a-button>
@@ -210,7 +261,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
             <details class="account-details"><summary>账号详情</summary><dl><dt>内部 ID</dt><dd>{{ candidate.account }}</dd><dt>数据目录</dt><dd>{{ candidate.database_path }}</dd><dt>联系人库</dt><dd>{{ candidate.keys_available ? '已有可用密钥' : '尚未准备好' }}</dd></dl></details>
           </li>
         </ul>
-        <details class="diagnostic"><summary>没有找到想要的账号？</summary><p>请先在电脑版微信登录对应账号。自定义数据目录可通过后端环境变量 <code>WECHAT_DATA_DIR</code> 指定，重启服务后刷新账号列表。</p><p>“当前登录”根据微信进程使用的数据文件判断；“当前读取”表示本工作台的选择。</p></details>
+        <details class="diagnostic"><summary>没有找到想要的账号？</summary><p>点击「刷新账号列表」重新发现本地账号，并更新昵称、头像和登录标记。自定义数据目录可通过后端环境变量 <code>WECHAT_DATA_DIR</code> 指定，重启服务后刷新账号列表。</p><p>“上次检测登录”是上次刷新时根据数据文件占用判断的结果，不代表实时在线；“当前读取”表示本工作台的选择。</p></details>
       </section>
 
       <section class="card preparation-panel" :aria-busy="!!busy">
@@ -225,28 +276,39 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           <h2>{{ statusTitle }}</h2>
           <p>{{ statusDescription }}</p>
           <p v-if="busy" class="elapsed" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒<span v-if="busy === 'keys'">，首次准备可能需要一分钟以上</span></p>
-          <div v-if="!busy" class="readiness-actions">
+          <div v-if="!busy || busy === 'recent'" class="readiness-actions">
             <RouterLink v-if="canBrowse && !standalone" to="/history" class="primary-link">进入聊天记录 <span aria-hidden="true">→</span></RouterLink>
-            <a-button v-if="activeAccount && !canBrowse" type="primary" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
-            <a-button v-if="canBrowse" @click="readRecent(activeAccount!)">重新验证</a-button>
+            <a-button v-if="activeAccount && !canBrowse" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
+            <a-button v-if="canBrowse" :disabled="!!busy" @click="checkAccount(activeAccount!)">重新验证当前账号</a-button>
           </div>
         </div>
         <p v-if="accountError" class="message error" role="alert">{{ accountError }}</p>
-        <p v-if="previewError" class="message error" role="alert">{{ previewError }}</p>
+        <p v-if="readinessError" class="message error" role="alert">{{ readinessError }}</p>
         <div v-if="warnings.length" class="partial-notice" role="status"><strong>有部分内容暂时不可用</strong><p v-for="warning in warnings" :key="warning">{{ warning }}</p></div>
         <p v-if="note" class="prepare-note" role="status">{{ note }}</p>
-        <details v-if="checked" class="recent-check">
-          <summary>最近消息验证 <span>{{ messages.length ? messages.length + ' 条已读取' : '查询成功，暂无消息' }}</span></summary>
+        <section v-if="activeAccount" class="recent-check">
+          <div class="card-head"><h3>最近消息预览</h3><a-button size="small" :disabled="!!busy" :loading="busy === 'recent'" @click="readRecent(activeAccount!)">{{ previewChecked ? '重新读取最近消息' : '读取最近5条' }}</a-button></div>
+          <p v-if="!previewChecked" class="hint">按需查询各消息库中的最近消息与图片，不影响进入聊天记录。</p>
+          <p v-if="previewError" class="message error" role="alert">{{ previewError }}</p>
+          <div v-if="previewWarnings.length" class="partial-notice" role="status"><p v-for="warning in previewWarnings" :key="warning">{{ warning }}</p></div>
+          <details v-if="previewChecked">
+          <summary>{{ messages.length ? messages.length + ' 条最近消息已读取' : '查询成功，暂无消息' }}</summary>
           <ol v-if="messages.length" class="message-list">
             <li v-for="message in messages" :key="(message.session_id || message.session_hash) + '/' + message.source_message_id">
-              <div class="message-head"><strong>{{ message.sender || '未知发送者' }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
-              <div v-if="message.text" class="message-text">{{ message.text }}</div>
-              <MessageImage v-if="message.image" :image="message.image" />
-              <span v-else-if="!message.text" class="hint">{{ message.kind === 'text' ? '（空白文本）' : '（其他类型消息）' }}</span>
+              <div class="message-head"><strong>{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
+              <MessageRedPacket v-if="message.kind === 'red_packet'" class="recent-packet" :greeting="message.text" />
+              <MessageMiniProgram v-else-if="message.mini_program" class="recent-card" :program="message.mini_program" />
+              <template v-else>
+                <div v-if="message.text && !message.emoji" class="message-text">{{ message.text }}</div>
+                <MessageEmoji v-if="message.emoji" :emoji="message.emoji" />
+                <MessageImage v-else-if="message.image" :image="message.image" />
+                <span v-else-if="!message.text" class="hint">{{ message.kind === 'text' ? '（空白文本）' : '（其他类型消息）' }}</span>
+              </template>
             </li>
           </ol>
-        </details>
-        <details class="diagnostic"><summary>读取诊断与恢复</summary><p>普通刷新会复用已保存的密钥。仅在读取仍失败时重新获取；不会重启或操作微信界面。</p><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></details>
+          </details>
+        </section>
+        <details class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表只更新账号资料；当前账号读取失败时，可复用已保存密钥重试准备。仍然失败时再重新获取，不会重启或操作微信界面。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
       </section>
     </div>
     <p class="setup-footnote">群与插件配置由本机共享。切换账号后，请重新核对机器人身份和运行条件。</p>
@@ -261,6 +323,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 
 <style scoped>
 .reader-setup { max-width: 1340px; }
+.recent-packet, .recent-card { margin-top: 7px; }
 .topbar .sub { margin-top: 8px; }
 .topbar > .arco-btn { margin-top: 16px; }
 .account-reminder { display: flex; align-items: center; gap: 10px; margin: 4px 0 24px; padding: 11px 14px; border: 1px solid #efe3c8; background: #fffaf0; border-radius: 8px; color: #8b6933; font-size: 12px; }
@@ -273,6 +336,9 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 .card-head h2 { margin: 0; font-size: 15px; }
 .count { margin-left: 8px; padding: 1px 7px; border-radius: 5px; background: #f1f3f6; color: var(--console-muted); font-size: 11px; font-weight: 500; }
 .section-caption { color: #929bab; font-size: 11px; }
+.cache-caption { margin: -8px 0 18px; color: var(--console-muted); font-size: 12px; line-height: 1.6; }
+.cache-caption span { display: block; }
+.recent-check h3 { margin: 0; font-size: 13px; }
 .account-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
 .account-list li { border: 1px solid var(--console-border); border-radius: 8px; padding: 16px; }
 .account-list li.selected { border-color: #adc3f6; background: #fafbff; }

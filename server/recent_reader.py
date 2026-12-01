@@ -70,12 +70,17 @@ def _shard_messages(source, path, limit):
                 continue
             message = source.message(row, shard)
             digest = table[4:].lower()
-            messages.append((position, {
+            item = {
                 "session_id": sessions.get(digest, ""), "session_hash": digest,
                 "source_message_id": message["messageId"], "timestamp_ms": message["timestampMs"],
                 "sender": message["sender"]["username"] or "", "text": message["text"],
+                "message_label": message["message_label"],
+                "is_system_notice": message["is_system_notice"],
                 "kind": "image" if row["local_type"] & 0xFFFFFFFF == 3 else message["kind"],
-            }))
+            }
+            if "mini_program" in message:
+                item["mini_program"] = message["mini_program"]
+            messages.append((position, item))
         return messages
 
 
