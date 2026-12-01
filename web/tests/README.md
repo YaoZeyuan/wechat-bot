@@ -37,6 +37,15 @@ node --test (Get-ChildItem -File tests/*.cjs).FullName
 
 ## 隔离浏览器测试服务
 
+运行日志有独立的验收入口。从仓库根目录构建工作台并启动服务：
+
+```powershell
+pnpm --dir web run build
+.venv\Scripts\python.exe web/tests/runtime_log_preview.py --port 8146
+```
+
+浏览器打开 `http://127.0.0.1:8146/runtime-logs`，勾选「仅看异常」并筛选。列表包含两次相同的模型超时。选中时间较晚的一次，点击「复制给 Codex」，在新窗口打开提示词内的事件页和 JSON 地址。两处应指向同一事件，时间为 `2026-12-01T00:02:01Z`，关联的模型调用和发送任务均属于第二次。此服务使用生产日志查询接口，日志和任务索引均在临时目录生成。按 Ctrl+C 停止服务。
+
 先完成构建，再从仓库根目录运行：
 
 ```powershell

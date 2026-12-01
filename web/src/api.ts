@@ -8,6 +8,7 @@ import type {
   AppConfig,
   ConfigPatch,
 } from './types'
+import type { RuntimeLogDetail, RuntimeLogPage } from './runtimeDiagnostics'
 
 const BASE = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api'
 
@@ -270,6 +271,11 @@ export interface SenderHistoryItem {
 }
 
 export const api = {
+  runtimeLogs: (query: URLSearchParams, signal: AbortSignal) =>
+    request<RuntimeLogPage>('/runtime-logs?' + query.toString(), { signal, cache: 'no-store' }),
+  runtimeLog: (id: string, signal: AbortSignal) =>
+    request<RuntimeLogDetail>('/runtime-logs/' + encodeURIComponent(id), { signal, cache: 'no-store' }),
+  runtimeLogUrl: (id: string) => BASE.replace(/\/$/, '') + '/runtime-logs/' + encodeURIComponent(id),
   aiChatRoutes: (groupId: string) => request<AiChatRoute[]>(`/reader/monitored-groups/${encodeURIComponent(groupId)}/plugins/ai_chat/routes`),
   saveAiChatRoute: (groupId: string, route: AiChatRoute) => request<AiChatRoute[]>(
     `/reader/monitored-groups/${encodeURIComponent(groupId)}/plugins/ai_chat/routes/${encodeURIComponent(route.id)}`, {

@@ -6,10 +6,11 @@ import { readerContextError, readerContextLoaded, refreshReaderContext, selected
 import ConsoleIcon from './ConsoleIcon.vue'
 
 const route = useRoute()
+const docsUrl = import.meta.env.VITE_DOCS_URL || 'http://127.0.0.1:8136/'
 const sections = [
   { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/group', label: '群机器人', icon: 'groups' }] },
   { label: '设置', items: [{ path: '/setup', label: '账号与读取', icon: 'account' }, { path: '/rules', label: '全局配置', icon: 'settings' }, { path: '/plugins', label: '插件管理', icon: 'plugins' }] },
-  { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
+  { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/runtime-logs', label: '运行日志', icon: 'activity' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
 ]
 const toolsOpen = ref(false)
 const menuOpen = ref(false)
@@ -67,6 +68,7 @@ onUnmounted(() => document.removeEventListener('visibilitychange', onVisible))
       <header class="admin-header">
         <div class="breadcrumb"><span>工作台</span><span aria-hidden="true">/</span><strong>{{ title }}</strong></div>
         <div class="header-actions">
+          <a class="docs-link" :href="docsUrl" target="_blank" rel="noopener noreferrer"><ConsoleIcon name="book" />项目文档</a>
           <RouterLink class="account-control" to="/setup" :title="readerContextError || '管理读取账号'">
             <img v-if="selectedReaderAccount?.avatar_url && !avatarFailed" :src="readerImageUrl(selectedReaderAccount.avatar_url)" alt="" referrerpolicy="no-referrer" @error="avatarFailed = true" />
             <span v-else class="account-monogram">{{ selectedReaderAccount ? accountName.slice(0, 1) : '＋' }}</span>
@@ -105,6 +107,8 @@ onUnmounted(() => document.removeEventListener('visibilitychange', onVisible))
 .breadcrumb { display: flex; gap: 12px; align-items: center; color: #9aa3b1; font-size: 12px; }
 .breadcrumb strong { color: #5b6779; font-weight: 500; }
 .header-actions { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.docs-link { display: inline-flex; align-items: center; gap: 5px; font-size: 13px; color: var(--console-muted); }
+.docs-link svg { width: 16px; }
 .account-control { display: flex; align-items: center; gap: 10px; color: var(--console-ink); padding: 6px 8px; border-radius: 8px; min-width: 0; }
 .account-control:hover { background: #f6f8fb; }
 .account-control img,.account-monogram { width: 32px; height: 32px; border-radius: 9px; object-fit: cover; flex-shrink: 0; }

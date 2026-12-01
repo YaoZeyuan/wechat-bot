@@ -54,6 +54,7 @@ EDITABLE_KEYS = (
 )
 
 from server.reader import reader_lifespan, router as reader_router
+from server.runtime_logs import router as runtime_logs_router
 
 from server.sender_jobs import recover_jobs, router as sender_jobs_router
 
@@ -73,6 +74,7 @@ async def lifespan(app):
 app = FastAPI(title="wechat-bot", version="0.1.0", lifespan=lifespan)
 app.include_router(sender_jobs_router)
 app.include_router(reader_router)
+app.include_router(runtime_logs_router)
 request_log = structlog.get_logger("wechat_bot.http")
 sender_log = structlog.get_logger("wechat_bot.sender")
 sender_console_lock = Lock()
@@ -84,6 +86,8 @@ sender_steps: list[str] = []
 
 @app.middleware("http")
 async def log_api_request(request: Request, call_next):
+    if request.url.path == "/api/runtime-logs" or request.url.path.startswith("/api/runtime-logs/"):
+        return await call_next(request)
     if request.method == "GET" and request.url.path == "/api/reader/trial-preview/status":
         response = await call_next(request)
         if response.status_code >= 400:
@@ -93,7 +97,7 @@ async def log_api_request(request: Request, call_next):
     request_id = uuid4().hex
     status = 500
     structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(request_id=request_id)
+    structlog.contextvars.bind_contextvars(request_id=request_id, http_request_id=request_id)
     request_body = None
     response_body = None
     try:

@@ -23,6 +23,7 @@ if (window.location.pathname === '/history-check') {
       { path: '/', component: WorkspaceEntry },
       { path: '/sender', component: App },
       { path: '/sender-history', component: SenderHistory },
+      { path: '/runtime-logs', component: () => import('./RuntimeLogs.vue') },
       { path: '/wireless-debug', component: WirelessDebug },
       { path: '/setup', component: ReaderSetup },
       { path: '/history', component: ChatHistory },

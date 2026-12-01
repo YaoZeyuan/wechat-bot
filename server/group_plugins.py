@@ -2,8 +2,6 @@
 import json
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
-from threading import Lock
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -14,9 +12,8 @@ from .ciphertalk import SourceError
 from .plugin import self_intro, member_review, group_order, chat_trial
 from time import time
 from .plugins import PLUGINS
+from .config_store import DEFAULT_STORE, encode
 
-PATH = Path(__file__).resolve().parents[1] / "local-data" / "group-plugins.json"
-LOCK = Lock()
 BEIJING = timezone(timedelta(hours=8))
 RANKINGS = {"daily_activity": "活跃日榜", "total_activity": "活跃总榜", "total_lurkers": "潜水总榜"}
 ACTIVITY_STATS = "activity_stats"
@@ -60,57 +57,48 @@ class Defaults(Settings):
     global_enabled: bool = True
 
 
-def defaults(plugin_id, data=None):
+def defaults(plugin_id, data=None, *, store=DEFAULT_STORE):
     if data is None:
-        with LOCK:
-            data = read_all()
+        data = store.plugin_data()
     return Defaults.model_validate({
         "enabled": PLUGINS[plugin_id]["default_enabled"],
         **data.get("_defaults", {}).get(plugin_id, {}),
     })
 
 
-def save_defaults(plugin_id, settings):
-    with LOCK:
-        data = read_all()
-        data.setdefault("_defaults", {})[plugin_id] = settings.model_dump()
-        write_all(data)
+def save_defaults(plugin_id, settings, *, store=DEFAULT_STORE):
+    with store.database() as db:
+        db.execute("INSERT INTO plugin_defaults VALUES (?, ?) ON CONFLICT(plugin_id) "
+                   "DO UPDATE SET settings=excluded.settings", (plugin_id, encode(settings.model_dump())))
 
 
-def ai_routes(group_id):
-    with LOCK:
-        return read_all().get(group_id, {}).get("ai_chat_routes", {})
+def ai_routes(group_id, *, store=DEFAULT_STORE):
+    return store.plugin_data(group_id)[group_id]["ai_chat_routes"]
 
 
-def save_ai_route(group_id, route_id, patch):
-    with LOCK:
-        data = read_all()
-        data.setdefault(group_id, {}).setdefault("ai_chat_routes", {})[route_id] = patch.model_dump(mode="json")
-        write_all(data)
+def save_ai_route(group_id, route_id, patch, *, store=DEFAULT_STORE):
+    with store.database() as db:
+        return db.execute("INSERT INTO group_model_routes SELECT ?, ?, ? "
+                          "WHERE EXISTS (SELECT 1 FROM monitored_groups WHERE group_id=?) "
+                          "ON CONFLICT(group_id,route_id) DO UPDATE SET settings=excluded.settings",
+                          (group_id, route_id, patch.model_dump_json(), group_id)).rowcount == 1
 
 
-def robot_wxid():
-    with LOCK:
-        return read_all().get("_robot_wxid", "")
+def robot_wxid(*, store=DEFAULT_STORE):
+    with store.database() as db:
+        row = db.execute("SELECT wxid FROM robot_identity WHERE id=1").fetchone()
+        return row[0] if row else ""
 
 
-def save_robot_wxid(value):
-    with LOCK:
-        data = read_all()
-        data["_robot_wxid"] = value.strip()
-        write_all(data)
+def save_robot_wxid(value, *, store=DEFAULT_STORE):
+    with store.database() as db:
+        db.execute("INSERT INTO robot_identity VALUES (1, ?) ON CONFLICT(id) "
+                   "DO UPDATE SET wxid=excluded.wxid", (value.strip(),))
 
 
-def read_all():
-    if not PATH.exists():
-        return {}
-    return json.loads(PATH.read_text(encoding="utf-8"))
-
-
-def config(group_id, plugin_id, legacy, data=None):
+def config(group_id, plugin_id, legacy, data=None, *, store=DEFAULT_STORE):
     if data is None:
-        with LOCK:
-            data = read_all()
+        data = store.plugin_data(group_id)
     stored = data.get(group_id, {})
     value = stored.get(plugin_id)
     inherited = defaults(plugin_id, data).model_dump(exclude={"global_enabled", "admin_ids"})
@@ -132,30 +120,21 @@ def config(group_id, plugin_id, legacy, data=None):
     return Settings.model_validate(inherited)
 
 
-def save(group_id, plugin_id, settings):
-    with LOCK:
-        data = read_all()
-        fields = {"enabled", *(field["key"] for field in PLUGINS[plugin_id].get("fields", []))}
-        if plugin_id == group_order.PLUGIN_ID:
-            fields.add("admin_ids")
-        current = data.setdefault(group_id, {}).setdefault(plugin_id, {})
+def save(group_id, plugin_id, settings, *, store=DEFAULT_STORE):
+    fields = {"enabled", *(field["key"] for field in PLUGINS[plugin_id].get("fields", []))}
+    if plugin_id == group_order.PLUGIN_ID:
+        fields.add("admin_ids")
+    with store.database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute("SELECT 1 FROM monitored_groups WHERE group_id=?", (group_id,)).fetchone():
+            return False
+        row = db.execute("SELECT settings FROM group_plugin_settings WHERE group_id=? AND plugin_id=?",
+                         (group_id, plugin_id)).fetchone()
+        current = json.loads(row[0]) if row else {}
         current.update(settings.model_dump(include=fields, exclude_unset=True))
-        write_all(data)
-
-
-def write_all(data):
-    PATH.parent.mkdir(parents=True, exist_ok=True)
-    pending = PATH.with_suffix(".tmp")
-    pending.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    pending.replace(PATH)
-
-
-def delete_group_settings(group_id):
-    with LOCK:
-        data = read_all()
-        if group_id in data:
-            del data[group_id]
-            write_all(data)
+        db.execute("INSERT INTO group_plugin_settings VALUES (?, ?, ?) ON CONFLICT(group_id,plugin_id) "
+                   "DO UPDATE SET settings=excluded.settings", (group_id, plugin_id, encode(current)))
+        return True
 
 
 def bot_replies(group_id, start, end):
@@ -244,8 +223,7 @@ def dispatch(source, automation, event, *, quotes=None):
     from .sender_jobs import Job, append_step, get_job, queue_job, run, save
 
     legacy = automation.group_plugins(event.group_id)
-    with LOCK:
-        data = read_all()
+    data = automation.settings.plugin_data(event.group_id)
     enabled = {
         plugin_id: config(event.group_id, plugin_id, legacy, data)
         for plugin_id in BUILTINS if defaults(plugin_id, data).global_enabled

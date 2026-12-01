@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sqlite3
 import structlog
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -56,9 +57,11 @@ def trial_preview():
 @router.get("/monitored-groups/{group_id}/plugins/ai_chat/routes")
 def get_ai_chat_routes(group_id: str):
     try:
-        return ai_chat.route_settings(builtin_plugins.ai_routes(group_id))
+        return ai_chat.route_settings(builtin_plugins.ai_routes(group_id, store=automation.settings))
     except (OSError, ValueError, KeyError):
         raise HTTPException(422, "AI 问答配置无效，请检查本机配置文件") from None
+    except sqlite3.Error:
+        raise HTTPException(502, "无法读取群模型路由") from None
 
 
 @router.put("/monitored-groups/{group_id}/plugins/ai_chat/routes/{route_id}")
@@ -71,12 +74,13 @@ def set_ai_chat_route(group_id: str, route_id: str, patch: ai_chat.RouteUpdate):
         url = patch.base_url
         if url.scheme != "https" or url.username or url.password or url.query or url.fragment:
             raise ValueError("Invalid API Base")
-        builtin_plugins.save_ai_route(group_id, route_id, patch)
+        if not builtin_plugins.save_ai_route(group_id, route_id, patch, store=automation.settings):
+            raise HTTPException(404, "未找到监听群")
     except KeyError:
         raise HTTPException(404, "未找到 AI 问答路由") from None
     except ValueError:
         raise HTTPException(422, "AI 问答配置无效，请检查模型参数和 API Base") from None
-    except OSError:
+    except (OSError, sqlite3.Error):
         raise HTTPException(502, "无法保存 AI 问答配置") from None
     return get_ai_chat_routes(group_id)
 
@@ -138,7 +142,7 @@ def run_trial_preview(group_id, run):
         log.info("trial_preview_step", group_id=group_id, trial_id=run["id"], msg=message)
 
     try:
-        settings = builtin_plugins.config(group_id, "chat_trial", automation.group_plugins(group_id))
+        settings = builtin_plugins.config(group_id, "chat_trial", automation.group_plugins(group_id), store=automation.settings)
         output = Path(__file__).resolve().parents[1] / "local-data" / "chat-trial-preview" / f"{run['id']}.html"
         progress(f"读取本群最近 {settings.trial_hours} 小时内最多 {settings.trial_limit} 条消息")
         transcript, names, evidence = read_group(group_id, settings.trial_hours, settings.trial_limit)
@@ -169,16 +173,18 @@ def open_trial_report(report_id: UUID):
 def trial_request_preview(group_id: str):
     from .plugin.chat_trial.__main__ import TRANSCRIPT, judge_prompt
 
-    settings = builtin_plugins.config(group_id, "chat_trial", automation.group_plugins(group_id))
+    settings = builtin_plugins.config(group_id, "chat_trial", automation.group_plugins(group_id), store=automation.settings)
     return {"text": judge_prompt(TRANSCRIPT, settings.trial_intro, settings.trial_prompt)}
 
 
 @router.get("/trial-ai")
 def get_trial_ai():
     try:
-        return global_ai.public_settings(global_ai.TRIAL_PATH, include_api_key=True)
+        return global_ai.public_settings("trial", include_api_key=True, store=automation.settings)
     except global_ai.ChatError as exc:
         raise HTTPException(502, str(exc)) from exc
+    except sqlite3.Error:
+        raise HTTPException(502, "无法读取审判模型配置") from None
 
 
 @router.put("/trial-ai")
@@ -187,9 +193,9 @@ def set_trial_ai(settings: global_ai.Settings):
     if url.scheme != "https" or url.username or url.password or url.query or url.fragment:
         raise HTTPException(422, "模型 API 地址应为 HTTPS Base URL")
     try:
-        global_ai.save(settings, global_ai.TRIAL_PATH)
-        return global_ai.public_settings(global_ai.TRIAL_PATH, include_api_key=True)
-    except (OSError, global_ai.ChatError) as exc:
+        global_ai.save(settings, "trial", store=automation.settings)
+        return global_ai.public_settings("trial", include_api_key=True, store=automation.settings)
+    except (OSError, sqlite3.Error, global_ai.ChatError) as exc:
         log.warning("trial_ai_save_failed", msg="审判模型配置保存失败", error_type=type(exc).__name__)
         raise HTTPException(502, "无法保存审判模型配置") from exc
 
@@ -220,21 +226,23 @@ def search_robot_contacts(q: str = Query("", max_length=256)):
 
 @router.get("/robot-account")
 def get_robot_account():
-    return {"wxid": builtin_plugins.robot_wxid()}
+    return {"wxid": builtin_plugins.robot_wxid(store=automation.settings)}
 
 
 @router.put("/robot-account")
 def set_robot_account(settings: RobotSettings):
-    builtin_plugins.save_robot_wxid(settings.wxid)
+    builtin_plugins.save_robot_wxid(settings.wxid, store=automation.settings)
     return get_robot_account()
 
 
 @router.get("/global-ai")
 def get_global_ai():
     try:
-        return global_ai.public_settings(include_api_key=True)
+        return global_ai.public_settings(include_api_key=True, store=automation.settings)
     except global_ai.ChatError as exc:
         raise HTTPException(502, str(exc)) from None
+    except sqlite3.Error:
+        raise HTTPException(502, "无法读取全局模型配置") from None
 
 
 @router.put("/global-ai")
@@ -242,9 +250,9 @@ def set_global_ai(settings: global_ai.Settings):
     if settings.base_url.scheme != "https" or settings.base_url.username or settings.base_url.password or settings.base_url.query or settings.base_url.fragment:
         raise HTTPException(422, "模型 API 地址应为 HTTPS Base URL")
     try:
-        global_ai.save(settings)
-        return global_ai.public_settings(include_api_key=True)
-    except (OSError, global_ai.ChatError) as exc:
+        global_ai.save(settings, store=automation.settings)
+        return global_ai.public_settings(include_api_key=True, store=automation.settings)
+    except (OSError, sqlite3.Error, global_ai.ChatError) as exc:
         log.warning("global_ai_save_failed", msg="全局 AI 配置保存失败", error_type=type(exc).__name__)
         raise HTTPException(502, "无法保存全局 AI 配置") from None
 log = structlog.get_logger("wechat_bot.reader")
@@ -403,11 +411,12 @@ def preview_rule(request: RulePreview) -> dict:
 
 @router.get("/plugins")
 def list_plugins() -> list[dict]:
-    return [plugin_catalog_item(plugin_id) for plugin_id in PLUGINS]
+    data = automation.settings.plugin_data()
+    return [plugin_catalog_item(plugin_id, data) for plugin_id in PLUGINS]
 
 
-def plugin_catalog_item(plugin_id: str) -> dict:
-    settings = builtin_plugins.defaults(plugin_id)
+def plugin_catalog_item(plugin_id: str, data=None) -> dict:
+    settings = builtin_plugins.defaults(plugin_id, data, store=automation.settings)
     return {"id": plugin_id, **PLUGINS[plugin_id], "default_enabled": settings.enabled,
             **settings.model_dump(exclude={"enabled"})}
 
@@ -416,7 +425,7 @@ def plugin_catalog_item(plugin_id: str) -> dict:
 def update_plugin_defaults(plugin_id: str, settings: builtin_plugins.Defaults) -> dict:
     if plugin_id not in PLUGINS:
         raise HTTPException(404, "未找到所选插件")
-    builtin_plugins.save_defaults(plugin_id, settings)
+    builtin_plugins.save_defaults(plugin_id, settings, store=automation.settings)
     log.info("desktop_plugin_defaults_changed", plugin_id=plugin_id,
              enabled=settings.enabled, global_enabled=settings.global_enabled)
     return plugin_catalog_item(plugin_id)
@@ -1092,9 +1101,10 @@ class GroupPluginSettings(builtin_plugins.Settings):
 @router.get("/monitored-groups/{group_id}/plugins")
 def list_group_plugins(group_id: str) -> list[dict]:
     settings = automation.group_plugins(group_id)
+    data = automation.settings.plugin_data(group_id)
     return [
-        {"id": plugin_id, **meta, "global_enabled": builtin_plugins.defaults(plugin_id).global_enabled, **(
-            builtin_plugins.config(group_id, plugin_id, settings).model_dump() if plugin_id in builtin_plugins.BUILTINS else
+        {"id": plugin_id, **meta, "global_enabled": builtin_plugins.defaults(plugin_id, data).global_enabled, **(
+            builtin_plugins.config(group_id, plugin_id, settings, data).model_dump() if plugin_id in builtin_plugins.BUILTINS else
             {"enabled": settings.get(plugin_id, meta["default_enabled"])}
         )}
         for plugin_id, meta in PLUGINS.items()
@@ -1126,7 +1136,7 @@ def update_group_plugin(group_id: str, plugin_id: str, settings: GroupPluginSett
     if plugin_id in builtin_plugins.BUILTINS:
         if plugin_id == "self_intro" and settings.enabled:
             if not settings.model_fields_set.intersection({"assistant_name", "intro_reply"}):
-                inherited = builtin_plugins.config(group_id, plugin_id, automation.group_plugins(group_id))
+                inherited = builtin_plugins.config(group_id, plugin_id, automation.group_plugins(group_id), store=automation.settings)
                 name_value, reply_value = inherited.assistant_name, inherited.intro_reply
             else:
                 name_value, reply_value = settings.assistant_name, settings.intro_reply
@@ -1140,7 +1150,8 @@ def update_group_plugin(group_id: str, plugin_id: str, settings: GroupPluginSett
                 raise HTTPException(502, str(exc)) from exc
             if set(settings.admin_ids) - members:
                 raise HTTPException(422, "管理员必须是当前群成员")
-        builtin_plugins.save(group_id, plugin_id, settings)
+        if not builtin_plugins.save(group_id, plugin_id, settings, store=automation.settings):
+            raise HTTPException(404, "未找到监听群")
     else:
         automation.set_group_plugin(group_id, plugin_id, settings.enabled)
     log.info("desktop_group_plugin_changed", group_id=group_id, plugin_id=plugin_id, enabled=settings.enabled)

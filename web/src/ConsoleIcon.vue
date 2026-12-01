@@ -9,6 +9,8 @@ const paths: Record<string, string> = {
   plugins: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
   send: 'm22 2-7 20-4-9L2 9 22 2Zm0 0L11 13',
   logs: 'M5 3h14v18H5zM8 7h8M8 11h8M8 15h5',
+  activity: 'M2 12h5l3-8 4 16 3-8h5',
+  book: 'M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 3-2 7-2 10-1V4c-3-1-7-1-10 1Zm0 0v15',
   device: 'M7 2h10v20H7zM11 18h2',
   arrow: 'm9 5 7 7-7 7',
 }

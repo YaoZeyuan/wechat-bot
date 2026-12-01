@@ -96,7 +96,7 @@ def poll_group(source, automation: Automation, group_id: str, source_id: str = "
         for start in range(0, len(sender_ids), 100):
             contacts.update(source.conversation_details(sender_ids[start:start + 100]))
     nicknames = source.group_nicknames(group_id) if sender_ids and hasattr(source, "group_nicknames") else {}
-    bot = robot_wxid()
+    bot = robot_wxid(store=automation.settings)
     for event, row in events:
         if event is not None and event.sender_id != bot:
             contact = contacts.get(event.sender_id, {})

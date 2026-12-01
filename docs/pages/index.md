@@ -1,0 +1,27 @@
+---
+layout: home
+hero:
+  name: wechat-bot
+  text: 群聊机器人工作台
+  tagline: 在 Windows 上查看群消息，配置机器人，追踪一次回复如何送达。
+  actions:
+    - theme: brand
+      text: 从零打开第一段聊天
+      link: /getting-started
+    - theme: alt
+      text: 跟随一条群消息
+      link: /message-flow
+---
+
+## 我正在处理什么问题？
+
+| 你想做的事 | 从这里开始 |
+| --- | --- |
+| 第一次运行，在没有手机的情况下验证读取 | [启动工作台，确认当前账号可读](./getting-started#读取验收) |
+| 理解一条消息经过哪些模块，用什么证据判断进度 | [从读取群发言到生成报告和投递](./message-flow) |
+| 调整一个群的规则，判断其他群是否受影响 | [配置范围、继承和数据库迁移](./configuration) |
+| 已在群里触发审判，却没有收到报告 | [用运行日志定位这一次故障](./troubleshooting) |
+
+本手册可以单独阅读。文中的「本机工作台」链接用于已经在自己电脑上启动服务的读者。以下截图使用测试样例。
+
+![聊天工作区中的合成会话、消息和群配置入口](../screenshots/chat-workspace.jpg)

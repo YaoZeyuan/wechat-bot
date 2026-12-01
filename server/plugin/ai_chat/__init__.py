@@ -211,15 +211,8 @@ def complete(provider: Provider, model: Model, provider_id: str, prompt: str, sy
         method="POST",
     )
     context = log.bind(request_id=request_id, provider=provider_id, model=model.id)
-    from shlex import quote
-
-    curl = (
-        f"curl -X POST {quote(endpoint)} -H {quote('Authorization: Bearer ' + key)} "
-        f"-H 'Content-Type: application/json' --data-binary {quote(body)}"
-    )
     context.info("ai_chat_request", msg="正在请求模型", method="POST", url=endpoint,
-                 request_bytes=len(request.data), request_body=body if log_bodies else None,
-                 curl=curl if log_bodies else None)
+                 request_bytes=len(request.data), request_body=body if log_bodies else None)
     started = perf_counter()
     if on_request is not None:
         on_request()
@@ -249,8 +242,10 @@ def complete(provider: Provider, model: Model, provider_id: str, prompt: str, sy
         except (ValueError, KeyError, TypeError):
             pass
         raise failure from None
-    except (URLError, OSError):
+    except (URLError, OSError) as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
         context.warning("ai_chat_transport_error", msg="模型接口连接失败或超时",
+                        error_type=type(cause).__name__,
                         elapsed_seconds=round(perf_counter() - started, 3))
         raise ChatError("模型接口连接失败或超时") from None
     except (ValueError, KeyError, IndexError, TypeError) as exc:
