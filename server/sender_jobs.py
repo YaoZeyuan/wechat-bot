@@ -322,10 +322,33 @@ def sender_history_ai(request_id: UUID):
                     if (entry.get("logger") == "wechat_bot.ai_chat"
                             and (entry.get("request_id") == key or str(entry.get("request_id", "")).startswith(key + ":"))
                             and entry.get("event") in events):
-                        records.append({field: entry[field] for field in fields if field in entry})
+                        summary = {field: entry[field] for field in fields if field in entry}
+                        field = "request_body" if entry["event"] == "ai_chat_request" else "response_body"
+                        if not summary.get(field):
+                            summary[field] = _stored_ai_body(entry)
+                        records.append(summary)
         except FileNotFoundError:
             continue
     return records
+
+
+def _stored_ai_body(entry):
+    from .business_logs import EVENT_ID, LogExpired, LogMissing, business_log_store
+
+    identifier = entry.get("business_event_id")
+    if not isinstance(identifier, str) or not EVENT_ID.fullmatch(identifier):
+        return None
+    store = business_log_store()
+    try:
+        event = store.event(identifier)
+        phase = "request" if entry["event"] == "ai_chat_request" else "response"
+        if (event["run_id"] != entry.get("business_run_id") or event["operation"] != "model.complete"
+                or event["phase"] != phase or event["size"] > 2 * 1024 * 1024):
+            return None
+        value = json.loads(store.payload(identifier, 0, event["size"])["text"]).get("body")
+        return value if isinstance(value, str) else None
+    except (LogExpired, LogMissing, OSError, sqlite3.Error, ValueError):
+        return None
 
 
 @router.get("/history/{request_id}/screens/{step}")

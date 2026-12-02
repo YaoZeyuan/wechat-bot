@@ -1,269 +1,210 @@
 <script setup lang="ts">
-import { Switch as ASwitch, Card as ACard } from '@arco-design/web-vue'
+import { Switch as ASwitch, Card as ACard, Modal, Message } from '@arco-design/web-vue'
 import OrderAdmins from './OrderAdmins.vue'
 import PluginSettings from './PluginSettings.vue'
 import AiChatSettings from './AiChatSettings.vue'
 import SummaryPreview from './SummaryPreview.vue'
 import RobotAccount from './RobotAccount.vue'
 import GlobalAiConfig from './GlobalAiConfig.vue'
+import GroupMonitoring from './GroupMonitoring.vue'
+import WorkspaceUserPlugins from './WorkspaceUserPlugins.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { api, type GroupPlugin, type MonitoredGroup } from './api'
 
 const route = useRoute()
 const isGroupPage = computed(() => route.path === '/group')
 const groupId = computed(() => typeof route.query.group === 'string' ? route.query.group : '')
+const historyLink = computed(() => {
+  const back = route.query.returnTo
+  return typeof back === 'string' && /^\/history(?:[?#]|$)/.test(back) ? back : { path: '/history', query: { session: groupId.value } }
+})
 const busy = ref(false)
+const loading = ref(false)
 const error = ref('')
 const notice = ref('')
-const monitoring = ref<Awaited<ReturnType<typeof api.readerStatus>>>()
-const interval = ref<number | ''>()
 const monitored = ref<MonitoredGroup[]>([])
 const currentGroup = computed(() => monitored.value.find(group => group.group_id === groupId.value))
+const groupName = computed(() => currentGroup.value?.remark || currentGroup.value?.original_name || currentGroup.value?.name || '群机器人')
 const enabledCount = computed(() => monitored.value.filter(group => group.enabled).length)
+const monitoring = ref<Awaited<ReturnType<typeof api.readerStatus>>>()
 const switching = ref(false)
+const activePlugin = ref('')
+const plugins = ref<GroupPlugin[]>([])
+const pluginError = ref('')
+const pluginsLoading = ref(false)
+const detailPlugin = computed(() => plugins.value.find(plugin => plugin.id === activePlugin.value))
+const dirtyForms = ref<Record<string, boolean>>({})
+const busyForms = ref<Record<string, boolean>>({})
+const hasDirtyForm = computed(() => Object.values(dirtyForms.value).some(Boolean))
+const hasBusyForm = computed(() => Object.values(busyForms.value).some(Boolean))
+let disposed = false
+let loadVersion = 0
+let pluginVersion = 0
+let leavePrompt: Promise<boolean> | undefined
 const sections = computed(() => {
-  const groups = new Map<string, GroupPlugin[]>()
-  const sorted = [...plugins.value].sort((a, b) =>
-    (b.order ?? 0) - (a.order ?? 0) || a.name.localeCompare(b.name, 'zh-CN'))
+  const result = new Map<string, GroupPlugin[]>()
+  const sorted = [...plugins.value].sort((a, b) => (b.order ?? 0) - (a.order ?? 0) || a.name.localeCompare(b.name, 'zh-CN'))
   for (const plugin of sorted) {
     const name = plugin.group || '其他'
-    if (!groups.has(name)) groups.set(name, [])
-    groups.get(name)!.push(plugin)
+    if (!result.has(name)) result.set(name, [])
+    result.get(name)!.push(plugin)
   }
-  return groups
+  return result
 })
-const detailPlugin = computed(() => plugins.value.find(plugin => plugin.id === activePlugin.value))
-function updatePlugin(updated: GroupPlugin) {
-  plugins.value = plugins.value.map(item => item.id === updated.id ? updated : item)
+
+async function allowLeave() {
+  if (hasBusyForm.value) { Message.info('正在保存或生成结果，请稍候。'); return false }
+  if (!hasDirtyForm.value) return true
+  if (!leavePrompt) leavePrompt = new Promise<boolean>(resolve => {
+    Modal.confirm({ title: '还有未保存的更改', content: '离开后，本次尚未保存的参数会丢失。你可以继续编辑并保存，或放弃更改。',
+      okText: '放弃更改', cancelText: '继续编辑', okButtonProps: { status: 'danger' },
+      onOk: () => { resolve(true) }, onCancel: () => { resolve(false) } })
+  }).finally(() => { leavePrompt = undefined })
+  return leavePrompt
 }
+async function closePlugin() { if (await allowLeave()) activePlugin.value = '' }
+onBeforeRouteLeave(allowLeave)
+onBeforeRouteUpdate((to, from) => to.query.group !== from.query.group || to.query.plugin !== from.query.plugin ? allowLeave() : true)
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (hasDirtyForm.value || hasBusyForm.value) { event.preventDefault(); event.returnValue = '' }
+}
+function updatePlugin(updated: GroupPlugin) { plugins.value = plugins.value.map(item => item.id === updated.id ? updated : item) }
+async function loadPlugins(id: string) {
+  const request = ++pluginVersion
+  pluginsLoading.value = true
+  pluginError.value = ''
+  try {
+    const result = await api.groupPlugins(id)
+    if (!disposed && request === pluginVersion) plugins.value = result
+  } catch (cause) {
+    if (!disposed && request === pluginVersion) pluginError.value = (cause as Error).message
+  } finally { if (!disposed && request === pluginVersion) pluginsLoading.value = false }
+}
+async function load() {
+  if (!isGroupPage.value) return
+  const request = ++loadVersion
+  loading.value = true
+  error.value = ''
+  try {
+    const result = await api.monitoredGroups()
+    if (!disposed && request === loadVersion) monitored.value = result
+  } catch (cause) {
+    if (!disposed && request === loadVersion) error.value = (cause as Error).message
+  } finally { if (!disposed && request === loadVersion) loading.value = false }
+}
+watch(groupId, () => {
+  notice.value = ''
+  monitored.value = []
+  void load()
+}, { immediate: true })
+watch(() => route.query.plugin, id => { activePlugin.value = typeof id === 'string' ? id : '' })
+watch(() => currentGroup.value?.group_id, id => {
+  pluginVersion++
+  plugins.value = []
+  pluginError.value = ''
+  dirtyForms.value = {}
+  busyForms.value = {}
+  activePlugin.value = typeof route.query.plugin === 'string' ? route.query.plugin : ''
+  if (id) void loadPlugins(id)
+})
 async function togglePlugin(plugin: GroupPlugin, enabled: boolean) {
+  if (switching.value) return
   const id = groupId.value
   switching.value = true
   pluginError.value = ''
   try {
     const updated = await api.saveGroupPlugin(id, plugin.id, enabled)
-    if (groupId.value === id) updatePlugin(updated)
+    if (!disposed && groupId.value === id) updatePlugin(updated)
   } catch (cause) {
-    if (groupId.value === id) pluginError.value = (cause as Error).message
-  } finally {
-    switching.value = false
-  }
+    if (!disposed && groupId.value === id) pluginError.value = (cause as Error).message
+  } finally { if (!disposed) switching.value = false }
 }
-const activePlugin = ref('')
-const plugins = ref<GroupPlugin[]>([])
-const pluginError = ref('')
-const refreshError = ref('')
-let refreshTimer: number | undefined
-let refreshing = false
-
-watch(() => currentGroup.value?.group_id, async (id, _, onCleanup) => {
-  let stale = false
-  onCleanup(() => { stale = true })
-  activePlugin.value = typeof route.query.plugin === 'string' ? route.query.plugin : ''
-  plugins.value = []
-  pluginError.value = ''
-  if (!id) return
-  try {
-    const result = await api.groupPlugins(id)
-    if (!stale) plugins.value = result
-  } catch (err) {
-    if (!stale) pluginError.value = (err as Error).message
-  }
-}, { immediate: true })
-
-async function load() {
-  const [status, groupSettings] = await Promise.all([
-    api.readerStatus(), api.monitoredGroups(),
-  ])
-  monitoring.value = status
-  interval.value ??= status.interval_seconds
-  monitored.value = groupSettings
-}
-
-async function run(action: () => Promise<void>) {
+async function toggleGroup() {
+  const group = currentGroup.value
+  if (!group || busy.value) return
   busy.value = true
   error.value = ''
   notice.value = ''
   try {
-    await action()
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
+    const saved = await api.saveMonitoredGroup({ group_id: group.group_id, name: group.name, enabled: !group.enabled })
+    if (disposed || groupId.value !== group.group_id) return
+    monitored.value = monitored.value.map(item => item.group_id === saved.group_id ? { ...item, enabled: saved.enabled } : item)
+    notice.value = saved.enabled
+      ? monitoring.value?.enabled === true ? '本群已启用，将参与全局监听。'
+        : monitoring.value?.enabled === false ? '本群已启用；全局监听尚未启动。'
+          : '本群已启用；全局监听状态暂不可确认，请刷新运行状态。'
+      : '本群已暂停，配置保留。已生成的发送任务可能继续执行。'
+  } catch (cause) {
+    if (!disposed && groupId.value === group.group_id) error.value = (cause as Error).message
+  } finally { if (!disposed) busy.value = false }
 }
-
-function toggleMonitoring() {
-  return run(async () => {
-    monitoring.value = await api.setReaderStatus(!monitoring.value?.enabled)
-  })
-}
-
-function saveInterval() {
-  return run(async () => {
-    const seconds = interval.value
-    if (typeof seconds !== 'number' || !Number.isInteger(seconds) || seconds < 1 || seconds > 100) {
-      throw new Error('请输入 1–100 的整数秒数')
-    }
-    monitoring.value = await api.setReaderStatus(!!monitoring.value?.enabled, seconds)
-    notice.value = `已保存轮询间隔：${seconds} 秒。`
-  })
-}
-
-function setGroup(group_id: string, name: string, enabled: boolean) {
-  return run(async () => {
-    await api.saveMonitoredGroup({ group_id, name, enabled })
-    monitored.value = await api.monitoredGroups()
-    notice.value = enabled ? '已启用该群监听。' : '已暂停该群监听，插件配置已保留。'
-  })
-}
-
-async function refreshMonitoring() {
-  if (busy.value || refreshing || document.hidden) return
-  refreshing = true
-  try {
-    const status = await api.readerStatus()
-    if (!busy.value) {
-      monitoring.value = status
-    }
-    refreshError.value = ''
-  } catch (err) {
-    refreshError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    refreshing = false
-  }
-}
-
-onMounted(() => {
-  void run(load)
-  refreshTimer = window.setInterval(refreshMonitoring, 5000)
-})
-onUnmounted(() => window.clearInterval(refreshTimer))
+onMounted(() => window.addEventListener('beforeunload', beforeUnload))
+onUnmounted(() => { disposed = true; loadVersion++; pluginVersion++; window.removeEventListener('beforeunload', beforeUnload) })
 </script>
 
 <template>
-  <main class="page rules-page">
-    <header class="page-heading">
-      <RouterLink v-if="isGroupPage" to="/group">返回监听群列表</RouterLink>
-      <h1>{{ isGroupPage ? '群机器人配置' : '全局配置' }}</h1>
-      <p v-if="!isGroupPage">配置全局监听和默认 AI 模型，或从监听群列表进入群机器人配置。</p>
-    </header>
-
-    <a-alert v-if="error" type="error">{{ error }}</a-alert>
-    <a-alert v-if="notice" type="success">{{ notice }}</a-alert>
-
-    <RobotAccount v-if="!isGroupPage" />
-    <GlobalAiConfig v-if="!isGroupPage" />
-    <section v-if="!isGroupPage" class="card" aria-labelledby="global-heading">
-      <div class="card-head">
-        <h2 id="global-heading">全局监听</h2>
-        <a-tag v-if="monitoring" :color="monitoring.enabled ? 'green' : 'gray'">
-          {{ monitoring.running ? '正在读取' : monitoring.enabled ? '监听开启' : '监听停止' }}
-        </a-tag>
+  <main :class="isGroupPage ? 'page rules-page' : 'console-page'">
+    <template v-if="!isGroupPage">
+      <header class="console-page-heading"><div><h1>全局配置</h1><p>配置本机共用的机器人身份和模型连接。</p></div><RouterLink to="/group">管理群与监听 →</RouterLink></header>
+      <div class="settings-sections">
+        <RobotAccount @dirty="dirtyForms.robot = $event" @busy="busyForms.robot = $event" />
+        <GlobalAiConfig @dirty="dirtyForms.ai = $event" @busy="busyForms.ai = $event" />
       </div>
-      <template v-if="monitoring">
-        <form class="inline-form" @submit.prevent="saveInterval">
-          <label for="poll-interval">轮询间隔</label>
-          <input id="poll-interval" v-model.number="interval" type="number" min="1" max="100" step="1" required />
-          <span>秒</span>
-          <a-button html-type="submit" :disabled="busy || interval === monitoring.interval_seconds">保存间隔</a-button>
-          <a-button :type="monitoring.enabled ? 'secondary' : 'primary'" :disabled="busy || (!monitoring.enabled && !enabledCount)"
-            @click="toggleMonitoring">{{ monitoring.enabled ? '停止监听' : '启动监听' }}</a-button>
-        </form>
-        <p class="muted">当前每 {{ monitoring.interval_seconds }} 秒读取一次 · 已启用 {{ enabledCount }} / 50 个群</p>
-        <p v-if="monitoring.last_success_at" class="muted">最近成功读取 {{ new Date(monitoring.last_success_at).toLocaleString() }}</p>
-        <a-alert v-if="monitoring.error" type="error">{{ monitoring.error }}</a-alert>
+    </template>
+    <template v-else>
+      <RouterLink class="back-link" to="/group">← 返回群机器人</RouterLink>
+      <header class="group-heading"><div class="group-title"><span class="group-avatar" aria-hidden="true">{{ groupName.slice(0, 1) }}</span><div><span class="section-label">群机器人配置</span><h1>{{ groupName }}</h1></div></div><RouterLink v-if="currentGroup" class="history-link" :to="historyLink">查看聊天记录 →</RouterLink></header>
+      <a-alert v-if="error" type="error">{{ error }} <a-button type="text" :disabled="loading" @click="load">重试</a-button>
+        <TroubleshootingLink area="group-config" :detail="error" :session-id="groupId" />
+      </a-alert>
+      <a-alert v-if="notice" type="success">{{ notice }}</a-alert>
+      <div v-if="loading && !currentGroup" class="loading-panel" role="status">正在读取群配置…</div>
+      <template v-else-if="currentGroup">
+        <section class="group-state-panel">
+          <div><span class="group-state" :class="{ enabled: currentGroup.enabled }"><i aria-hidden="true"></i>{{ currentGroup.enabled ? '本群已启用' : '本群已暂停' }}</span><p>{{ currentGroup.enabled ? '本群会在全局监听开启时处理新消息。' : '先查看下方插件配置，准备好后再启用。' }}</p></div>
+          <a-button :type="currentGroup.enabled ? 'secondary' : 'primary'" :loading="busy" :disabled="!currentGroup.enabled && enabledCount >= 50" @click="toggleGroup">{{ currentGroup.enabled ? '暂停此群' : '启用此群' }}</a-button>
+          <p v-if="!currentGroup.enabled && enabledCount >= 50" class="limit-notice">已启用 50 个群，请先在群列表中暂停其他群。</p>
+          <p v-else-if="!currentGroup.enabled && monitoring?.enabled" class="limit-notice">全局监听已开启，启用本群后会按当前插件配置处理消息。</p>
+        </section>
+        <GroupMonitoring @status="monitoring = $event" />
+        <WorkspaceUserPlugins :key="groupId" :group-id="groupId" />
+        <section class="plugins-section" aria-labelledby="plugins-heading">
+          <header class="plugins-heading"><div><h2 id="plugins-heading">本群插件</h2><p>插件开关和参数仅作用于本群。全局停用会覆盖本群开关。</p></div><RouterLink to="/plugins">管理全局插件 →</RouterLink></header>
+          <a-alert v-if="pluginError" type="error">{{ pluginError }} <a-button type="text" :disabled="pluginsLoading" @click="loadPlugins(groupId)">重试</a-button>
+            <TroubleshootingLink area="group-config" :detail="pluginError" :session-id="groupId" />
+          </a-alert>
+          <p v-if="pluginsLoading && !plugins.length" class="muted" role="status">正在读取插件…</p>
+          <section v-for="[name, items] in sections" :key="name" class="plugin-category"><h3>{{ name }} <span>{{ items.length }}</span></h3><div class="plugin-cards">
+            <a-card v-for="plugin in items" :key="plugin.id" class="plugin-card" :bordered="false">
+              <div class="plugin-card-head"><strong>{{ plugin.name }}</strong><a-switch :model-value="plugin.enabled" :disabled="switching || plugin.global_enabled === false" :aria-label="plugin.name + '本群开关'" @change="value => togglePlugin(plugin, value === true)" /></div>
+              <p>{{ plugin.description }}</p>
+              <div class="plugin-card-foot"><span :class="plugin.global_enabled === false ? 'plugin-warning' : plugin.enabled ? 'plugin-enabled' : 'muted'">{{ plugin.global_enabled === false ? '全局已停用' : plugin.enabled ? '本群已开启' : '本群未开启' }}</span><a-button size="small" @click="activePlugin = plugin.id">配置</a-button></div>
+            </a-card>
+          </div></section>
+        </section>
+        <details class="group-diagnostics"><summary>群信息与配置说明</summary><dl><dt>群 ID</dt><dd>{{ currentGroup.group_id }}</dd><dt>微信原群名</dt><dd>{{ currentGroup.original_name || currentGroup.name }}</dd></dl><p>群及插件配置由本机共享，不随读取账号切换而自动隔离。切换账号后，请核对群和机器人身份。</p><RouterLink to="/rules">全局配置</RouterLink><RouterLink to="/sender-history">查看发送记录</RouterLink></details>
+        <a-modal :visible="!!detailPlugin" :title="detailPlugin?.name" :footer="false" :mask-closable="false" :closable="!hasBusyForm" :esc-to-close="!hasBusyForm" :width="detailPlugin?.id === 'chat_trial' ? 'min(1040px, 95vw)' : 'min(720px, 94vw)'" @cancel="closePlugin">
+          <template v-if="detailPlugin"><p class="plugin-scope">当前群：<strong>{{ groupName }}</strong></p><p class="muted">{{ detailPlugin.description }}</p><a-alert v-if="detailPlugin.global_enabled === false" type="warning">此插件已被全局停用，保存本群配置不会启动它。</a-alert>
+            <PluginSettings v-if="detailPlugin.fields?.length" :key="groupId + ':' + detailPlugin.id" :plugin="detailPlugin" :group-id="groupId" @saved="updatePlugin" @dirty="dirtyForms.parameters = $event" @busy="busyForms.parameters = $event" />
+            <OrderAdmins v-if="detailPlugin.id === 'group_order'" :key="groupId" :group-id="groupId" :plugin="detailPlugin" @saved="updatePlugin" @dirty="dirtyForms.admins = $event" @busy="busyForms.admins = $event" />
+            <AiChatSettings v-if="detailPlugin.id === 'ai_chat'" :key="groupId" :group-id="groupId" @dirty="dirtyForms.routes = $event" @busy="busyForms.routes = $event" />
+            <SummaryPreview v-if="detailPlugin.id === 'chat_summary'" :group-id="groupId" />
+            <p v-if="hasDirtyForm" class="unsaved-note" role="status">有未保存的更改，请保存后再离开。</p>
+          </template>
+        </a-modal>
       </template>
-      <p v-else class="muted">正在读取监听设置…</p>
-    </section>
-
-      <section v-if="!isGroupPage" class="card" aria-labelledby="groups-heading">
-        <h2 id="groups-heading">监听群</h2>
-        <p v-if="!monitored.length" class="muted">还没有监听群。请在聊天记录中打开一个群，点击「启用机器人」。</p>
-        <RouterLink to="/history">前往聊天记录</RouterLink>
-        <template v-if="monitored.length">
-        <ul class="compact-list">
-          <li v-for="group in monitored" :key="group.group_id">
-            <RouterLink class="identity" :to="{ path: '/group', query: { group: group.group_id } }">
-              <strong>{{ group.remark || group.original_name || group.name }}</strong>
-              <small v-if="group.remark && group.original_name && group.original_name !== group.remark">{{ group.original_name }}</small>
-              <small>{{ group.group_id }}</small>
-            </RouterLink>
-            <a-tag :color="group.enabled ? 'green' : 'gray'">{{ group.enabled ? '启用' : '暂停' }}</a-tag>
-            <RouterLink :to="{ path: '/group', query: { group: group.group_id } }">配置</RouterLink>
-          </li>
-        </ul>
-        </template>
-      </section>
-
-      <section v-else class="card" aria-labelledby="rules-heading">
-        <div class="card-head">
-          <h2 id="rules-heading">群机器人</h2>
-          <a-button v-if="currentGroup" size="small" :disabled="busy"
-            @click="setGroup(currentGroup.group_id, currentGroup.name, !currentGroup.enabled)">
-            {{ currentGroup.enabled ? '暂停此群' : '启用此群' }}
-          </a-button>
-        </div>
-        <template v-if="currentGroup">
-          <div class="group-context">
-            <strong>{{ currentGroup.remark || currentGroup.original_name || currentGroup.name }}</strong>
-            <small v-if="currentGroup.remark && currentGroup.original_name && currentGroup.original_name !== currentGroup.remark">{{ currentGroup.original_name }}</small>
-            <small>{{ currentGroup.group_id }}</small>
-            <RouterLink :to="{ path: '/history', query: { session: currentGroup.group_id } }">查看群聊记录</RouterLink>
-          </div>
-          <h3>此群的插件</h3>
-          <a-alert v-if="pluginError" type="error">{{ pluginError }}</a-alert>
-          <section v-for="[name, items] in sections" :key="name" class="plugin-section">
-            <h4>{{ name }}</h4>
-            <div class="plugin-cards">
-              <a-card v-for="plugin in items" :key="plugin.id" class="plugin-card">
-                <div class="card-head">
-                  <strong>{{ plugin.name }}</strong>
-                  <a-switch :model-value="plugin.enabled" :disabled="switching"
-                    :aria-label="plugin.name" @change="value => togglePlugin(plugin, value === true)" />
-                </div>
-                <p>{{ plugin.description }}</p>
-                <a-tag v-if="plugin.global_enabled === false">全局已停用</a-tag>
-                <a-button size="small" @click="activePlugin = plugin.id">查看详情</a-button>
-              </a-card>
-            </div>
-          </section>
-          <a-modal :visible="!!detailPlugin" :title="detailPlugin?.name" :footer="false"
-            :width="detailPlugin?.id === 'chat_trial' ? 'min(1040px, 95vw)' : 'min(680px, 94vw)'" @cancel="activePlugin = ''">
-            <template v-if="detailPlugin">
-              <p>{{ detailPlugin.description }}</p>
-              <PluginSettings v-if="detailPlugin.fields?.length" :key="groupId + ':' + detailPlugin.id"
-                :plugin="detailPlugin" :group-id="groupId" @saved="updatePlugin" />
-              <OrderAdmins v-if="detailPlugin.id === 'group_order'" :key="groupId" :group-id="groupId"
-                :plugin="detailPlugin" @saved="updatePlugin" />
-              <AiChatSettings v-if="detailPlugin.id === 'ai_chat'" :key="groupId" :group-id="groupId" />
-              <SummaryPreview v-if="detailPlugin.id === 'chat_summary'" :group-id="groupId" />
-            </template>
-          </a-modal>
-        </template>
-        <p v-else class="muted">{{ busy ? '正在加载群配置…' : groupId ? '没有找到该群配置。请先在聊天记录中为该群启用机器人。' : '请从监听群列表选择一个群。' }}</p>
-      </section>
-
+      <section v-else-if="!error" class="loading-panel"><h2>还没有这个群的配置</h2><p>从群列表添加群，或返回聊天记录选择目标群。</p><RouterLink to="/group">返回群列表 →</RouterLink></section>
+    </template>
   </main>
 </template>
 
 <style scoped>
-.plugin-section h4 { margin: 18px 0 8px; }
-.plugin-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, max(255px, calc((100% - 24px) / 3))), 1fr)); gap: 12px; }
-.plugin-card { border-radius: 10px; }
-.plugin-card p { color: var(--color-text-2); min-height: 2.8em; }
-
-.rules-page { display: grid; gap: 16px; }
-.rules-page .card { margin: 0; min-width: 0; }
-.page-heading p, .muted, small { color: var(--color-text-3); }
-.page-heading p { margin: 4px 0 0; }
-.inline-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.inline-form label, .inline-form input { margin: 0; }
-.inline-form input { width: 76px; }
-.compact-list { list-style: none; margin: 12px 0 0; padding: 0; }
-.compact-list li { display: flex; align-items: center; gap: 8px; padding: 9px 8px; border-bottom: 1px solid var(--color-border-2); }
-.identity { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.identity small, .group-context small { display: block; }
-.test-tools summary { cursor: pointer; }
+.settings-sections { display:grid; grid-template-columns:minmax(240px,.72fr) minmax(0,1.28fr); gap:18px; align-items:start; }
+@media(max-width:1080px) { .settings-sections { grid-template-columns:minmax(0,1fr); } }
+.rules-page { display: grid; gap: 22px; }.rules-page .card { margin: 0; min-width: 0; }.page-heading p,.muted { color: var(--console-muted, #687386); }.page-heading p { margin: 8px 0 0; }.section-label { display: block; color: var(--console-muted, #687386); font-size: 11px; font-weight: 600; letter-spacing: .05em; margin-bottom: 6px; }.settings-guide { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding: 22px 24px; background: #f0f4fc; border: 1px solid #dce6f8; border-radius: 12px; }.settings-guide h2 { margin: 0; font-size: 15px; }.settings-guide p { margin: 5px 0 0; color: var(--console-muted, #687386); font-size: 13px; }.settings-guide a { white-space: nowrap; font-size: 13px; }.back-link { font-size: 12px; color: var(--console-muted, #687386); justify-self: start; }.group-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }.group-title { display: flex; align-items: center; gap: 16px; min-width: 0; }.group-title h1 { overflow-wrap: anywhere; font-size: 26px; }.group-avatar { width: 52px; height: 52px; flex: 0 0 52px; border-radius: 14px; border: 1px solid #dce5f7; color: #4564a1; background: #edf3ff; display: grid; place-items: center; font-size: 22px; font-weight: 600; }.history-link { white-space: nowrap; font-size: 13px; }
+.group-state-panel { padding: 22px 24px; border: 1px solid var(--console-border); background: #fff; border-radius: 14px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }.group-state { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; color: #748095; }.group-state.enabled { color: #12805c; }.group-state i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }.group-state-panel p { margin: 8px 0 0; color: var(--console-muted, #687386); font-size: 13px; }.group-state-panel .limit-notice { flex-basis: 100%; border-top: 1px solid var(--console-border); padding-top: 12px; margin-top: 0; color: #956719; }
+.plugins-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 6px 0 24px; }.plugins-heading h2 { margin: 0; font-size: 19px; }.plugins-heading p { color: var(--console-muted, #687386); font-size: 13px; margin: 6px 0 0; }.plugins-heading a { white-space: nowrap; font-size: 12px; }.plugin-category + .plugin-category { margin-top: 26px; }.plugin-category h3 { margin: 0 0 12px; font-size: 13px; color: #526078; font-weight: 600; }.plugin-category h3 span { font-size: 11px; font-weight: 400; margin-left: 6px; color: #8a94a3; }.plugin-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 14px; }.plugin-card { border: 1px solid var(--console-border); border-radius: 12px; background: #fff; }.plugin-card :deep(.arco-card-body) { padding: 20px; }.plugin-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }.plugin-card p { color: var(--console-muted, #687386); font-size: 13px; min-height: 3.4em; line-height: 1.7; margin: 12px 0 18px; }.plugin-card-foot { display: flex; align-items: center; justify-content: space-between; border-top: 1px solid #edf0f4; padding-top: 14px; gap: 12px; }.plugin-card-foot span { font-size: 12px; }.plugin-warning { color: #a76a15; }.plugin-enabled { color: #12805c; }.plugin-scope { background: #f3f6fb; color: #65748a; padding: 10px 14px; border-radius: 8px; font-size: 12px; }.plugin-scope strong { color: var(--console-ink); }.unsaved-note { color: #9a6a14; font-size: 12px; margin: 14px 0 0; }.loading-panel { background: #fff; border: 1px solid var(--console-border); border-radius: 14px; padding: 48px 24px; text-align: center; color: var(--console-muted, #687386); }.loading-panel h2 { color: var(--console-ink); }.group-diagnostics { border-top: 1px solid var(--console-border); padding-top: 18px; color: var(--console-muted, #687386); font-size: 12px; }.group-diagnostics summary { cursor: pointer; }.group-diagnostics dl { display: grid; grid-template-columns: auto 1fr; gap: 10px; }.group-diagnostics dd { margin: 0; overflow-wrap: anywhere; }.group-diagnostics p { line-height: 1.7; }.group-diagnostics a + a { margin-left: 20px; }
+@media (max-width: 650px) { .group-heading,.plugins-heading,.settings-guide { align-items: flex-start; flex-direction: column; }.group-title h1 { font-size: 22px; } }
 </style>

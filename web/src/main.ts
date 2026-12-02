@@ -12,21 +12,27 @@ import ChatHistory from './ChatHistory.vue'
 import PluginCatalog from './PluginCatalog.vue'
 import SenderHistory from './SenderHistory.vue'
 import WirelessDebug from './WirelessDebug.vue'
+import WorkspaceEntry from './WorkspaceEntry.vue'
 
-const router = createRouter({
-  history: createWebHistory(),
-  routes: [
-    { path: '/', redirect: '/sender' },
-    { path: '/sender', component: App },
-    { path: '/sender-history', component: SenderHistory },
-    { path: '/wireless-debug', component: WirelessDebug },
-    { path: '/setup', component: ReaderSetup },
-    { path: '/history', component: ChatHistory },
-    { path: '/rules', component: ReaderRules, beforeEnter: to =>
-      typeof to.query.group === 'string' ? { path: '/group', query: { group: to.query.group } } : true },
-    { path: '/group', component: GroupConfiguration },
-    { path: '/plugins', component: PluginCatalog },
-  ],
-})
-
-createApp(AdminLayout).use(router).use(Layout).use(Tabs).use(Tag).use(Button).use(Alert).use(Modal).mount('#app')
+if (window.location.pathname === '/history-check') {
+  createApp(ReaderSetup, { standalone: true }).use(Button).use(Alert).use(Modal).mount('#app')
+} else {
+  const router = createRouter({
+    history: createWebHistory(),
+    routes: [
+      { path: '/', component: WorkspaceEntry },
+      { path: '/sender', component: App },
+      { path: '/sender-history', component: SenderHistory },
+      { path: '/runtime-logs', component: () => import('./RuntimeLogs.vue') },
+      { path: '/wireless-debug', component: WirelessDebug },
+      { path: '/setup', component: ReaderSetup },
+      { path: '/history', component: ChatHistory },
+      { path: '/troubleshooting', component: () => import('./TroubleshootingGuide.vue') },
+      { path: '/rules', component: ReaderRules, beforeEnter: to =>
+        typeof to.query.group === 'string' ? { path: '/group', query: { group: to.query.group } } : true },
+      { path: '/group', component: GroupConfiguration },
+      { path: '/plugins', component: PluginCatalog },
+    ],
+  })
+  createApp(AdminLayout).use(router).use(Layout).use(Tabs).use(Tag).use(Button).use(Alert).use(Modal).mount('#app')
+}

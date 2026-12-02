@@ -2,16 +2,13 @@
 
 import json
 from pathlib import Path
-from threading import Lock
 from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, SecretStr
 
 from .plugin.ai_chat import ChatError, Model, Provider, complete
+from .config_store import DEFAULT_STORE, encode
 
-PATH = Path(__file__).resolve().parents[1] / "local-data" / "global-ai.json"
-TRIAL_PATH = PATH.with_name('trial-ai.json')
-LOCK = Lock()
 DEFAULT_PROMPT = (Path(__file__).parent / "plugin" / "chat_summary" / "default_prompt.md").read_text(encoding="utf-8")
 
 
@@ -25,32 +22,36 @@ class Settings(BaseModel):
     summary_prompt: str = Field(default=DEFAULT_PROMPT, min_length=1, max_length=16000)
 
 
-def load(path=PATH) -> Settings:
-    if not path.exists():
-        if path == TRIAL_PATH:
+def model_settings(purpose, data):
+    if purpose == "trial":
+        if data is None:
             return Settings(provider="compatible", model="qwen3.7-flash", thinking=None, timeout_seconds=600)
-        return Settings()
+        data = {"model": "qwen3.7-flash", "timeout_seconds": 600, **data, "thinking": None}
+    return Settings.model_validate(data if data is not None else {})
+
+
+def load(purpose="default", *, store=DEFAULT_STORE) -> Settings:
+    with store.database() as db:
+        row = db.execute("SELECT settings FROM model_connections WHERE purpose=?", (purpose,)).fetchone()
     try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        if path == TRIAL_PATH and isinstance(data, dict):
-            data = {"model": "qwen3.7-flash", "timeout_seconds": 600, **data, "thinking": None}
-        return Settings.model_validate(data)
-    except (OSError, ValueError) as exc:
-        raise ChatError("无法读取全局 AI 配置") from exc
+        return model_settings(purpose, json.loads(row[0]) if row else None)
+    except (TypeError, ValueError):
+        raise ChatError("无法读取模型配置") from None
 
 
-def save(settings: Settings, path=PATH):
-    with LOCK:
+def save(settings: Settings, purpose="default", *, store=DEFAULT_STORE):
+    with store.database() as db:
+        db.execute("BEGIN IMMEDIATE")
         data = settings.model_dump(mode="json", exclude={"api_key"})
-        data["api_key"] = settings.api_key.get_secret_value() or load(path).api_key.get_secret_value()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pending = path.with_suffix(".tmp")
-        pending.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        pending.replace(path)
+        row = db.execute("SELECT settings FROM model_connections WHERE purpose=?", (purpose,)).fetchone()
+        previous = json.loads(row[0]) if row else {}
+        data["api_key"] = settings.api_key.get_secret_value() or previous.get("api_key", "")
+        db.execute("INSERT INTO model_connections VALUES (?, ?) ON CONFLICT(purpose) "
+                   "DO UPDATE SET settings=excluded.settings", (purpose, encode(data)))
 
 
-def public_settings(path=PATH, *, include_api_key=False) -> dict:
-    settings = load(path)
+def public_settings(purpose="default", *, include_api_key=False, store=DEFAULT_STORE) -> dict:
+    settings = load(purpose, store=store)
     return {**settings.model_dump(mode="json", exclude={"api_key"}),
             "has_api_key": bool(settings.api_key.get_secret_value()),
             **({"api_key": settings.api_key.get_secret_value()} if include_api_key else {})}
@@ -62,7 +63,7 @@ def summarize(transcript: str, request_id: str) -> str:
 
 def generate(prompt: str, request_id: str, *, summary=False, model_id=None, trial=False,
              on_request=None, response_format=None):
-    settings = load(TRIAL_PATH if trial else PATH)
+    settings = load("trial" if trial else "default")
     if trial and not settings.api_key.get_secret_value().strip():
         raise ChatError("请在插件管理 → 审判中配置聚合 API 的密钥")
     model = Model(id=(model_id or settings.model).strip(), thinking=settings.thinking)

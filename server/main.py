@@ -28,9 +28,11 @@ from importlib.metadata import PackageNotFoundError, version
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,13 +55,19 @@ EDITABLE_KEYS = (
     "step_delay", "wait_timeout", "verify_timeout",
 )
 
-from server.reader import reader_lifespan, router as reader_router
+from server.reader import (automation, current_account_reference, profile_path, query_mcp_history,
+                           reader_lifespan, router as reader_router)
+from server.business_logs import enable_business_logging
+from server.history_mcp import history_mcp_router
+from server.runtime_logs import router as runtime_logs_router
+from server.workspace_plugins import workspace_plugin_router
 
 from server.sender_jobs import recover_jobs, router as sender_jobs_router
 
 
 @asynccontextmanager
 async def lifespan(app):
+    enable_business_logging()
     recover_jobs()
     async with reader_lifespan(app):
         keepalive = asyncio.create_task(wireless_keepalive())
@@ -73,6 +81,9 @@ async def lifespan(app):
 app = FastAPI(title="wechat-bot", version="0.1.0", lifespan=lifespan)
 app.include_router(sender_jobs_router)
 app.include_router(reader_router)
+app.include_router(runtime_logs_router)
+app.include_router(history_mcp_router(query_mcp_history))
+app.include_router(workspace_plugin_router(profile_path.parent, automation.settings, current_account_reference))
 request_log = structlog.get_logger("wechat_bot.http")
 sender_log = structlog.get_logger("wechat_bot.sender")
 sender_console_lock = Lock()
@@ -84,6 +95,8 @@ sender_steps: list[str] = []
 
 @app.middleware("http")
 async def log_api_request(request: Request, call_next):
+    if request.url.path == "/api/runtime-logs" or request.url.path.startswith("/api/runtime-logs/"):
+        return await call_next(request)
     if request.method == "GET" and request.url.path == "/api/reader/trial-preview/status":
         response = await call_next(request)
         if response.status_code >= 400:
@@ -93,23 +106,11 @@ async def log_api_request(request: Request, call_next):
     request_id = uuid4().hex
     status = 500
     structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(request_id=request_id)
-    request_body = None
-    response_body = None
+    structlog.contextvars.bind_contextvars(request_id=request_id, http_request_id=request_id)
     try:
-        if "json" in request.headers.get("content-type", ""):
-            request_body = (await request.body()).decode("utf-8", errors="replace")
         response = await call_next(request)
         status = response.status_code
         response.headers["X-Request-ID"] = request_id
-        content_type = response.headers.get("content-type", "")
-        if "json" in content_type and request.method != "HEAD":
-            chunks = [chunk async for chunk in response.body_iterator]
-            response_body = b"".join(chunks).decode("utf-8", errors="replace")
-            async def replay():
-                for chunk in chunks:
-                    yield chunk
-            response.body_iterator = replay()
         return response
     finally:
         route = request.scope.get("route")
@@ -120,8 +121,6 @@ async def log_api_request(request: Request, call_next):
             route=getattr(route, "path", "<unmatched>"),
             status=status,
             duration_ms=round((perf_counter() - started) * 1000, 1),
-            request_body=request_body if request.url.path not in {"/api/reader/trial-ai", "/api/reader/global-ai"} else None,
-            response_body=response_body if not request.url.path.endswith(("/ai", "/trial-ai", "/global-ai")) else None,
             request_content_type=request.headers.get("content-type"),
             request_bytes=request.headers.get("content-length"),
             response_content_type=response.headers.get("content-type") if status != 500 else None,
@@ -133,6 +132,7 @@ app.add_middleware(
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "Content-Disposition"],
 )
 
 
@@ -197,6 +197,22 @@ def health() -> dict[str, Any]:
         "database": str(_db_path()),
         "database_exists": _db_path().exists(),
     }
+
+
+@app.get("/api/workspace/location")
+def workspace_location(request: Request):
+    """Identify the running checkout for a local troubleshooting prompt."""
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    origin = request.headers.get("origin")
+    try:
+        origin_host = urlsplit(origin).hostname if origin else None
+    except ValueError:
+        origin_host = "invalid"
+    if (not request.client or request.client.host not in local_hosts or request.url.hostname not in local_hosts
+            or origin_host is not None and origin_host not in local_hosts):
+        raise HTTPException(403, "运行目录仅限本机工作台读取")
+    return JSONResponse({"repository_path": str(ROOT), "server_path": str(Path(__file__).resolve())},
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/devices")

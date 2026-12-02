@@ -28,22 +28,11 @@ MESSAGES = {
     "reader_profile_load_failed": "读取本机微信配置失败",
     "reader_profile_save_failed": "保存本机微信配置失败",
     "reader_account_selection_saved": "已保存所选微信账号和目录",
-    "reader_directory_picker_opening": "正在打开系统目录选择窗口",
-    "reader_directory_picker_timeout": "等待目录选择超时",
-    "reader_directory_picker_failed": "无法打开系统目录选择窗口",
-    "reader_directory_picker_finished": "目录选择窗口已关闭",
-    "reader_account_search_failed": "查找微信账号目录失败",
-    "reader_account_search_finished": "微信账号目录查找完成",
-    "wechat_key_extraction_failed": "获取微信数据库密钥失败",
-    "wechat_key_scan_diagnostics": "微信扫描库已返回诊断计数",
-    "wechat_login_scan_attempt": "正在尝试读取登录阶段的微信数据库密钥",
-    "wechat_login_candidate_rejected": "登录阶段的候选密钥未通过所选数据库校验",
-    "wechat_key_extraction_disabled": "后端未启用微信密钥提取，请求已拒绝",
     "desktop_probe_failed": "微信数据库连接验证失败",
-    "desktop_probe_invalid_response": "读取端返回了不兼容的数据",
     "desktop_probe_succeeded": "微信数据库连接验证通过",
     "chat_history_read": "聊天记录读取完成",
     "chat_history_read_failed": "读取聊天记录失败",
+    "business_capture_failed": "业务原文写入失败",
     "webhook_delivery_succeeded": "HTTP 回调成功",
     "webhook_delivery_failed": "HTTP 回调失败",
 }
@@ -67,9 +56,7 @@ UVICORN_MESSAGES = {
 
 def add_chinese_message(_, __, event):
     name = event.get("event", "")
-    if name == "wechat_key_stage":
-        message = event.get("message", "微信取钥进度更新")
-    elif event.get("logger", "").startswith("uvicorn"):
+    if event.get("logger", "").startswith("uvicorn"):
         message = next(
             (label for prefix, label in UVICORN_MESSAGES.items() if name.startswith(prefix)),
             name,
@@ -85,7 +72,10 @@ def configure_logging(log_dir: Path | None = None, *, write_file: bool = True):
         log_dir = Path(__file__).resolve().parent.parent / "local-data" / "logs"
     handlers = {"console": {"class": "logging.StreamHandler", "formatter": "json"}}
     if write_file:
+        from .business_logs import enable_business_logging
+
         log_dir.mkdir(parents=True, exist_ok=True)
+        enable_business_logging(log_dir)
         handlers["file"] = {
             "class": "logging.handlers.RotatingFileHandler", "formatter": "json",
             "filename": str(log_dir / "server.log"), "encoding": "utf-8",

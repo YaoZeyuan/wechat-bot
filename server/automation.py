@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import HttpUrl, model_validator
 
 from .plugins import HANDLERS, PLUGINS, PluginActionError
+from .config_store import ConfigStore
 from .reply import ContractModel, MessageEvent, NonEmpty, SendTask
 
 log = structlog.get_logger("wechat_bot.automation")
@@ -37,6 +38,7 @@ class Rule(ContractModel):
 class Automation:
     def __init__(self, path: Path):
         self.path = path
+        self.settings = ConfigStore(path)
         self._schema_ready = False
         self._schema_lock = Lock()
 
@@ -52,7 +54,8 @@ class Automation:
         with self._schema_lock:
             if self._schema_ready:
                 return
-            db.executescript("""
+            self.settings.ensure(db)
+            db.executescript(f"""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS rules (
                     group_id TEXT NOT NULL, keyword TEXT NOT NULL, config TEXT NOT NULL,
@@ -89,11 +92,11 @@ class Automation:
                     )
                     AND json_extract(config, '$.enabled') = 1
                     AND group_id LIKE '%@chatroom'
-                    GROUP BY group_id ORDER BY group_id LIMIT 10;
+                    GROUP BY group_id ORDER BY group_id LIMIT {MAX_MONITORED_GROUPS};
                 INSERT OR IGNORE INTO automation_migrations VALUES ('separate_monitored_groups');
                 UPDATE monitored_groups SET enabled=0 WHERE group_id IN (
                     SELECT group_id FROM monitored_groups WHERE enabled=1
-                    ORDER BY group_id LIMIT -1 OFFSET 10
+                    ORDER BY group_id LIMIT -1 OFFSET {MAX_MONITORED_GROUPS}
                 );
                 CREATE TABLE IF NOT EXISTS delivery_inputs (
                     id INTEGER PRIMARY KEY, event TEXT NOT NULL, rule TEXT NOT NULL
@@ -131,8 +134,6 @@ class Automation:
             )
 
     def delete_monitored_group(self, group_id: str) -> bool:
-        from .group_plugins import delete_group_settings
-
         with self.database() as db:
             deleted = db.execute("DELETE FROM monitored_groups WHERE group_id=?", (group_id,)).rowcount
             if not deleted:
@@ -141,7 +142,8 @@ class Automation:
             db.execute("DELETE FROM group_plugins WHERE group_id=?", (group_id,))
             db.execute("DELETE FROM reader_cursors WHERE group_id=? OR substr(group_id, -length(?) - 1)=?",
                        (group_id, group_id, ":" + group_id))
-            delete_group_settings(group_id)
+            db.execute("DELETE FROM group_plugin_settings WHERE group_id=?", (group_id,))
+            db.execute("DELETE FROM group_model_routes WHERE group_id=?", (group_id,))
         return True
 
     def group_plugins(self, group_id: str) -> dict[str, bool]:
@@ -232,7 +234,7 @@ class Automation:
             ).fetchone()
             from .group_plugins import defaults
 
-            policy = defaults(rule.handler) if rule.handler in PLUGINS else None
+            policy = defaults(rule.handler, store=self.settings) if rule.handler in PLUGINS else None
             enabled = policy and policy.global_enabled and (bool(plugin["enabled"]) if plugin is not None else policy.enabled)
             if not enabled:
                 return "unmatched"

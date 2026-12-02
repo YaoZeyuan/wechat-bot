@@ -4,7 +4,7 @@ import { Card as ACard, Input as AInput, Switch as ASwitch, Textarea as ATextare
 import { api, type GroupPlugin } from './api'
 
 const props = defineProps<{ plugin: GroupPlugin; groupId: string }>()
-const emit = defineEmits<{ saved: [GroupPlugin] }>()
+const emit = defineEmits<{ saved: [GroupPlugin]; dirty: [boolean]; busy: [boolean] }>()
 const draft = ref({ ...props.plugin })
 const trial = computed(() => props.plugin.id === 'chat_trial')
 const tab = ref('models')
@@ -24,7 +24,7 @@ const reportUrl = ref('')
 
 const reportSteps = ref<string[]>([])
 let disposed = false
-onUnmounted(() => { disposed = true })
+onUnmounted(() => { disposed = true; emit('dirty', false); emit('busy', false) })
 onMounted(() => { if (trial.value) void followReport(false) })
 
 async function followReport(start: boolean) {
@@ -60,6 +60,8 @@ async function showRequestPreview() {
   }
 }
 const dirty = computed(() => (props.plugin.fields ?? []).some(field => (draft.value[field.key] ?? '') !== (props.plugin[field.key] ?? '')))
+watch(dirty, value => emit('dirty', value), { immediate: true })
+watch(() => busy.value || generatingReport.value, value => emit('busy', value), { immediate: true })
 
 function reset() {
   requestPreview.value = ''
@@ -68,7 +70,7 @@ function reset() {
   error.value = ''
 }
 
-watch(() => props.plugin, reset)
+watch(() => props.plugin, () => { if (!dirty.value) reset() })
 
 async function save() {
   if (!dirty.value || busy.value) return
@@ -77,6 +79,9 @@ async function save() {
   try {
     const plugin = await api.saveGroupPlugin(props.groupId, draft.value.id, draft.value.enabled,
       draft.value.assistant_name, draft.value.intro_reply, draft.value.history_count, draft.value.max_chars, undefined, {trial_hours: draft.value.trial_hours, trial_limit: draft.value.trial_limit, trial_cooldown: draft.value.trial_cooldown, trial_prompt: draft.value.trial_prompt, trial_intro: draft.value.trial_intro, trial_summary: draft.value.trial_summary, trial_judges: draft.value.trial_judges, trial_clerk: draft.value.trial_clerk, trial_auto_warn: draft.value.trial_auto_warn, trial_warning_hours: draft.value.trial_warning_hours})
+    if (disposed) return
+    draft.value = { ...plugin }
+    requestPreview.value = ''
     emit('saved', plugin)
     await Promise.resolve()
     feedback.value = '配置已保存'
@@ -104,16 +109,16 @@ function setJudge(index: number, value: string) {
           <label v-for="slot in 3" :key="slot">
             法官{{ slot }}号
             <a-input :model-value="draft.trial_judges?.split('\n')[slot - 1] ?? ''"
-              :max-length="256" @update:model-value="value => setJudge(slot - 1, value)" />
+              :max-length="256" :disabled="busy" @update:model-value="value => setJudge(slot - 1, value)" />
           </label>
           <label>
             书记官模型 ID
-            <a-input v-model="draft.trial_clerk" :max-length="256" />
+            <a-input v-model="draft.trial_clerk" :max-length="256" :disabled="busy" />
           </label>
         </div>
         <div v-for="field in fields?.filter(item => item.key !== 'trial_judges' && item.key !== 'trial_clerk')" :key="field.key" class="settings-row field">
         <label :for="`plugin-${field.key}`">{{ field.label }}<small v-if="field.description">{{ field.description }}</small></label>
-        <a-switch class="trial-warning-switch" v-if="field.key === 'trial_auto_warn'" v-model="draft.trial_auto_warn" />
+        <a-switch class="trial-warning-switch" v-if="field.key === 'trial_auto_warn'" v-model="draft.trial_auto_warn" :disabled="busy" />
           <input v-else-if="field.key === 'history_count' || field.key === 'max_chars' || field.key === 'trial_hours' || field.key === 'trial_limit' || field.key === 'trial_cooldown' || field.key === 'trial_warning_hours'"
           :id="`plugin-${field.key}`" v-model.number="draft[field.key]" type="number" min="1" :max="field.max" required :disabled="busy" />
         <a-textarea v-else-if="field.type === 'textarea'" :id="`plugin-${field.key}`" :model-value="draft[field.key] ?? ''"

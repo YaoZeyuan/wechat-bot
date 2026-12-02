@@ -17,7 +17,6 @@ from server.polling import poll_group
 from server.reply import SendTask
 from server.reader import TaskResult, claim_task, finish_task, pending_tasks
 from server.sqlcipher_reader import SqlCipherReader
-from server.wechat_scan_worker import image_template
 
 
 class DesktopPipelineTest(unittest.TestCase):
@@ -50,7 +49,8 @@ class DesktopPipelineTest(unittest.TestCase):
             with self.assertRaises(HTTPException) as failure:
                 main.send_from_console(request)
             self.assertEqual(failure.exception.status_code, 409)
-        with patch.object(main, "_devices", return_value=[phone]), patch.object(main, "create_sender") as create:
+        with patch.object(main, "_devices", return_value=[phone]), patch.object(main, "create_sender") as create, \
+                patch.object(main, "load_config", return_value={}):
             create.return_value.dry_run = False
             create.return_value.send.return_value = True
             self.assertEqual(main.sender_status(), {"connected": True})
@@ -146,42 +146,11 @@ class DesktopPipelineTest(unittest.TestCase):
                 with self.assertRaises(ValidationError):
                     reader.MonitoringSettings(enabled=False, interval_seconds=seconds)
 
-    def test_database_scan_reports_zero_read_without_suggesting_login(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            contact = root / "db_storage/contact/contact.db"
-            contact.parent.mkdir(parents=True)
-            contact.touch()
-            dll = root / "wechat_key_tool.dll"
-            dll.touch()
-            reply = {"dll_loaded": True, "challenge_created": True, "error": "no_key",
-                     "diagnostics": {"auth": True, "pids": 1, "opened": 0, "bytes": 0}}
-            with patch.dict("os.environ", {"WECHAT_BOT_KEY_EXTRACTION": "1", "WECHAT_BOT_SCANNER_DLL": str(dll)}):
-                with patch.object(reader.sys, "platform", "win32"), patch.object(reader, "key_progress", {}):
-                    with patch.object(reader.subprocess, "run") as run:
-                        run.return_value.returncode = 0
-                        run.return_value.stdout = json.dumps(reply)
-                        selection = reader.ReaderProfile(database_path=tmp, account="fixture")
-                        with self.assertRaises(HTTPException) as failure:
-                            reader.scan_key("database", selection)
-                        self.assertIn("未读取到进程数据", failure.exception.detail)
-                        self.assertIn("dll_loaded", [step["stage"] for step in reader.get_key_progress()["steps"]])
-
-    def test_image_template_extracts_xor_and_ciphertext(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            block = bytes(range(16))
-            (folder / "fixture_t.dat").write_bytes(
-                b"\x07\x08V2\x08\x07" + b"\x00" * 9 + block
-                + bytes((0x23 ^ 0xFF, 0x23 ^ 0xD9))
-            )
-            self.assertEqual(image_template(folder), (0x23, block))
-
-    def test_local_reader_profile_round_trip(self):
+    def test_existing_reader_profile_remains_readable_and_selection_is_separate(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "local-data" / "reader-profile.json"
             with patch.object(reader, "profile_path", path):
-                self.assertIsNone(reader.get_profile())
+                self.assertIsNone(reader.load_profile())
                 selection = reader.ReaderProfile(database_path=tmp, account="wxid_fixture")
                 reader.save_account_selection(selection)
                 self.assertEqual(reader.get_account_selection(), selection)
@@ -189,29 +158,10 @@ class DesktopPipelineTest(unittest.TestCase):
                 profile = reader.StoredReaderProfile(
                     database_path=tmp, account="wxid_fixture", database_key="a" * 64, image_xor_key="0x23",
                 )
-                reader.save_profile(profile)
-                self.assertEqual(json.loads(path.read_text())["database_key"], "a" * 64)
-                self.assertEqual(json.loads(path.read_text())["image_xor_key"], "0x23")
+                path.write_text(json.dumps({
+                    **selection.model_dump(), "database_key": "a" * 64, "image_xor_key": "0x23",
+                }))
                 self.assertEqual(reader.load_profile(), profile)
-
-    def test_key_progress_retains_hook_success_after_completion(self):
-        with patch.object(reader, "key_progress", {}), patch.dict("os.environ", {"WECHAT_BOT_KEY_EXTRACTION": "1"}):
-            with patch.object(reader, "CipherTalkCLI") as factory:
-                tool = factory.return_value
-                tool.restart_wechat.return_value = 123
-
-                def extract(pid, report):
-                    self.assertEqual(pid, 123)
-                    report("dll_loaded", "loaded")
-                    report("hook_initialized", "initialized")
-                    return "a" * 64
-
-                tool.extract_with_progress.side_effect = extract
-                self.assertEqual(reader.extract_key(), {"key": "a" * 64})
-                progress = reader.get_key_progress()
-                self.assertEqual(progress["stage"], "complete")
-                self.assertIn("hook_initialized", [step["stage"] for step in progress["steps"]])
-                self.assertNotIn("a" * 64, json.dumps(progress))
 
     def test_encrypted_new_group_message_creates_one_task(self):
         key = bytes(range(32))
@@ -277,11 +227,17 @@ class DesktopPipelineTest(unittest.TestCase):
                 db.execute("INSERT INTO contact VALUES (?, '', 'fixture group')", (group,))
                 db.commit()
             output = root / "history.jsonl"
+            local_data = root / "local-data"
+            manifest = local_data / "self" / "database-keys.json"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text(json.dumps({
+                name: {"enc_key": derived.hex(), "salt": salt.hex()}
+                for name in ("message/message_0.db", "contact/contact.db")
+            }))
             argv = ["export_history", "--snapshot", tmp, "--account", "self",
                     "--group", "fixture group", "--output", str(output)]
-            with patch("sys.argv", argv), patch.object(export_history, "load_profile", return_value=None):
-                with patch("getpass.getpass", return_value=key.hex()):
-                    export_history.main()
+            with patch("sys.argv", argv), patch.object(export_history, "profile_path", local_data / "reader-profile.json"):
+                export_history.main()
             rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(rows), 3)
             self.assertTrue(all(row["text"] == "测试" for row in rows))

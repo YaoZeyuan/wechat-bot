@@ -1,0 +1,22 @@
+:root {
+  --vp-font-family-base: 'Inter', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  --vp-c-brand-1: #3157b0;
+  --vp-c-brand-2: #365fc3;
+  --vp-c-brand-3: #325dcc;
+  --vp-c-brand-soft: rgba(55, 100, 213, .1);
+}
+
+.dark {
+  --vp-c-brand-1: #a4beff;
+  --vp-c-brand-2: #8eadff;
+  --vp-c-brand-3: #476dc8;
+}
+
+.vp-doc img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 20px auto;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 10px;
+}

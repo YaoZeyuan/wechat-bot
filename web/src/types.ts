@@ -1,6 +1,7 @@
 export interface Device {
   serial: string
   state: string
+  model?: string
 }
 
 export interface DevicesResponse {

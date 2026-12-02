@@ -11,6 +11,7 @@ from urllib.request import Request, build_opener
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr
 import structlog
 
+from ...business_logs import business_operation
 from ...ciphertalk import NoRedirect
 
 PLUGIN_ID = "ai_chat"
@@ -210,47 +211,63 @@ def complete(provider: Provider, model: Model, provider_id: str, prompt: str, sy
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
         method="POST",
     )
-    context = log.bind(request_id=request_id, provider=provider_id, model=model.id)
-    from shlex import quote
+    business = {"model_request_id": request_id, "provider": provider_id, "model": model.id,
+                "timeout_seconds": provider.timeout_seconds, "bytes": len(request.data)}
+    record_body = log_bodies and key not in body
+    if record_body:
+        business["body"] = body
+    with business_operation("model.complete", business) as audit:
+        context = log.bind(request_id=request_id, provider=provider_id, model=model.id,
+                           business_run_id=audit.run_id if audit.store else None)
+        reply, elapsed = _complete(request, context, provider.timeout_seconds, key, log_bodies, on_request, audit)
+        audit.result({"elapsed_seconds": elapsed, "reply_chars": len(reply)})
+        return reply, elapsed
 
-    curl = (
-        f"curl -X POST {quote(endpoint)} -H {quote('Authorization: Bearer ' + key)} "
-        f"-H 'Content-Type: application/json' --data-binary {quote(body)}"
-    )
-    context.info("ai_chat_request", msg="正在请求模型", method="POST", url=endpoint,
-                 request_bytes=len(request.data), request_body=body if log_bodies else None,
-                 curl=curl if log_bodies else None)
+
+def _complete(request, context, timeout, key, log_bodies, on_request, audit):
+    def raw_fields(data, **fields):
+        value = data.decode("utf-8", errors="replace")
+        body = value if log_bodies and key not in value else None
+        raw_id = audit.record("response", dict(fields, body=body, bytes=len(data)))
+        return {"business_event_id": raw_id, "response_body": body if audit.store is None else None}
+
+    request_text = request.data.decode("utf-8")
+    context.info("ai_chat_request", msg="正在请求模型", method="POST", url=request.full_url,
+                 request_bytes=len(request.data), business_event_id=audit.request_event,
+                 request_body=request_text if audit.store is None and log_bodies and key not in request_text else None)
     started = perf_counter()
     if on_request is not None:
         on_request()
     try:
-        with build_opener(NoRedirect()).open(request, timeout=provider.timeout_seconds) as response:
+        with build_opener(NoRedirect()).open(request, timeout=timeout) as response:
             data = response.read(256 * 1024 + 1)
         elapsed = perf_counter() - started
         context.info("ai_chat_response", msg="已收到模型响应", status=response.status,
                      elapsed_seconds=round(elapsed, 3), response_bytes=len(data),
-                     response_body=data[:256 * 1024].decode("utf-8", errors="replace") if log_bodies else None)
+                     **raw_fields(data[:256 * 1024], status=response.status, truncated=len(data) > 256 * 1024))
         if len(data) > 256 * 1024:
             raise ChatError("模型回复超出大小限制")
         text = json.loads(data)["choices"][0]["message"]["content"]
     except HTTPError as exc:
         with exc:
             try:
-                error_body = exc.read(8192).decode("utf-8", errors="replace")
+                error_data = exc.read(8192)
             except OSError:
-                error_body = ""
+                error_data = b""
         context.warning("ai_chat_http_error", msg="模型接口返回错误", status=exc.code,
-                        elapsed_seconds=round(perf_counter() - started, 3), response_body=error_body if log_bodies else None)
+                        elapsed_seconds=round(perf_counter() - started, 3), **raw_fields(error_data, status=exc.code))
         failure = ChatError(f"模型接口返回 HTTP {exc.code}")
         try:
-            detail = json.loads(error_body)["error"]["message"]
+            detail = json.loads(error_data)["error"]["message"]
             if isinstance(detail, str):
                 failure.add_note(detail[:1000])
         except (ValueError, KeyError, TypeError):
             pass
         raise failure from None
-    except (URLError, OSError):
+    except (URLError, OSError) as exc:
+        cause = exc.reason if isinstance(exc, URLError) else exc
         context.warning("ai_chat_transport_error", msg="模型接口连接失败或超时",
+                        error_type=type(cause).__name__,
                         elapsed_seconds=round(perf_counter() - started, 3))
         raise ChatError("模型接口连接失败或超时") from None
     except (ValueError, KeyError, IndexError, TypeError) as exc:

@@ -1,252 +1,411 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { api } from './api'
-import { readerGroups as groups, selectedReaderGroup as selected } from './readerSelection'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink } from 'vue-router'
+import { api, hasActivityCard, isLocationShareEnd, isMessageCardKind, isVideoMessage, readerImageUrl, requestIdOf, type LocalReaderAccount, type RecentReaderMessage } from './api'
+import { readerIdentity, refreshReaderContext, scanLocalAccounts, selectedReaderAccount, setReaderAccount } from './readerContext'
+import { clearHistoryWorkspace } from './historyWorkspaceState'
+import MessageImage from './MessageImage.vue'
+import MessageActivityCard from './MessageActivityCard.vue'
+import MessageEmoji from './MessageEmoji.vue'
+import MessageChannelPost from './MessageChannelPost.vue'
+import MessageDetailCard from './MessageDetailCard.vue'
+import MessageRedPacket from './MessageRedPacket.vue'
+import MessageMiniProgram from './MessageMiniProgram.vue'
+import MessageProfileCard from './MessageProfileCard.vue'
+import MessageSummaryText from './MessageSummaryText.vue'
+import ConsoleIcon from './ConsoleIcon.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 
-const query = ref('')
-const mode = ref('manual')
-const searchDirectory = ref('')
-const candidates = ref<Awaited<ReturnType<typeof api.findReaderAccounts>>['items']>([])
-const databasePath = ref('')
-const account = ref('')
-const databaseKey = ref('')
-const imageXorKey = ref('')
-const imageAesKey = ref('')
-const port = ref(5032)
-const token = ref('')
-const busy = ref(false)
-const notice = ref('')
-const error = ref('')
-const keyProgress = ref('')
-const keyError = ref('')
-const keyEnabled = ref<boolean>()
-const confirmRestart = ref(false)
-const keySteps = ref<{ stage: string; message: string }[]>([])
-
-onMounted(async () => {
-  try {
-    const progress = await api.readerKeyProgress()
-    keyEnabled.value = progress.enabled
-    keySteps.value = progress.steps
-  } catch (err) {
-    keyError.value = err instanceof Error ? err.message : String(err)
+const props = defineProps<{ standalone?: boolean }>()
+const accounts = ref<LocalReaderAccount[]>([])
+const activeAccount = ref<LocalReaderAccount | null>(null)
+const busy = ref<'accounts' | 'keys' | 'select' | 'check' | 'recent' | 'stopping' | ''>('accounts')
+const accountError = ref('')
+const note = ref('')
+const messages = ref<RecentReaderMessage[]>([])
+const warnings = ref<string[]>([])
+const previewError = ref('')
+const readinessError = ref('')
+const readinessRequestId = ref<string>()
+const previewRequestId = ref<string>()
+const previewWarnings = ref<string[]>([])
+const previewChecked = ref(false)
+const refreshedAt = ref<string | null>(null)
+const checked = ref(false)
+const failedAvatars = ref(new Set<string>())
+const switchTarget = ref<LocalReaderAccount | null>(null)
+const switchError = ref('')
+const helpOpen = ref(false)
+const startedAt = ref(Date.now())
+const now = ref(Date.now())
+let clock: number | undefined
+let disposed = false
+const elapsed = computed(() => Math.max(0, Math.floor((now.value - startedAt.value) / 1000)))
+const canBrowse = computed(() => checked.value && !readinessError.value && !!activeAccount.value)
+const stage = computed(() => busy.value === 'accounts' ? '加载本地账号' : busy.value === 'keys' ? '准备读取数据' : busy.value === 'check' ? '验证当前账号' : busy.value === 'recent' ? '读取最近消息' : busy.value === 'stopping' ? '等待监听结束' : '切换读取账号')
+const statusTitle = computed(() => busy.value ? stage.value : canBrowse.value ? warnings.value.length ? '数据部分可用' : '可以开始浏览了' : readinessError.value ? '当前账号暂时无法读取' : activeAccount.value ? '准备读取数据' : '选择你的读取账号')
+const statusDescription = computed(() => busy.value ? busy.value === 'recent' ? '最近消息需要查询多个消息库，可能比打开单个会话耗时更长。' : '准备过程只会展示实际阶段，请稍候。' : canBrowse.value ? '已验证当前账号的联系人和会话索引，可进入聊天。具体消息与图片在浏览时读取。' : activeAccount.value ? '只检查当前账号的本地数据，不扫描其他账号。' : '选择一个本地账号，查看它的聊天记录和群聊。')
+const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
+function label(account: LocalReaderAccount) { return account.nickname?.trim() || account.wechat_id?.trim() || '未获取昵称' }
+function recentMessageAuthor(message: RecentReaderMessage) {
+  const systemNotice = message.is_system_notice ?? (message.kind !== 'emoji' && (message.type_code ?? 0) % 4294967296 !== 47
+    && (message.message_label === '系统消息' || message.message_label === '拍一拍'))
+  return systemNotice ? '系统消息' : message.sender || '未知发送者'
+}
+function begin(value: typeof busy.value) {
+  if (!busy.value) startedAt.value = Date.now()
+  busy.value = value
+}
+function selected(candidate: LocalReaderAccount) { return readerIdentity(candidate) === readerIdentity(activeAccount.value) }
+function confirmResult(account: LocalReaderAccount, result: { account: string; database_path?: string }) {
+  if (result.account !== account.account || (result.database_path && result.database_path !== account.database_path)
+    || readerIdentity(activeAccount.value) !== readerIdentity(account)
+    || readerIdentity(selectedReaderAccount.value) !== readerIdentity(account)) {
+    throw new Error('读取账号已在其他页面变更，请刷新账号列表后重新确认。')
   }
+}
+
+async function checkAccount(account: LocalReaderAccount) {
+  begin('check')
+  checked.value = false
+  readinessError.value = ''
+  warnings.value = []
+  try {
+    const result = await api.checkLocalReaderAccount()
+    if (disposed) return
+    confirmResult(account, result)
+    if (!result.readable) throw new Error('当前账号的联系人或会话索引不可读，请重试读取。')
+    warnings.value = result.warnings ?? []
+    checked.value = true
+    if (!account.keys_available) {
+      const verified = { ...account, keys_available: true }
+      activeAccount.value = verified
+      accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(verified) ? verified : item)
+      setReaderAccount(verified)
+    }
+  } catch (error) {
+    if (!disposed) {
+      readinessError.value = (error as Error).message
+      readinessRequestId.value = requestIdOf(error)
+    }
+  } finally { if (!disposed) busy.value = '' }
+}
+
+async function readRecent(account: LocalReaderAccount) {
+  if (busy.value || !activeAccount.value) return
+  begin('recent')
+  previewChecked.value = false
+  previewError.value = ''
+  previewWarnings.value = []
+  messages.value = []
+  try {
+    const result = await api.recentReaderMessages(5)
+    if (disposed) return
+    confirmResult(account, result)
+    messages.value = result.items
+    previewWarnings.value = result.warnings ?? []
+    previewChecked.value = true
+  } catch (error) {
+    if (!disposed) {
+      previewError.value = (error as Error).message
+      previewRequestId.value = requestIdOf(error)
+    }
+  } finally {
+    if (!disposed) busy.value = ''
+  }
+}
+
+async function discoverAccounts(prepare: boolean | 'auto' = false, force = false, scan = false) {
+  if (busy.value && busy.value !== 'accounts') return
+  begin('accounts')
+  accountError.value = ''
+  previewError.value = ''
+  readinessError.value = ''
+  checked.value = false
+  previewChecked.value = false
+  messages.value = []
+  warnings.value = []
+  previewWarnings.value = []
+  failedAvatars.value.clear()
+  note.value = ''
+  const previousIdentity = readerIdentity(activeAccount.value ?? selectedReaderAccount.value)
+  try {
+    let result = await (scan ? scanLocalAccounts() : refreshReaderContext(true))
+    if (disposed) return
+    accounts.value = result.items
+    if (previousIdentity && previousIdentity !== readerIdentity(result.selected)) clearHistoryWorkspace()
+    activeAccount.value = result.selected
+    note.value = result.note ?? ''
+    refreshedAt.value = result.refreshed_at ?? null
+    if (result.items.length && (force || prepare === true)) {
+      busy.value = 'keys'
+      try {
+        const initialized = await api.refreshLocalReaderKeys(force)
+        if (disposed) return
+        result = await refreshReaderContext(true)
+        if (disposed) return
+        accounts.value = result.items
+        activeAccount.value = result.selected
+        note.value = [initialized.note, result.note].filter(Boolean).join(' ')
+        refreshedAt.value = result.refreshed_at ?? null
+      } catch (error) {
+        if (!disposed) accountError.value = (error as Error).message
+      }
+    }
+    if (!disposed && result.selected) await checkAccount(result.selected)
+  } catch (error) {
+    if (!disposed) {
+      accountError.value = (error as Error).message
+      if (scan && activeAccount.value) await checkAccount(activeAccount.value)
+    }
+  } finally {
+    if (!disposed) busy.value = ''
+  }
+}
+
+async function applySelection(candidate: LocalReaderAccount) {
+  begin('select')
+  const selection = await api.selectLocalReaderAccount(candidate)
+  clearHistoryWorkspace()
+  setReaderAccount(selection)
+  if (disposed) return
+  activeAccount.value = selection
+  accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(selection) ? selection : item)
+  checked.value = false
+  readinessError.value = ''
+  previewChecked.value = false
+  messages.value = []
+  previewError.value = ''
+  previewWarnings.value = []
+  warnings.value = []
+  note.value = props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'
+  switchTarget.value = null
+  await checkAccount(selection)
+}
+
+async function chooseAccount(candidate: LocalReaderAccount) {
+  if (busy.value || selected(candidate)) return
+  begin('select')
+  accountError.value = ''
+  switchError.value = ''
+  try {
+    if (!props.standalone) {
+      const status = await api.readerStatus()
+      if (disposed) return
+      if (status.enabled || status.running) {
+        switchTarget.value = candidate
+        return
+      }
+    }
+    await applySelection(candidate)
+  } catch (error) {
+    if (!disposed) accountError.value = (error as Error).message
+  } finally { if (!disposed) busy.value = '' }
+}
+
+async function stopAndSwitch() {
+  const candidate = switchTarget.value
+  if (!candidate || busy.value) return
+  begin('stopping')
+  switchError.value = ''
+  try {
+    let status = await api.setReaderStatus(false)
+    const deadline = Date.now() + 20000
+    while (status.running || status.enabled) {
+      if (disposed) return
+      if (Date.now() >= deadline) throw new Error('当前读取尚未结束，账号没有切换。请稍候再试。')
+      await new Promise(resolve => window.setTimeout(resolve, 400))
+      status = await api.readerStatus()
+    }
+    if (!disposed) await applySelection(candidate)
+  } catch (error) {
+    if (!disposed) switchError.value = (error as Error).message
+  } finally { if (!disposed) busy.value = '' }
+}
+
+onMounted(() => {
+  clock = window.setInterval(() => { now.value = Date.now() }, 1000)
+  void discoverAccounts('auto')
 })
-
-onMounted(async () => {
-  try {
-    const profile = await api.readerAccountSelection()
-    if (profile && !databasePath.value) {
-      databasePath.value = profile.database_path
-      account.value = profile.account
-    }
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  }
-})
-
-async function discoverAccounts(pick = false) {
-  busy.value = true
-  error.value = ''
-  notice.value = ''
-  try {
-    if (pick) {
-      const { directory } = await api.pickReaderDirectory()
-      if (!directory) return
-      searchDirectory.value = directory
-    }
-    candidates.value = []
-    candidates.value = (await api.findReaderAccounts(searchDirectory.value.trim())).items
-    notice.value = candidates.value.length
-      ? '请选择账号，并核对填入的账号 ID。'
-      : '未找到账号。请从微信的文件管理设置确认存储位置，或填入离线副本路径。'
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
-}
-
-async function rememberAccount() {
-  busy.value = true
-  error.value = ''
-  try {
-    await api.saveReaderAccountSelection(databasePath.value.trim(), account.value.trim())
-    notice.value = '已记住所选账号和目录。'
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
-}
-
-function chooseAccount(candidate: (typeof candidates.value)[number]) {
-  databasePath.value = candidate.database_path
-  account.value = candidate.account
-  databaseKey.value = ''
-  imageXorKey.value = ''
-  imageAesKey.value = ''
-  groups.value = []
-  selected.value = ''
-  void rememberAccount()
-}
-
-async function extractKey(kind: 'database' | 'image', restart = false) {
-  confirmRestart.value = false
-  busy.value = true
-  error.value = ''
-  keyError.value = ''
-  notice.value = ''
-  keyProgress.value = '正在向后端发送请求…'
-  keySteps.value = []
-  let polling = false
-  const timer = window.setInterval(async () => {
-    if (polling) return
-    polling = true
-    try {
-      const progress = await api.readerKeyProgress()
-      if (progress.message) keyProgress.value = progress.message
-      keySteps.value = progress.steps
-    } catch {
-      // The extraction request itself reports connection failures.
-    } finally {
-      polling = false
-    }
-  }, 750)
-  try {
-    const result = await api.scanReaderKey(kind, databasePath.value.trim(), account.value.trim(), restart)
-    if (kind === 'database') {
-      databaseKey.value = result.key ?? ''
-      notice.value = '已验证数据库密钥与所选目录匹配，请保存配置。'
-    } else {
-      imageXorKey.value = result.image_xor_key ?? ''
-      if (result.image_aes_key) imageAesKey.value = result.image_aes_key
-      notice.value = result.image_aes_key ? '已填入图片 XOR 和 AES 密钥。' : '已填入图片 XOR 密钥；未找到 V2 图片模板。'
-    }
-  } catch (err) {
-    keyError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    window.clearInterval(timer)
-    try {
-      keySteps.value = (await api.readerKeyProgress()).steps
-    } catch {
-      // Keep the last reported steps if the backend disconnected.
-    }
-    keyProgress.value = ''
-    busy.value = false
-  }
-}
-
-async function probe(checkMessages = false, saveProfile = false) {
-  busy.value = true
-  notice.value = ''
-  error.value = ''
-  try {
-    const result = await api.probeReader({
-      query: query.value.trim(),
-      ...(mode.value === 'proxy' ? { port: port.value, token: token.value } : {}),
-      ...(mode.value === 'manual' ? {
-        database_path: databasePath.value.trim(),
-        account: account.value.trim(),
-        database_key: databaseKey.value.trim(),
-        image_xor_key: imageXorKey.value.trim(),
-        image_aes_key: imageAesKey.value.trim(),
-        save_profile: saveProfile,
-      } : {}),
-      ...(checkMessages ? { session_id: selected.value } : {}),
-    })
-    groups.value = result.groups
-    if (!groups.value.some((group) => group.id === selected.value)) selected.value = ''
-    notice.value = result.message_readable
-      ? result.has_messages ? '已验证所选群的消息读取。' : '消息库查询成功，但所选群目前没有本地消息记录。'
-      : `连接成功，找到 ${result.groups.length} 个群。${result.has_more ? '可输入群名缩小范围。' : ''}`
-    if (saveProfile) notice.value += ' 已保存本机配置。'
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    busy.value = false
-  }
-}
+onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 </script>
 
 <template>
-  <main class="page">
-  <section class="card">
-    <h2>电脑端微信读取</h2>
-    <p>先查找账号目录，再确认账号 ID 并提供数据库密钥。建议使用离线副本验证读取。</p>
-    <label>
-      <select v-model="mode">
-        <option value="automatic">SQLCipher（自动读取本机设置）</option>
-        <option value="manual">SQLCipher（独立配置向导）</option>
-        <option value="proxy">手动填写代理端口和令牌</option>
-      </select>
-    </label>
-    <template v-if="mode === 'proxy'">
-      <label>本机端口 <input v-model.number="port" type="number" min="1" max="65535" /></label>
-      <label>访问令牌 <input v-model="token" type="password" autocomplete="off" /></label>
-    </template>
-    <template v-if="mode === 'manual'">
-      <h3>1. 查找并确认账号</h3>
-      <a-button :disabled="busy" @click="discoverAccounts()">查找微信账号</a-button>
-      <a-button :disabled="busy" @click="discoverAccounts(true)">手动选择数据库目录…</a-button>
-      <details>
-        <summary>目录对话框无法打开时，输入路径</summary>
-        <label>搜索目录<input v-model="searchDirectory" placeholder="留空搜索默认目录" /></label>
-      </details>
-      <ul v-if="candidates.length">
-        <li v-for="candidate in candidates" :key="candidate.database_path">
-          <a-button @click="chooseAccount(candidate)">{{ candidate.account }}</a-button>
-          {{ candidate.database_path }}
-        </li>
-      </ul>
-      <label>数据库目录 <input v-model="databasePath" placeholder="账号目录或 db_storage" /></label>
-      <label>微信账号 ID <input v-model="account" /></label>
-      <a-button :disabled="busy || !databasePath.trim() || !account.trim()" @click="rememberAccount">记住账号和目录</a-button>
-      <h3>2. 提供数据库密钥</h3>
-      <label>数据库密钥 <input v-model="databaseKey" type="password" autocomplete="off" /></label>
-      <a-alert v-if="keyEnabled === false" type="warning">
-        后端未开启自动取钥。停止旧后端，在 PowerShell 执行以下两行，再刷新页面：
-        <pre>$env:WECHAT_BOT_KEY_EXTRACTION = '1'
-uv run dev-server</pre>
+  <main class="page reader-setup">
+    <header class="topbar">
+      <div><span class="eyebrow">连接你的聊天数据</span><h1>账号与读取</h1><p class="sub">选择本地账号，准备数据，然后开始浏览。</p></div>
+      <a-button :loading="busy === 'accounts'" :disabled="!!busy" @click="discoverAccounts(false, false, true)">刷新账号列表</a-button>
+    </header>
+    <div class="account-reminder"><span class="reminder-mark">!</span><span>请使用微信小号，不要使用日常主号。</span><button class="text-button" @click="helpOpen = !helpOpen">{{ helpOpen ? '收起说明' : '使用说明' }}</button></div>
+    <section v-if="helpOpen" class="card usage-help">
+      <h2>准备开始</h2>
+      <p>查看聊天：在 Windows 微信登录测试小号，并等待本地数据准备完成。已有有效缓存时，也可浏览离线记录。</p>
+      <p>机器人回复：还需要连接测试手机、配置发送服务和群插件，再到「群机器人」启动监听。读取账号、机器人身份和手机登录账号需要分别核对。</p>
+      <p>服务无法连接时，在项目根目录运行 <code>uv run dev-server</code>。完整安装步骤见项目 README。</p>
+      <RouterLink v-if="!standalone" to="/wireless-debug">前往设备连接 →</RouterLink>
+    </section>
+    <div class="setup-grid">
+      <section class="card accounts-panel" :aria-busy="busy === 'accounts'">
+        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2><span class="section-caption">优先使用本地缓存</span></header>
+        <p class="cache-caption">账号资料与登录标记仅在主动刷新时更新。<span v-if="refreshedAt">上次刷新：{{ dateFormat.format(new Date(refreshedAt)) }}</span></p>
+        <div v-if="busy === 'accounts' && !accounts.length" class="loading-accounts" role="status"><div v-for="index in 2" :key="index" class="skeleton-account"><span></span><div></div></div><p>正在加载账号…</p></div>
+        <div v-else-if="!accounts.length" class="setup-empty">
+          <span class="empty-symbol"><ConsoleIcon name="account" /></span>
+          <h3>{{ accountError ? '暂时无法读取账号' : '还没有发现本地账号' }}</h3>
+          <p>{{ accountError ? '检查服务与数据目录后重试。' : '在电脑微信登录测试小号后，刷新账号列表。' }}</p>
+          <a-button :disabled="!!busy" @click="discoverAccounts(false, false, true)">重新查找</a-button>
+        </div>
+        <p v-if="accounts.length > 1 && !activeAccount" class="selection-hint">找到多个账号，请选择本次要读取的账号。</p>
+        <ul v-if="accounts.length" class="account-list">
+          <li v-for="candidate in accounts" :key="candidate.database_path" :class="{ selected: selected(candidate) }">
+            <div class="account-main">
+              <div class="account-avatar">
+                <img v-if="candidate.avatar_url && !failedAvatars.has(candidate.avatar_url)" :src="readerImageUrl(candidate.avatar_url)" alt="" referrerpolicy="no-referrer" @error="failedAvatars.add(candidate.avatar_url)" />
+                <span v-else>{{ candidate.nickname?.slice(0, 1) || '微' }}</span>
+              </div>
+              <div class="account-identity">
+                <strong>{{ label(candidate) }}</strong>
+                <span v-if="candidate.wechat_id?.trim()" class="wechat-id">{{ candidate.wechat_id.trim() }}</span>
+                <span v-else class="wechat-id">{{ candidate.nickname ? '微信号暂未获取' : candidate.account }}</span>
+                <div class="account-badges"><span v-if="candidate.current_login" class="login-tag">上次检测登录</span><span v-if="selected(candidate)" class="selected-tag">当前读取</span></div>
+              </div>
+              <span v-if="selected(candidate)" class="selection-check" aria-label="当前读取账号">✓</span>
+              <a-button v-else size="small" :disabled="!!busy" @click="chooseAccount(candidate)">使用此账号</a-button>
+            </div>
+            <details class="account-details"><summary>账号详情</summary><dl><dt>内部 ID</dt><dd>{{ candidate.account }}</dd><dt>数据目录</dt><dd>{{ candidate.database_path }}</dd><dt>联系人库</dt><dd>{{ candidate.keys_available ? '已有可用密钥' : '尚未准备好' }}</dd></dl></details>
+          </li>
+        </ul>
+        <details class="diagnostic"><summary>没有找到想要的账号？</summary><p>点击「刷新账号列表」重新发现本地账号，并更新昵称、头像和登录标记。自定义数据目录可通过后端环境变量 <code>WECHAT_DATA_DIR</code> 指定，重启服务后刷新账号列表。</p><p>“上次检测登录”是上次刷新时根据数据文件占用判断的结果，不代表实时在线；“当前读取”表示本工作台的选择。</p></details>
+      </section>
+
+      <section class="card preparation-panel" :aria-busy="!!busy">
+        <span class="eyebrow">读取准备</span>
+        <ol class="preparation-steps" aria-label="准备进度">
+          <li :class="{ done: !!accounts.length, active: busy === 'accounts' }"><span>{{ accounts.length ? '✓' : '1' }}</span>发现账号</li>
+          <li :class="{ done: canBrowse, active: !!activeAccount && !canBrowse }"><span>{{ canBrowse ? '✓' : '2' }}</span>准备数据</li>
+          <li :class="{ done: canBrowse }"><span>{{ canBrowse ? '✓' : '3' }}</span>开始浏览</li>
+        </ol>
+        <div class="readiness" :class="{ ready: canBrowse, partial: canBrowse && warnings.length }">
+          <span class="readiness-icon"><ConsoleIcon :name="canBrowse ? 'chat' : 'account'" /></span>
+          <h2>{{ statusTitle }}</h2>
+          <p>{{ statusDescription }}</p>
+          <p v-if="busy" class="elapsed" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒<span v-if="busy === 'keys'">，首次准备可能需要一分钟以上</span></p>
+          <div v-if="!busy || busy === 'recent'" class="readiness-actions">
+            <RouterLink v-if="canBrowse && !standalone" to="/history" class="primary-link">进入聊天记录 <span aria-hidden="true">→</span></RouterLink>
+            <a-button v-if="activeAccount && !canBrowse" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
+            <a-button v-if="canBrowse" :disabled="!!busy" @click="checkAccount(activeAccount!)">重新验证当前账号</a-button>
+          </div>
+        </div>
+        <p v-if="accountError" class="message error" role="alert">{{ accountError }}
+          <TroubleshootingLink v-if="!standalone" area="reader-prepare" :detail="accountError" />
+        </p>
+        <p v-if="readinessError" class="message error" role="alert">{{ readinessError }}
+          <TroubleshootingLink v-if="!standalone" area="reader-check" :detail="readinessError" :request-id="readinessRequestId" />
+        </p>
+        <div v-if="warnings.length" class="partial-notice" role="status"><strong>有部分内容暂时不可用</strong><p v-for="warning in warnings" :key="warning">{{ warning }}</p></div>
+        <p v-if="note" class="prepare-note" role="status">{{ note }}</p>
+        <section v-if="activeAccount" class="recent-check">
+          <div class="card-head"><h3>最近消息预览</h3><a-button size="small" :disabled="!!busy" :loading="busy === 'recent'" @click="readRecent(activeAccount!)">{{ previewChecked ? '重新读取最近消息' : '读取最近5条' }}</a-button></div>
+          <p v-if="!previewChecked" class="hint">按需查询各消息库中的最近消息与图片，不影响进入聊天记录。</p>
+          <p v-if="previewError" class="message error" role="alert">{{ previewError }}
+            <TroubleshootingLink v-if="!standalone" area="reader-preview" :detail="previewError" :request-id="previewRequestId" />
+          </p>
+          <div v-if="previewWarnings.length" class="partial-notice" role="status">
+            <p v-for="warning in previewWarnings" :key="warning">{{ warning }}
+              <TroubleshootingLink v-if="!standalone" area="reader-preview" :detail="warning" />
+            </p>
+          </div>
+          <details v-if="previewChecked">
+          <summary>{{ messages.length ? messages.length + ' 条最近消息已读取' : '查询成功，暂无消息' }}</summary>
+          <ol v-if="messages.length" class="message-list">
+            <li v-for="message in messages" :key="(message.session_id || message.session_hash) + '/' + message.source_message_id">
+              <div v-if="!isLocationShareEnd(message)" class="message-head"><strong>{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
+              <MessageRedPacket v-if="message.kind === 'red_packet'" class="recent-packet" :greeting="message.text" />
+              <MessageMiniProgram v-else-if="message.mini_program" class="recent-card" :program="message.mini_program" />
+              <MessageChannelPost v-else-if="message.channel_post" :post="message.channel_post" />
+              <MessageChannelPost v-else-if="isVideoMessage(message)" class="recent-card" :video="message" />
+              <MessageProfileCard v-else-if="message.profile_card" :card="message.profile_card" :label="message.message_label" />
+              <MessageActivityCard v-else-if="hasActivityCard(message)" class="recent-activity" :message="message" />
+              <MessageDetailCard v-else-if="isMessageCardKind(message.kind)" :kind="message.kind" :label="message.message_label" :text="message.text" />
+              <MessageEmoji v-else-if="message.emoji" :emoji="message.emoji" />
+              <template v-else>
+                <MessageSummaryText v-if="!message.image || message.text || message.message_label" class="message-text" :message="message" />
+                <MessageImage v-if="message.image" :image="message.image" />
+              </template>
+            </li>
+          </ol>
+          </details>
+        </section>
+        <details class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表只更新账号资料；当前账号读取失败时，可复用已保存密钥重试准备。仍然失败时再重新获取，不会重启或操作微信界面。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
+      </section>
+    </div>
+    <p class="setup-footnote">群与插件配置由本机共享。切换账号后，请重新核对机器人身份和运行条件。</p>
+    <a-modal :visible="!!switchTarget" title="停止监听并切换账号" ok-text="停止监听并切换" :ok-loading="!!busy" :closable="!busy" :mask-closable="false" :esc-to-close="!busy" :cancel-button-props="{ disabled: !!busy }" @ok="stopAndSwitch" @cancel="!busy && (switchTarget = null)">
+      <p>切换到「{{ switchTarget && label(switchTarget) }}」前，需要停止全局监听并等待当前读取结束。</p>
+      <p>切换后不会自动恢复监听。已生成的发送任务可能继续执行。</p>
+      <p v-if="busy" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒</p>
+      <a-alert v-if="switchError" type="error">{{ switchError }}
+        <TroubleshootingLink v-if="!standalone" area="reader-check" :detail="switchError" />
       </a-alert>
-      <p>先在电脑版微信登录目标账号，看到聊天列表后再点击。微信会保持运行。</p>
-      <p>如果诊断显示已读取进程但未命中，先核对账号和目录，再考虑手动退出微信、重新打开并登录后重试。</p>
-      <a-button :disabled="busy || keyEnabled !== true || !databasePath.trim() || !account.trim()" @click="extractKey('database')">已登录，获取数据库密钥</a-button>
-      <a-button :disabled="busy || keyEnabled !== true || !databasePath.trim() || !account.trim()" @click="confirmRestart = true">重启后等待登录并扫描</a-button>
-      <a-modal v-model:visible="confirmRestart" title="重启微信并扫描登录阶段" ok-text="确认重启" @ok="extractKey('database', true)">
-        微信将关闭并重新打开。请在微信窗口登录目标账号，后端将在重启后最多扫描 60 秒。
-      </a-modal>
-      <a-alert v-if="keyError" type="error">{{ keyError }}</a-alert>
-      <a-alert v-if="keyProgress" type="info">{{ keyProgress }}</a-alert>
-      <ol v-if="keySteps.length">
-        <li v-for="step in keySteps" :key="step.stage">{{ step.message }}</li>
-      </ol>
-      <p>如果已有密钥，可直接填写。</p>
-      <p>保存后，后台监听会使用本机配置。已保存账号再次验证时可以留空密钥。</p>
-      <h3>3. 图片解密密钥（可选）</h3>
-      <p>在电脑版微信打开朋友圈，点开几张图片并等待加载完成，再点击下方按钮。</p>
-      <a-button :disabled="busy || keyEnabled !== true || !databasePath.trim() || !account.trim()" @click="extractKey('image')">已浏览图片，获取图片密钥</a-button>
-      <label>图片 XOR 密钥 <input v-model="imageXorKey" type="password" autocomplete="off" /></label>
-      <label>图片 AES 密钥 <input v-model="imageAesKey" type="password" autocomplete="off" /></label>
-      <p>已有密钥可手动填写。图片解密不在此步骤执行。</p>
-      <a-button :disabled="busy || !databasePath.trim() || !account.trim()" @click="probe(false, true)">验证并保存配置</a-button>
-    </template>
-    <p v-if="busy" role="status">正在处理，请留意本机弹窗或微信登录提示…</p>
-    <p v-if="error" class="message error" role="alert">{{ error }}</p>
-    <p v-if="notice" class="message ok" role="status">{{ notice }}</p>
-    <form @submit.prevent="probe()">
-      <label>群名 <input v-model="query" placeholder="输入群名以缩小范围" /></label>
-      <a-button type="primary" html-type="submit" :loading="busy">测试连接并搜索群聊</a-button>
-    </form>
-    <template v-if="groups.length">
-      <label>验证消息读取
-        <select v-model="selected">
-          <option value="">请选择群</option>
-          <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }} · {{ group.id }}</option>
-        </select>
-      </label>
-      <a-button :disabled="busy || !selected" @click="probe(true)">验证所选群</a-button>
-    </template>
-  </section>
+    </a-modal>
   </main>
 </template>
+
+<style scoped>
+.reader-setup { max-width: 1340px; }
+.recent-packet, .recent-card { margin-top: 7px; }
+.message-head + .recent-activity { margin-top: 7px; }
+.recent-activity.out { margin-inline: auto 6px; }
+.topbar .sub { margin-top: 8px; }
+.topbar > .arco-btn { margin-top: 16px; }
+.account-reminder { display: flex; align-items: center; gap: 10px; margin: 4px 0 24px; padding: 11px 14px; border: 1px solid #efe3c8; background: #fffaf0; border-radius: 8px; color: #8b6933; font-size: 12px; }
+.reminder-mark { display: grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; border: 1px solid #c4a472; border-radius: 50%; font-weight: 700; font-size: 10px; }
+.text-button { margin-left: auto; padding: 0; background: none; border: 0; color: #8b6933; font-size: 12px; white-space: nowrap; text-decoration: underline; text-underline-offset: 3px; }
+.usage-help p { color: var(--console-muted); font-size: 13px; }
+.setup-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 24px; align-items: start; }
+.setup-grid > .card { padding: 24px; border-radius: 10px; }
+.card-head { margin-bottom: 22px; }
+.card-head h2 { margin: 0; font-size: 15px; }
+.count { margin-left: 8px; padding: 1px 7px; border-radius: 5px; background: #f1f3f6; color: var(--console-muted); font-size: 11px; font-weight: 500; }
+.section-caption { color: #929bab; font-size: 11px; }
+.cache-caption { margin: -8px 0 18px; color: var(--console-muted); font-size: 12px; line-height: 1.6; }
+.cache-caption span { display: block; }
+.recent-check h3 { margin: 0; font-size: 13px; }
+.account-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
+.account-list li { border: 1px solid var(--console-border); border-radius: 8px; padding: 16px; }
+.account-list li.selected { border-color: #adc3f6; background: #fafbff; }
+.account-main { display: flex; align-items: center; gap: 12px; }
+.account-avatar { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px; background: #edf1f8; color: #70819d; font-size: 19px; flex-shrink: 0; overflow: hidden; }
+.account-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.account-identity { flex: 1; min-width: 0; }
+.account-identity strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
+.wechat-id { display: block; color: var(--console-muted); font-size: 11px; margin-top: 2px; overflow-wrap: anywhere; }
+.account-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.account-badges span { font-size: 10px; padding: 1px 6px; border-radius: 4px; }
+.login-tag { background: #edf5ef; color: #528368; }.selected-tag { background: #edf2ff; color: var(--console-accent); }
+.selection-check { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--console-accent); color: white; font-size: 12px; }
+.account-details { margin: 12px 0 0 56px; color: #8a93a1; font-size: 11px; }
+.account-details summary { cursor: pointer; width: fit-content; }
+.account-details dl { margin: 10px 0 0; }.account-details dt { color: var(--console-muted); }.account-details dd { margin: 3px 0 9px; overflow-wrap: anywhere; }
+.preparation-steps { display: flex; justify-content: space-between; list-style: none; padding: 12px 0 22px; margin: 0; border-bottom: 1px solid #edf0f4; gap: 8px; }
+.preparation-steps li { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #9ca5b3; }
+.preparation-steps li span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid #e2e7ef; border-radius: 50%; font-size: 10px; }
+.preparation-steps .active { color: var(--console-accent); }.preparation-steps .active span { border-color: #a3bbef; background: #f1f5ff; }
+.preparation-steps .done { color: #587c68; }.preparation-steps .done span { background: #edf6f0; border-color: #dbece1; }
+.readiness { padding: 30px 0 18px; }.readiness-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: #f1f3f7; color: #8391a7; margin-bottom: 18px; }
+.readiness.ready .readiness-icon { background: #eef5f0; color: #548769; }.readiness.partial .readiness-icon { background: #fff5df; color: #ac8035; }
+.readiness h2 { font-size: 20px; font-weight: 600; margin-bottom: 8px; }.readiness p { color: var(--console-muted); font-size: 12px; line-height: 1.8; margin: 0; }
+.readiness .elapsed { margin-top: 14px; color: var(--console-accent); }.readiness-actions { display: flex; align-items: center; gap: 12px; margin-top: 24px; flex-wrap: wrap; }
+.primary-link { display: inline-flex; gap: 20px; align-items: center; background: var(--console-accent); color: white; padding: 9px 16px; border-radius: 6px; font-size: 13px; font-weight: 500; }
+.primary-link:hover { background: #2650b8; text-decoration: none; }
+.prepare-note,.partial-notice { font-size: 12px; line-height: 1.7; color: var(--console-muted); }.partial-notice { padding: 12px; border-radius: 6px; background: #fff8ec; color: #946a2b; }.partial-notice p { margin: 4px 0; }
+.recent-check { border-top: 1px solid var(--console-border); margin-top: 16px; padding-top: 16px; }
+.recent-check summary { cursor: pointer; font-size: 12px; color: var(--console-muted); }.recent-check summary span { float: right; color: #8c97a7; font-size: 11px; }
+.message-list { list-style: none; margin: 16px 0 0; padding: 0; max-height: 380px; overflow: auto; }.message-list li { padding: 12px 0; }.message-list li + li { border-top: 1px solid #edf0f4; }
+.message-head { display: flex; justify-content: space-between; gap: 12px; font-size: 11px; flex-wrap: wrap; }.message-head time { color: #8a94a3; }.message-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin-top: 7px; }
+.setup-empty { text-align: center; padding: 34px 8px; }.setup-empty h3 { font-size: 14px; font-weight: 500; margin: 14px 0 8px; }.setup-empty p { font-size: 12px; color: var(--console-muted); }.empty-symbol { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: 12px; background: #f1f4f8; color: #9ca9ba; }
+.selection-hint { color: var(--console-muted); font-size: 12px; }.setup-footnote { margin: 6px 0 0; color: #8a94a4; font-size: 11px; }
+.loading-accounts p { color: var(--console-muted); font-size: 12px; }.skeleton-account { display: flex; align-items: center; gap: 14px; padding: 20px 10px; }.skeleton-account span { width: 44px; height: 44px; border-radius: 10px; background: #edf0f5; }.skeleton-account div { height: 30px; width: 55%; border-radius: 5px; background: #f1f3f7; }
+@media (max-width: 1100px) { .setup-grid { gap: 16px; }.setup-grid > .card { padding: 18px; }.section-caption { display: none; }.account-main { flex-wrap: wrap; }.account-details { margin-left: 0; } }
+@media (max-width: 880px) { .setup-grid { grid-template-columns: 1fr; }.topbar { flex-wrap: wrap; gap: 14px; }.account-main { flex-wrap: nowrap; } }
+</style>
