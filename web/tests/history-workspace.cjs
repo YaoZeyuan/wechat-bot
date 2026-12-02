@@ -23,8 +23,8 @@ const cache = {}
 const messageTypes = {}
 new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'messageTypes.ts'), 'utf8')))(messageTypes)
 new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'historyWorkspaceState.ts'), 'utf8')))(cache)
-const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, errorRequests, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
-const createSetup = new Function('require', 'exports', transpile(component.descriptor.scriptSetup.content) + expose)
+const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, errorRequests, conversations, moreMessages, moreConversations, ordered, timeline, timelineList, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
+const createSetup = new Function('require', 'exports', 'requestAnimationFrame', transpile(component.descriptor.scriptSetup.content) + expose)
 const createContext = new Function('require', 'exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'readerContext.ts'), 'utf8')))
 
 const accountA = { account: 'fixture-a', database_path: 'fixture/account-a', keys_available: true, nickname: 'Fixture A' }
@@ -36,20 +36,60 @@ const groups = [
 function message(id) { return { messageId: id, text: 'Synthetic fixture', kind: 'text', direction: 'in', timestampMs: 1, sender: { username: 'fixture' }, type_code: 1 } }
 function page(items, has_more = false, account_ref = 'fixture-account-reference') { return { items, has_more, account_ref } }
 
-function timelineFixture(scrollHeight = 1000, clientHeight = 400) {
-  let top = 0
-  const element = { scrollHeight, clientHeight, clientTop: 0, rowBottoms: [],
-    getBoundingClientRect: () => ({ top: 0 }),
-    querySelector(selector) {
-      const index = Number(selector.match(/data-message-index="(\d+)"/)?.[1])
-      return this.rowBottoms[index] == null ? null : { getBoundingClientRect: () => ({ bottom: this.rowBottoms[index] - top }) }
+function timelineFixture(app, defaultHeight = () => 100, clientHeight = 400) {
+  let scrollTop = 0
+  const sizes = new Map()
+  const scrolls = []
+  function rows() {
+    let nextTop = 0
+    return app.vm.ordered.value.map(({ messageId }, index) => {
+      const top = nextTop
+      nextTop += sizes.get(messageId) ?? defaultHeight(messageId)
+      return { messageId, index, top, bottom: nextTop }
+    })
+  }
+  const viewport = {
+    clientHeight,
+    clientTop: 0,
+    get scrollHeight() { return rows().at(-1)?.bottom ?? 0 },
+    get scrollTop() { return scrollTop },
+    set scrollTop(value) { scrollTop = Math.max(0, Math.min(value, this.scrollHeight - clientHeight)) },
+    getBoundingClientRect() { return { top: 0 } },
+    querySelectorAll(selector) {
+      assert.equal(selector, '[data-message-id]')
+      const overscan = 400
+      return rows()
+        .filter(row => row.bottom > scrollTop - overscan && row.top < scrollTop + clientHeight + overscan)
+        .map(row => ({
+          dataset: { messageId: row.messageId, messageIndex: String(row.index) },
+          getBoundingClientRect: () => ({ top: row.top - scrollTop, bottom: row.bottom - scrollTop }),
+        }))
     },
   }
-  Object.defineProperty(element, 'scrollTop', {
-    get: () => top,
-    set: value => { top = Math.max(0, Math.min(value, element.scrollHeight - element.clientHeight)) },
+  app.vm.timeline.value = vue.markRaw({
+    querySelector(selector) {
+      assert.equal(selector, '.arco-list-content.arco-list-virtual')
+      return viewport
+    },
   })
-  return vue.markRaw(element)
+  app.vm.timelineList.value = vue.markRaw({
+    scrollIntoView({ key, align }) {
+      scrolls.push({ key, align })
+      const row = rows().find(item => item.messageId === key)
+      assert.ok(row, `virtual list tried to scroll to unknown key ${key}`)
+      viewport.scrollTop = row.top
+    },
+  })
+  return {
+    viewport,
+    scrolls,
+    setHeight: (key, height) => sizes.set(key, height),
+    rowTop: index => rows()[index].top,
+    firstVisible() {
+      const row = rows().find(item => item.bottom > scrollTop && item.top < scrollTop + clientHeight)
+      return row && { messageId: row.messageId, offset: row.top - scrollTop }
+    },
+  }
 }
 
 function harness(options = {}) {
@@ -94,7 +134,7 @@ function harness(options = {}) {
     if (name === './messageTypes') return messageTypes
     if (['@arco-design/web-vue', './HistoryMessageBody.vue', './WorkspaceAvatar.vue', './WorkspaceExport.vue', './WorkspaceCsvExport.vue', './TroubleshootingLink.vue'].includes(name)) return {}
     throw new Error('Unexpected setup dependency: ' + name)
-  }, {}))
+  }, {}, setImmediate))
   return {
     vm, calls, route, router, ctx,
     close() { if (!closed) { onUnmount(); scope.stop(); closed = true } },
@@ -338,69 +378,67 @@ test('a different backend account reference clears messages instead of mixing re
 test('late images follow the latest messages after open or refresh, but stop when the user reads upward', async t => {
   const app = harness({ query: { session: 'group-a' } })
   t.after(() => app.close())
-  const timeline = timelineFixture()
-  app.vm.timeline.value = timeline
+  const timeline = timelineFixture(app, () => 1000)
+  const { viewport } = timeline
   await app.vm.initialize(); await settle()
-  assert.equal(timeline.scrollTop, 600)
-  timeline.scrollHeight = 1400
+  assert.equal(viewport.scrollTop, 600)
+  assert.deepEqual(timeline.scrolls, [{ key: 'group-a-1', align: 'bottom' }])
+  timeline.setHeight('group-a-1', 1400)
   await app.vm.onTimelineMediaLoad()
-  assert.equal(timeline.scrollTop, 1000, 'image layout growth should keep the latest message visible')
+  assert.equal(viewport.scrollTop, 1000, 'image layout growth should keep the latest message visible')
 
-  timeline.scrollHeight = 1800
+  timeline.setHeight('group-a-1', 1800)
   const pendingLoad = app.vm.onTimelineMediaLoad()
   app.vm.onTimelineWheel({ deltaY: -120 })
-  timeline.scrollTop = 700
+  viewport.scrollTop = 700
   app.vm.onTimelineScroll()
   await pendingLoad
-  assert.equal(timeline.scrollTop, 700, 'upward intent must beat a queued media-load adjustment')
-  timeline.scrollHeight = 2000
+  assert.equal(viewport.scrollTop, 700, 'upward intent must beat a queued media-load adjustment')
+  timeline.setHeight('group-a-1', 2000)
   await app.vm.onTimelineMediaLoad()
-  assert.equal(timeline.scrollTop, 700)
+  assert.equal(viewport.scrollTop, 700)
 
   await app.vm.openConversation(app.vm.selected.value); await settle()
-  assert.equal(timeline.scrollTop, 1600)
-  timeline.scrollHeight = 2300
+  assert.equal(viewport.scrollTop, 1600)
+  timeline.setHeight('group-a-1', 2300)
   await app.vm.onTimelineMediaLoad()
-  assert.equal(timeline.scrollTop, 1900, 'an explicit refresh should follow the latest messages again')
+  assert.equal(viewport.scrollTop, 1900, 'an explicit refresh should follow the latest messages again')
 })
 
 test('older-message paging and restored reading positions are not pulled to the bottom by image loads', async t => {
-  const timeline = timelineFixture()
   const app = harness({ query: { session: 'group-a' }, messages: (_id, offset) => {
     if (offset === 0) return page([message('m3'), message('m2')], true)
     return page([message('m1')])
   } })
-  const stopHeight = vue.watch(() => app.vm.messages.value.length, length => {
-    if (length === 3) timeline.scrollHeight = 1400
-  }, { flush: 'sync' })
-  t.after(stopHeight)
   t.after(() => app.close())
-  app.vm.timeline.value = timeline
+  const timeline = timelineFixture(app, id => id === 'm1' ? 400 : 500)
   await app.vm.initialize(); await settle()
-  app.vm.onTimelineWheel({ deltaY: -100 })
-  timeline.scrollTop = 100
-  app.vm.onTimelineScroll()
+  timeline.viewport.scrollTop = 100
+  const anchor = { messageId: 'm2', offset: -100 }
+  assert.deepEqual(timeline.firstVisible(), anchor)
   await app.vm.openConversation(app.vm.selected.value, true); await settle()
-  assert.equal(timeline.scrollTop, 500, 'prepending retains the previous reading position')
-  timeline.scrollHeight = 1600
+  assert.deepEqual(timeline.firstVisible(), anchor, 'prepending keeps the same visible message and offset')
+  assert.deepEqual(timeline.scrolls.at(-1), { key: 'm2', align: 'top' })
+  timeline.setHeight('m3', 700)
   await app.vm.onTimelineMediaLoad()
-  assert.equal(timeline.scrollTop, 500)
+  assert.deepEqual(timeline.firstVisible(), anchor)
   app.close()
 
   const restored = harness()
   t.after(() => restored.close())
-  const restoredTimeline = timelineFixture(1600)
-  restored.vm.timeline.value = restoredTimeline
+  // The new mount has a different estimate for the message before the anchor.
+  const restoredTimeline = timelineFixture(restored, id => id === 'm1' ? 650 : 500)
   await restored.vm.initialize(); await settle()
-  assert.equal(restoredTimeline.scrollTop, 500)
-  restoredTimeline.scrollHeight = 2000
+  assert.equal(restoredTimeline.viewport.scrollTop, 750)
+  assert.deepEqual(restoredTimeline.scrolls, [{ key: 'm2', align: 'top' }])
+  assert.deepEqual(restoredTimeline.firstVisible(), anchor)
+  restoredTimeline.setHeight('m3', 1100)
   await restored.vm.onTimelineMediaLoad()
-  assert.equal(restoredTimeline.scrollTop, 500, 'restored history stays at the retained position')
+  assert.deepEqual(restoredTimeline.firstVisible(), anchor, 'restored history stays on the same message after image growth')
 })
 
 test('200-row pages prefetch below 50 remaining rows and preserve scrolling during the request', async t => {
   const account = { ...accountA, account_ref: 'a'.repeat(24) }
-  const timeline = timelineFixture(10000)
   const rows = (newest, count) => Array.from({ length: count }, (_, index) => message(String(newest - index)))
   let resolveOlder
   const app = harness({ account, query: { session: 'group-a' }, messages: (_id, offset, query, limit) => {
@@ -415,29 +453,32 @@ test('200-row pages prefetch below 50 remaining rows and preserve scrolling duri
     return page(rows(50, 50))
   } })
   t.after(() => app.close())
-  app.vm.timeline.value = timeline
-  const stopHeight = vue.watch(() => app.vm.messages.value.length, length => {
-    timeline.scrollHeight = Math.max(10000, 10000 + (length - 200) * 50)
-    // Deliberately uneven row heights: the trigger is a count, never a fixed pixel margin.
-    timeline.rowBottoms = Array.from({ length }, (_, index) => 100 + index * 20 + (index >= 25 ? 300 : 0))
-  }, { flush: 'sync' })
-  t.after(stopHeight)
+  // Deliberately uneven rows, and only rows in the rendered window have DOM nodes.
+  const timeline = timelineFixture(app, id => 25 + Number(id) % 4 * 60)
+  const { viewport } = timeline
   await app.vm.initialize(); await settle()
   assert.equal(app.calls.messages.length, 1, 'opening must not prefetch')
-  timeline.scrollTop = timeline.rowBottoms[49]
+  viewport.scrollTop = timeline.rowTop(50)
   app.vm.onTimelineScroll()
+  await settle()
   assert.equal(app.calls.messages.length, 1, 'exactly 50 rows above the viewport does not prefetch')
-  timeline.scrollTop -= 2
+  viewport.scrollTop -= 2
   app.vm.onTimelineScroll()
+  await settle()
   assert.equal(app.calls.messages.length, 2)
   app.vm.onTimelineWheel({ deltaY: -100 })
-  timeline.scrollTop = 111
+  viewport.scrollTop = 111
   app.vm.onTimelineScroll()
+  await settle()
   assert.equal(app.calls.messages.length, 2, 'in-flight scrolling cannot duplicate the request')
+  const anchor = timeline.firstVisible()
+  assert.deepEqual(anchor, { messageId: '251', offset: -111 })
   resolveOlder({ ...page(rows(250, 200), true), next_cursor: 'older-51' })
   await settle()
-  assert.equal(timeline.scrollTop, 10111, 'anchor uses the final in-flight position plus the new page height')
+  assert.deepEqual(timeline.scrolls.at(-1), { key: anchor.messageId, align: 'top' })
+  assert.deepEqual(timeline.firstVisible(), anchor, 'anchor uses the final reading position before prepending')
   app.vm.onTimelineScroll()
+  await settle()
   assert.equal(app.calls.messages.length, 2, 'the programmatic anchor adjustment cannot prefetch again')
   await app.vm.openConversation(app.vm.selected.value, true); await settle()
   assert.equal(app.vm.messages.value.length, 450)
@@ -448,8 +489,6 @@ test('200-row pages prefetch below 50 remaining rows and preserve scrolling duri
 })
 
 test('an old prefetch response cannot append after switching conversations', async t => {
-  const timeline = timelineFixture()
-  timeline.rowBottoms = [100, 200]
   let resolveOlder
   const app = harness({ query: { session: 'group-a' }, messages: (id, offset) => {
     if (id === 'group-b') return page([message('group-b-only')])
@@ -457,7 +496,7 @@ test('an old prefetch response cannot append after switching conversations', asy
     return new Promise(resolve => { resolveOlder = resolve })
   } })
   t.after(() => app.close())
-  app.vm.timeline.value = timeline
+  timelineFixture(app)
   await app.vm.initialize(); await settle()
   app.vm.onTimelineWheel({ deltaY: -100 })
   assert.equal(app.calls.messages.length, 2)

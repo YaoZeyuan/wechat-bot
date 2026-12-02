@@ -1,5 +1,7 @@
 import type { Conversation, HistoryMessage, HistoryQuery } from './api'
 
+export type TimelinePosition = 'latest' | { messageId: string; offset: number }
+
 export interface HistoryWorkspaceSnapshot {
   accountKey: string
   query: string
@@ -22,7 +24,7 @@ export interface HistoryWorkspaceSnapshot {
   messageRequestId?: string
   retryMessagesAppend: boolean
   listScrollTop: number
-  timelineScrollTop: number
+  timelinePosition?: TimelinePosition
 }
 
 // Only the most recent account's workspace is retained, in memory for this tab.

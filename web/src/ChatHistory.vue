@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { List as ArcoList } from '@arco-design/web-vue'
 import { api, requestIdOf, type Conversation, type ConversationDetails, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
-import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot } from './historyWorkspaceState'
+import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot, type TimelinePosition } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
 import HistoryMessageBody from './HistoryMessageBody.vue'
 import { isSystemMessage as isNotice, withReaderDirection } from './messageTypes'
@@ -17,6 +18,7 @@ const route = useRoute()
 const router = useRouter()
 const CHAT_PAGE_SIZE = 200
 const PREFETCH_REMAINING_MESSAGES = 50
+const virtualTimeline = { height: '100%', itemKey: 'key', fixedSize: false, estimatedSize: 80, buffer: 24 }
 const activeAccount = ref<LocalReaderAccount | null>(null)
 const accountBusy = ref(true)
 const accountError = ref('')
@@ -30,6 +32,7 @@ const conversations = ref<Conversation[]>([])
 const selected = ref<Conversation>()
 const messages = ref<HistoryMessage[]>([])
 const timeline = ref<HTMLElement>()
+const timelineList = ref<{ scrollIntoView(options: { key: string; align: 'top' | 'bottom' }): void }>()
 const conversationList = ref<HTMLElement>()
 const chatPanel = ref<HTMLElement>()
 const moreConversations = ref(false)
@@ -43,6 +46,13 @@ const errorRequests = ref<Partial<Record<'account' | 'list' | 'message' | 'robot
 const messageWarnings = ref<string[]>([])
 const restoredHistory = ref(false)
 const ordered = computed(() => [...messages.value].reverse().map(message => withReaderDirection(message, activeAccount.value)))
+const timelineItems = computed(() => {
+  const items = ordered.value.map<{ key: string; message: HistoryMessage | null; index: number }>(
+    (message, index) => ({ key: message.messageId, message, index }),
+  )
+  if (items.length && moreMessages.value) items.unshift({ key: '#older', message: null, index: -1 })
+  return items
+})
 const isFiltered = computed(() => !!route.query.q || kind.value !== 'all')
 let disposed = false
 let ready = false
@@ -59,6 +69,8 @@ let messageAccountRef = ''
 let retryMessagesAppend = false
 let followLatest = false
 let lastTimelineTop = 0
+let positioningTimeline = false
+let timelineSizeObserver: ResizeObserver | undefined
 const accountReference = computed(() => activeAccount.value?.account_ref || '')
 const filterMember = ref('')
 const filterStart = ref('')
@@ -110,36 +122,118 @@ function resetMessageFilter() {
   if (selected.value) void openConversation(selected.value)
 }
 
-function atLatest() {
-  const element = timeline.value
+function timelineViewport() {
+  return timeline.value?.querySelector<HTMLElement>('.arco-list-content.arco-list-virtual') ?? undefined
+}
+
+function atLatest(element = timelineViewport()) {
   return !!element && element.scrollHeight - element.clientHeight - element.scrollTop <= 2
 }
 
-function setTimelineTop(top: number) {
-  if (!timeline.value) return
-  timeline.value.scrollTop = top
-  // Record the clamped position so our own scroll event is not mistaken for
-  // the user scrolling upward after the next image changes the content height.
-  lastTimelineTop = timeline.value.scrollTop
+function setTimelineTop(element: HTMLElement, top: number) {
+  element.scrollTop = top
+  lastTimelineTop = element.scrollTop
+}
+
+watch(timelineList, () => {
+  timelineSizeObserver?.disconnect()
+  const element = timelineViewport()
+  const content = element?.firstElementChild
+  if (!element || !content) return
+  // The virtual spacer can grow after Arco settles its scroll range or measures media.
+  timelineSizeObserver = new ResizeObserver(() => {
+    if (followLatest && !positioningTimeline && element === timelineViewport()) {
+      setTimelineTop(element, element.scrollHeight)
+    }
+  })
+  timelineSizeObserver.observe(content, { box: 'border-box' })
+}, { flush: 'post' })
+
+function firstVisibleMessage(element: HTMLElement) {
+  const top = element.getBoundingClientRect().top + element.clientTop
+  for (const row of element.querySelectorAll<HTMLElement>('[data-message-id]')) {
+    const rect = row.getBoundingClientRect()
+    if (rect.bottom > top && rect.top < top + element.clientHeight && row.dataset.messageId) {
+      return { messageId: row.dataset.messageId, index: Number(row.dataset.messageIndex), offset: rect.top - top }
+    }
+  }
+}
+
+async function restoreTimelinePosition(position: TimelinePosition, version: number) {
+  const element = timelineViewport()
+  const key = position === 'latest' ? ordered.value.at(-1)?.messageId : position.messageId
+  if (!element || !key) return
+  const isCurrent = () => !disposed && version === messageVersion && element === timelineViewport()
+  const nextFrame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+  element.tabIndex = 0
+  positioningTimeline = true
+  try {
+    const seek = async () => {
+      timelineList.value?.scrollIntoView({ key, align: position === 'latest' ? 'bottom' : 'top' })
+      await nextTick()
+      await nextFrame()
+    }
+    // Arco may clamp the first seek against the old spacer before the new scroll extent is applied.
+    await seek()
+    if (!isCurrent()) return
+    if (position === 'latest') {
+      setTimelineTop(element, element.scrollHeight)
+      return
+    }
+    const anchorOffset = () => {
+      const row = [...element.querySelectorAll<HTMLElement>('[data-message-id]')].find(item => item.dataset.messageId === key)
+      if (!row) return
+      const offset = row.getBoundingClientRect().top - element.getBoundingClientRect().top - element.clientTop
+      if (Math.abs(offset) <= element.clientHeight + Math.abs(position.offset)) return offset
+    }
+    const isAligned = () => {
+      const visible = firstVisibleMessage(element)
+      return visible?.messageId === key && Math.abs(visible.offset - position.offset) <= 2
+    }
+    for (let attempt = 0; attempt < 4 && isCurrent(); attempt++) {
+      const offset = anchorOffset()
+      if (offset === undefined) await seek()
+      else setTimelineTop(element, element.scrollTop + offset - position.offset)
+      await nextFrame()
+      if (!isCurrent()) return
+      if (isAligned()) {
+        await nextFrame()
+        if (!isCurrent() || isAligned()) return
+      }
+    }
+  } finally {
+    if (version === messageVersion) positioningTimeline = false
+  }
 }
 
 function onTimelineScroll() {
-  if (!timeline.value) return
-  const top = timeline.value.scrollTop
+  const element = timelineViewport()
+  if (!element) return
+  const top = element.scrollTop
   const upward = top < lastTimelineTop - 1
+  if (positioningTimeline) { lastTimelineTop = top; return }
   if (upward) followLatest = false
-  else if (top > lastTimelineTop + 1 && atLatest()) followLatest = true
+  else if (top > lastTimelineTop + 1 && atLatest(element)) followLatest = true
   lastTimelineTop = top
-  if (upward) prefetchOlderMessages()
+  if (upward) {
+    const version = messageVersion
+    // Wait for Arco's range and spacer correction before counting the visible rows.
+    requestAnimationFrame(() => {
+      if (version === messageVersion && element.scrollTop <= top + 1) prefetchOlderMessages()
+    })
+  }
+}
+
+function keepTimelineRange(event: Event) {
+  // The keyed seek sets the window. Keep Arco from shifting it again for our pixel correction.
+  if (positioningTimeline && event.target === timelineViewport()) event.stopPropagation()
 }
 
 function prefetchOlderMessages() {
-  const element = timeline.value
-  if (!element || !selected.value || disposed || messagesBusy.value || messageError.value || !moreMessages.value || !canRead.value) return
-  // The 50th row, regardless of message height or intervening date separators.
-  const threshold = element.querySelector<HTMLElement>(`[data-message-index="${PREFETCH_REMAINING_MESSAGES - 1}"]`)
-  if (!threshold && !element.querySelector('[data-message-index="0"]')) return
-  if (!threshold || threshold.getBoundingClientRect().bottom > element.getBoundingClientRect().top + element.clientTop) {
+  const element = timelineViewport()
+  if (!element || !selected.value || disposed || positioningTimeline || messagesBusy.value || messageError.value || !moreMessages.value || !canRead.value) return
+  const first = firstVisibleMessage(element)
+  if (first && first.index < PREFETCH_REMAINING_MESSAGES) {
     void openConversation(selected.value, true)
   }
 }
@@ -162,8 +256,9 @@ function onTimelineTouchMove() { followLatest = false }
 async function onTimelineMediaLoad() {
   const version = messageVersion
   await nextTick()
-  if (disposed || version !== messageVersion || !followLatest || !timeline.value) return
-  setTimelineTop(timeline.value.scrollHeight)
+  const element = timelineViewport()
+  if (!element || disposed || version !== messageVersion || !followLatest || positioningTimeline) return
+  setTimelineTop(element, element.scrollHeight)
 }
 
 function routeState() {
@@ -296,6 +391,7 @@ async function openConversation(conversation: Conversation, append = false) {
   messagesBusy.value = true
   messageError.value = ''
   retryMessagesAppend = append
+  positioningTimeline = false
   // Older-message paging and restored history retain the reading position.
   // Only a fresh open/refresh follows images that finish loading afterward.
   followLatest = false
@@ -324,9 +420,9 @@ async function openConversation(conversation: Conversation, append = false) {
       return
     }
     messageAccountRef = result.account_ref
-    // Preserve any scrolling performed while an automatic page request was in flight.
-    const previousHeight = timeline.value?.scrollHeight ?? 0
-    const previousTop = timeline.value?.scrollTop ?? 0
+    // Capture the current visible message after the request, including any in-flight scrolling.
+    const element = timelineViewport()
+    const anchor = append && element ? firstVisibleMessage(element) : undefined
     messageWarnings.value = [...new Set([...messageWarnings.value, ...(result.warnings ?? [])])]
     const seen = new Set(messages.value.map(message => message.messageId))
     messages.value.push(...result.items.filter(message => !seen.has(message.messageId)))
@@ -334,9 +430,9 @@ async function openConversation(conversation: Conversation, append = false) {
     messageCursor = result.next_cursor
     moreMessages.value = result.has_more
     await nextTick()
-    if (!disposed && version === messageVersion && timeline.value) {
+    if (!disposed && version === messageVersion) {
       followLatest = !append
-      setTimelineTop(append ? previousTop + timeline.value.scrollHeight - previousHeight : timeline.value.scrollHeight)
+      if (anchor || !append) await restoreTimelinePosition(anchor || 'latest', version)
     }
   } catch (error) {
     if (!disposed && version === messageVersion) {
@@ -363,6 +459,7 @@ async function syncRoute() {
   if (listChanged) void loadConversations()
   if (state.session === selected.value?.id) return
   messageVersion++
+  positioningTimeline = false
   messagesBusy.value = false
   messages.value = []
   messageWarnings.value = []
@@ -572,7 +669,10 @@ async function restoreWorkspace(snapshot: HistoryWorkspaceSnapshot) {
   await nextTick()
   if (disposed) return
   if (conversationList.value) conversationList.value.scrollTop = snapshot.listScrollTop
-  if (timeline.value && selected.value) setTimelineTop(snapshot.timelineScrollTop)
+  if (selected.value && snapshot.timelinePosition) {
+    followLatest = snapshot.timelinePosition === 'latest'
+    await restoreTimelinePosition(snapshot.timelinePosition, messageVersion)
+  }
 }
 
 async function initialize() {
@@ -635,7 +735,9 @@ async function initialize() {
 
 onMounted(initialize)
 onBeforeUnmount(() => {
+  timelineSizeObserver?.disconnect()
   if (ready && accountKey && canRead.value) {
+    const element = timelineViewport()
     saveHistoryWorkspace({
       accountKey, query: appliedQuery, kind: kind.value,
       conversations: conversations.value.slice(), conversationOffset, moreConversations: moreConversations.value,
@@ -646,7 +748,7 @@ onBeforeUnmount(() => {
       messageError: messageError.value, retryMessagesAppend, listScrollTop: conversationList.value?.scrollTop ?? 0,
       listRequestId: listError.value ? errorRequests.value.list : undefined,
       messageRequestId: messageError.value ? errorRequests.value.message : undefined,
-      timelineScrollTop: timeline.value?.scrollTop ?? 0,
+      timelinePosition: element && (atLatest(element) ? 'latest' : firstVisibleMessage(element)),
     })
   }
   disposed = true
@@ -795,12 +897,10 @@ onBeforeUnmount(() => {
             <a-alert v-for="warning in messageWarnings" :key="warning" type="warning">{{ warning }}</a-alert>
           </div>
 
-          <div ref="timeline" class="timeline" :aria-busy="messagesBusy" tabindex="0"
-            @scroll.passive="onTimelineScroll" @wheel.passive="onTimelineWheel"
+          <div ref="timeline" class="timeline" :aria-busy="messagesBusy" role="region" aria-label="聊天消息"
+            @scroll.capture="keepTimelineRange" @wheel.passive="onTimelineWheel"
             @keydown="onTimelineKey" @touchmove.passive="onTimelineTouchMove"
             @load.capture="onTimelineMediaLoad" @error.capture="onTimelineMediaLoad">
-            <a-button v-if="moreMessages" class="older" :loading="messagesBusy"
-              @click="openConversation(selected, true)">加载更早消息</a-button>
             <div v-if="messagesBusy && !messages.length" class="message-placeholder" role="status">
               <span class="loading-ring" aria-hidden="true"></span><p>正在读取消息…</p>
             </div>
@@ -809,30 +909,41 @@ onBeforeUnmount(() => {
               <h3>{{ appliedFilterLabel ? '没有符合筛选条件的消息' : '此会话暂无本地消息' }}</h3>
               <a-button v-if="appliedFilterLabel" size="small" @click="resetMessageFilter">清除条件</a-button>
             </div>
-            <template v-for="(message, index) in ordered" :key="message.messageId">
-              <div v-if="startsDay(index)" class="day-marker"><time>{{ new Date(message.timestampMs).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }) }}</time></div>
-              <article class="message-row" :data-message-index="index" :class="{ outgoing: message.direction === 'out', notice: isNotice(message) }">
-                <template v-if="isNotice(message)">
-                  <small class="notice-label">系统消息 <time v-if="message.timestampMs" :title="date(message.timestampMs)">· {{ clockFormat.format(message.timestampMs) }}</time></small>
-                  <HistoryMessageBody :message="message" />
-                </template>
-                <template v-else>
-                  <button v-if="message.sender.username" class="sender-avatar" type="button"
-                    :aria-label="'查看' + messageAuthor(message) + '的详情'" @click="openSender(message)">
-                    <WorkspaceAvatar :class="avatarTone(message.sender.username)" :name="messageAuthor(message)" :url="senderAvatar(message)" />
-                  </button>
-                  <WorkspaceAvatar v-else :class="avatarTone(messageAuthor(message))" :name="messageAuthor(message)" :url="senderAvatar(message)" />
-                  <div class="message-content">
-                    <small class="message-heading">
-                      <button v-if="message.sender.username" class="sender-identity" type="button" @click="openSender(message)">{{ messageAuthor(message) }}</button>
-                      <span v-else>{{ messageAuthor(message) }}</span>
-                      <time v-if="message.timestampMs" :title="date(message.timestampMs)">{{ clockFormat.format(message.timestampMs) }}</time>
-                    </small>
-                    <HistoryMessageBody :message="message" />
-                  </div>
-                </template>
-              </article>
-            </template>
+            <ArcoList v-else-if="messages.length" :key="selected.id" ref="timelineList" class="timeline-list"
+              :data="timelineItems" :bordered="false" :split="false"
+              :scrollbar="false" :virtual-list-props="virtualTimeline" @scroll="onTimelineScroll">
+              <template #item="{ item: { message, index } }">
+                <div class="timeline-item">
+                  <a-button v-if="!message" class="older" :loading="messagesBusy"
+                    @click="openConversation(selected, true)">加载更早消息</a-button>
+                  <template v-else>
+                    <div v-if="startsDay(index)" class="day-marker"><time>{{ new Date(message.timestampMs).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }) }}</time></div>
+                    <article class="message-row" :data-message-id="message.messageId" :data-message-index="index"
+                      :class="{ outgoing: message.direction === 'out', notice: isNotice(message) }">
+                      <template v-if="isNotice(message)">
+                        <small class="notice-label">系统消息 <time v-if="message.timestampMs" :title="date(message.timestampMs)">· {{ clockFormat.format(message.timestampMs) }}</time></small>
+                        <HistoryMessageBody :message="message" />
+                      </template>
+                      <template v-else>
+                        <button v-if="message.sender.username" class="sender-avatar" type="button"
+                          :aria-label="'查看' + messageAuthor(message) + '的详情'" @click="openSender(message)">
+                          <WorkspaceAvatar :class="avatarTone(message.sender.username)" :name="messageAuthor(message)" :url="senderAvatar(message)" />
+                        </button>
+                        <WorkspaceAvatar v-else :class="avatarTone(messageAuthor(message))" :name="messageAuthor(message)" :url="senderAvatar(message)" />
+                        <div class="message-content">
+                          <small class="message-heading">
+                            <button v-if="message.sender.username" class="sender-identity" type="button" @click="openSender(message)">{{ messageAuthor(message) }}</button>
+                            <span v-else>{{ messageAuthor(message) }}</span>
+                            <time v-if="message.timestampMs" :title="date(message.timestampMs)">{{ clockFormat.format(message.timestampMs) }}</time>
+                          </small>
+                          <HistoryMessageBody :message="message" />
+                        </div>
+                      </template>
+                    </article>
+                  </template>
+                </div>
+              </template>
+            </ArcoList>
           </div>
           <footer class="chat-footer">
             <span>已加载 {{ messages.length }} 条消息</span>
@@ -995,7 +1106,12 @@ onBeforeUnmount(() => {
 .chat-notices { flex: none; max-height: 28%; overflow: auto; }
 .chat-notices:empty { display: none; }
 .chat-notices :deep(.arco-alert) { font-size: 12px; border-radius: 0; overflow-wrap: anywhere; }
-.timeline { flex: 1; min-height: 0; padding: 18px clamp(16px, 3vw, 48px); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #becbc0 transparent; }
+.timeline { flex: 1; min-height: 0; padding-top: 18px; overflow: hidden; }
+.timeline-list, .timeline-list :deep(.arco-list-spin), .timeline-list :deep(.arco-list), .timeline-list :deep(.arco-list-content-wrapper) { height: 100%; }
+.timeline-list :deep(.arco-list-content.arco-list-virtual) {
+  overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #becbc0 transparent;
+}
+.timeline-item { display: flow-root; padding-inline: clamp(16px, 3vw, 48px); }
 .older { display: block; margin: 0 auto 14px; font-size: 12px; }
 .day-marker { display: flex; justify-content: center; margin: 4px auto 18px; font-size: 12px; color: #617469; }
 .day-marker time { padding: 2px 11px; background: #e6ece5; border-radius: 12px; }
@@ -1072,7 +1188,8 @@ onBeforeUnmount(() => {
   .chat-actions { gap: 1px; }
   .tool-button { min-width: 36px; min-height: 38px; padding-inline: 7px; }
   .message-filters { padding: 10px 12px; }
-  .timeline { padding: 14px 12px; }
+  .timeline { padding-top: 14px; }
+  .timeline-item { padding-inline: 12px; }
   .chat-footer { padding-inline: 12px; }
   .message-row { gap: 7px; --avatar-size: 32px; }
   .message-content { max-width: calc(100% - 42px); }
