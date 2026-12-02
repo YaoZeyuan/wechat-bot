@@ -6,7 +6,7 @@ import senderScreenshot from '../../screenshots/sender-history.jpg'
 
 const guides = [
   { kind: 'archive', title: '导出聊天与名单', description: '把聊天保存成离线网页，将联系人和群成员整理为 CSV。', page: '/workspace-exports.html' },
-  { kind: 'agent', title: '开发第一个 Agent', description: '从工具发现到引用原文，用同一个群走通第一次 MCP 查询。', page: '/agent-tools.html' },
+  { kind: 'agent', title: '开发第一个 Agent', description: '用测试群走通第一次 MCP 查询，从工具发现到引用原文。', page: '/agent-tools.html' },
   { kind: 'trace', title: '追踪一次失败', description: '群里没收到报告？从触发消息查到模型调用和手机投递。', page: '/troubleshooting.html' },
 ]
 </script>
