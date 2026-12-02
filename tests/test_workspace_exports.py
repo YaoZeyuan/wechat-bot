@@ -8,6 +8,7 @@ import unittest
 from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
+from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,10 +17,10 @@ from urllib.parse import unquote, urlencode
 from uuid import uuid4
 
 from fastapi import APIRouter, FastAPI
-from server.chat_transcript import BEIJING
+from server.chat_transcript import BEIJING, transcript_message_lines
 from server.workspace_exports import ChatExportRequest, _roster_filename, export_range, mount_workspace_exports
 
-from tests.workspace_53_fixture import ACCOUNT, SESSION, create_app, seed_workspace
+from tests.workspace_53_fixture import ACCOUNT, CHAT_HASH, SESSION, STAMP, create_app, seed_workspace
 
 
 async def asgi_request(app, method, path, *, payload=None, params=None):
@@ -65,20 +66,130 @@ class WorkspaceExportTests(unittest.TestCase):
         self.app = FastAPI()
         self.app.include_router(router)
 
-    def run_export(self, format):
+    def submit_export(self, format, **overrides):
         body = {"account_ref": ACCOUNT, "session_id": SESSION, "format": format, "range": "custom",
-                "start": "2025-03-28", "end": "2025-03-28"}
+                "start": "2025-03-28", "end": "2025-03-28", **overrides}
         response = request(self.app, "POST", "/api/reader/exports/chat", payload=body)
         self.assertEqual(response.status_code, 202, response.text)
-        endpoint = "/api/reader/exports/chat/" + response.json()["id"]
-        deadline = monotonic() + 4
+        return response.json()
+
+    def wait_for_export(self, endpoint):
+        deadline = monotonic() + 8
         while monotonic() < deadline:
-            job = request(self.app, "GET", endpoint, params={"account_ref": ACCOUNT}).json()
+            response = request(self.app, "GET", endpoint, params={"account_ref": ACCOUNT})
+            self.assertEqual(response.status_code, 200, response.text)
+            job = response.json()
             if job["status"] in {"completed", "failed"}:
-                self.assertEqual(job["status"], "completed", job)
-                return endpoint, job
+                return job
             sleep(0.01)
         self.fail("导出任务未完成")
+
+    def run_export(self, format, **overrides):
+        endpoint = "/api/reader/exports/chat/" + self.submit_export(format, **overrides)["id"]
+        job = self.wait_for_export(endpoint)
+        self.assertEqual(job["status"], "completed", job)
+        return endpoint, job
+
+    def test_list_recovers_running_queued_and_finished_exports_for_the_current_account(self):
+        endpoint = "/api/reader/exports/chat"
+        account = {"account_ref": ACCOUNT}
+        failing_session = "fixture-failed@chatroom"
+        entered, release = Event(), Event()
+        stream = self.source.iter_messages_in_range
+
+        def controlled_stream(session, **options):
+            if session == failing_session:
+                raise RuntimeError("合成导出失败")
+            entered.set()
+            if not release.wait(10):
+                raise TimeoutError("等待恢复导出测试失败")
+            yield from stream(session, **options)
+
+        def jobs():
+            response = request(self.app, "GET", endpoint, params=account)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.headers["cache-control"], "no-store")
+            return response.json()
+
+        with patch.object(self.source, "iter_messages_in_range", side_effect=controlled_stream):
+            first = self.submit_export("txt")
+            first_endpoint = f'{endpoint}/{first["id"]}'
+            second_endpoint = None
+            try:
+                self.assertTrue(entered.wait(5), "第一个任务未进入读取阶段")
+                second = self.submit_export("txt", session_id=failing_session)
+                second_endpoint = f'{endpoint}/{second["id"]}'
+                queued, running = jobs()
+                self.assertEqual([queued["id"], running["id"]], [second["id"], first["id"]])
+                self.assertEqual((queued["status"], running["status"]), ("queued", "running"))
+                self.assertEqual((running["count"], running["total_count"]), (0, None))
+                self.assertEqual(running["session_id"], SESSION)
+                self.assertEqual(running["session_name"], "合成群聊")
+                self.assertIn("2025-03-28", running["scope"])
+                self.assertIsNotNone(datetime.fromisoformat(running["created_at"]).tzinfo)
+            finally:
+                release.set()
+                self.wait_for_export(first_endpoint)
+                if second_endpoint:
+                    self.wait_for_export(second_endpoint)
+
+        failed, completed = jobs()
+        self.assertEqual((failed["status"], failed["error"]), ("failed", "合成导出失败"))
+        self.assertEqual((completed["status"], completed["count"], completed["total_count"]), ("completed", 6, 6))
+        recovered = request(self.app, "GET", f'{endpoint}/{completed["id"]}/txt', params=account)
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertIn("合成群聊", recovered.text)
+
+        self.ref = "0" * 24
+        self.assertEqual(request(self.app, "GET", endpoint, params=account).status_code, 409)
+        other_account = request(self.app, "GET", endpoint, params={"account_ref": self.ref})
+        self.assertEqual(other_account.status_code, 200, other_account.text)
+        self.assertEqual(other_account.json(), [])
+
+    def test_txt_reports_partial_progress_with_large_sqlite_read_batch(self):
+        with closing(sqlite3.connect(self.source.root / "message" / "message_0.db")) as db:
+            db.executemany(f"INSERT INTO Msg_{CHAT_HASH} VALUES (?,?,?,?,?,1)", [
+                (STAMP, index, index, 1, "进度测试消息") for index in range(7, 1006)
+            ])
+            db.commit()
+
+        entered, release = Event(), Event()
+        formatted = 0
+
+        def pause_formatting(row):
+            nonlocal formatted
+            formatted += 1
+            if formatted == 1001:
+                entered.set()
+                if not release.wait(10):
+                    raise TimeoutError("等待恢复导出测试失败")
+            return transcript_message_lines(row)
+
+        with (
+            patch.object(self.source, "iter_messages_in_range", wraps=self.source.iter_messages_in_range) as stream,
+            patch("server.workspace_exports.transcript_message_lines", side_effect=pause_formatting),
+        ):
+            submitted = self.submit_export("txt")
+            endpoint = f'/api/reader/exports/chat/{submitted["id"]}'
+            try:
+                self.assertTrue(entered.wait(5), "任务未进入部分写入阶段")
+                response = request(self.app, "GET", endpoint, params={"account_ref": ACCOUNT})
+                self.assertEqual(response.status_code, 200, response.text)
+                progress = response.json()
+                self.assertEqual(progress["status"], "running")
+                self.assertEqual(progress["total_count"], 1005)
+                self.assertGreater(progress["count"], 0)
+                self.assertLess(progress["count"], progress["total_count"])
+                self.assertEqual(stream.call_args.kwargs["batch_size"], 100_000)
+            finally:
+                release.set()
+                completed = self.wait_for_export(endpoint)
+
+        self.assertEqual((completed["status"], completed["count"], completed["total_count"]), ("completed", 1005, 1005))
+
+    def test_empty_date_range_completes_with_a_known_zero_total(self):
+        _, job = self.run_export("txt", start="2025-03-27", end="2025-03-27")
+        self.assertEqual((job["count"], job["total_count"]), (0, 0))
 
     def test_txt_and_movable_html_export_share_order_and_resolve_same_second_files(self):
         import re

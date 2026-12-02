@@ -13,7 +13,7 @@ from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .business_logs import BEIJING, execute_business_sql
+from .business_logs import BEIJING, execute_business_sql, iter_sql_rows
 from .ciphertalk import SourceError
 from .database_keys import DatabaseKeys
 from .wechat_media_urls import wechat_avatar_url, wechat_cover_url, wechat_music_cover_url
@@ -606,15 +606,19 @@ class SqlCipherReader:
                                    group_id=session_id if session_id.endswith("@chatroom") else None)
         return items
 
-    def iter_messages_in_range(self, session_id: str, *, start_seconds=None, end_seconds=None, batch_size=250):
-        """Stream events oldest first from read transactions opened at the start."""
+    def iter_messages_in_range(self, session_id: str, *, start_seconds=None, end_seconds=None, batch_size=250,
+                               on_total=None):
+        """Stream oldest first and optionally report the total from the same read snapshots."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         group_id = session_id if session_id.endswith("@chatroom") else None
+        # Sender enrichment needs decoded messages, which are larger than the SQLite rows.
+        sender_batch_size = min(batch_size, 1000)
         with closing(self.iter_messages(
             session_id, time_range=(start_seconds, end_seconds), oldest_first=True,
+            read_batch_size=batch_size, on_total=on_total,
         )) as rows:
-            while batch := list(islice(rows, batch_size)):
+            while batch := list(islice(rows, sender_batch_size)):
                 self.populate_sender_names(batch, group_id=group_id)
                 yield from batch
 
@@ -623,19 +627,21 @@ class SqlCipherReader:
             return {"items": list(islice(rows, offset, offset + limit))}
 
     def iter_messages(self, session_id: str, *, limit=-1, time_range=None, member_id=None,
-                      before=None, oldest_first=False, include_position=False):
+                      before=None, oldest_first=False, include_position=False, read_batch_size=None, on_total=None):
         table = "Msg_" + hashlib.md5(session_id.encode(), usedforsecurity=False).hexdigest()
         shards = sorted((self.root / "message").glob("message_*.db"))
         shards = [path for path in shards if re.fullmatch(r"message_\d+\.db", path.name)]
         if not shards:
             raise SourceError("未找到微信消息分库")
-        def tagged_rows(cursor, shard):
-            for row in cursor:
+        def tagged_rows(cursor, shard, batch_size):
+            rows = cursor if batch_size is None else iter_sql_rows(cursor, batch_size)
+            for row in rows:
                 yield row, shard
 
         with ExitStack() as stack:
-            streams = []
+            queries = []
             lookup_dbs = []
+            total = 0
             direction = "ASC" if oldest_first else "DESC"
             clauses, parameters = [], []
             if time_range is not None:
@@ -648,7 +654,7 @@ class SqlCipherReader:
                     parameters.append(end)
             for path in shards:
                 db = stack.enter_context(self.open(path))
-                if oldest_first:
+                if oldest_first or on_total is not None:
                     db.execute("BEGIN")
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                     continue
@@ -678,15 +684,30 @@ class SqlCipherReader:
                     content = "CASE WHEN length(m.message_content) > 0 THEN m.message_content ELSE m.compress_content END"
                 if "server_id" in columns:
                     lookup_dbs.append((db, content, sender, join))
-                cursor = execute_business_sql(db, f"""
+                if on_total is not None:
+                    count = execute_business_sql(
+                        db, f'SELECT COUNT(*) AS count FROM "{table}" AS m {where}', bindings,
+                    ).fetchone()[0]
+                    total += min(count, limit) if limit >= 0 else count
+                sql = f"""
                     SELECT m.local_id, {sequence} AS sort_seq, m.create_time, m.local_type,
                            {content} AS message_content, {sender} AS user_name, {source_column} AS message_source
                     FROM "{table}" AS m {join}
                     {where}
                     ORDER BY {by_time}{sequence} {direction}, m.local_id {direction} LIMIT ?
-                """, (*bindings, limit),
-                    record_columns=("local_id", "sort_seq", "create_time", "local_type", "user_name"))
-                streams.append(tagged_rows(cursor, path.stem))
+                """
+                queries.append((db, sql, (*bindings, limit), path.stem))
+
+            if on_total is not None:
+                on_total(total)
+            # The merge keeps one buffer per shard alive. Share the requested read size across them.
+            shard_batch_size = None if read_batch_size is None else max(1, read_batch_size // max(1, len(queries)))
+            streams = []
+            for db, sql, bindings, shard in queries:
+                cursor = execute_business_sql(
+                    db, sql, bindings, record_columns=("local_id", "sort_seq", "create_time", "local_type", "user_name"),
+                )
+                streams.append(tagged_rows(cursor, shard, shard_batch_size))
 
             def position(pair):
                 row, shard = pair

@@ -150,6 +150,29 @@ class HistoryWorkbenchTests(unittest.TestCase):
         exported = self.source.iter_messages_in_range(GROUP, start_seconds=STAMP, batch_size=1)
         self.assertEqual([row["text"] for row in exported], ["先", "旧成员", "跨分库", "次日"])
 
+    def test_export_total_and_rows_share_the_same_shard_snapshots(self):
+        paths = sorted((self.source.root / "message").glob("message_*.db"))
+        for path in paths:
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("PRAGMA journal_mode=WAL").fetchone()
+
+        totals = []
+
+        def insert_after_total(total):
+            totals.append(total)
+            for path in paths:
+                with closing(sqlite3.connect(path)) as db, db:
+                    db.execute(f'INSERT INTO "{TABLE}" VALUES (8, 8, ?, 1, 1, ?)', (STAMP, "晚到"))
+
+        bounds = {"start_seconds": STAMP, "end_seconds": STAMP + 1, "batch_size": 100_000}
+        with closing(self.source.iter_messages_in_range(GROUP, **bounds, on_total=insert_after_total)) as exported:
+            self.assertEqual(next(exported)["text"], "先")
+            self.assertEqual(totals, [3])
+            self.assertEqual([row["text"] for row in exported], ["旧成员", "跨分库"])
+        self.assertEqual(len(list(self.source.iter_messages_in_range(GROUP, **bounds))), 5)
+        self.assertEqual(list(self.source.iter_messages_in_range("empty@chatroom", **bounds, on_total=totals.append)), [])
+        self.assertEqual(totals, [3, 0])
+
     def test_mcp_discovery_pagination_and_peer_validation(self):
         app = FastAPI()
 

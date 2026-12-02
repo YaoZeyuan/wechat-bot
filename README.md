@@ -1,5 +1,7 @@
 # wechat-bot
 
+**项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot-hazel.vercel.app/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
+
 > [!CAUTION]
 > **一定会被封号！**
 >
@@ -23,13 +25,11 @@
 
 面向个人用户的本地微信机器人。Windows 端使用 SQLCipher 只读访问已配置的微信数据库，Android 端通过 USB 执行发送，Web 控制台管理初始化、群监听、插件和发送任务。
 
-**项目文档**涵盖从零启动、基座关键链路、Agent 接口、配置与日志追踪。文档可独立阅读，工作台与业务数据都运行在使用者的电脑上。[快速入门](docs/pages/getting-started.md) · [基座关键链路](docs/pages/platform-flows.md) · [Agent 接入](docs/pages/agent-tools.md) · [运行日志](docs/pages/runtime-observability.md) · [排障指南](docs/pages/troubleshooting.md)
-
-在仓库根目录运行以下命令，即可通过工作台顶栏「项目文档」或[本机文档站](http://127.0.0.1:8136/)阅读。
+要预览当前工作区的文档，进入仓库的 `docs` 目录运行下列命令，再打开[本机文档站](http://127.0.0.1:8136/)。
 
 ```powershell
-pnpm --dir docs install --frozen-lockfile
-pnpm --dir docs run dev
+pnpm install --frozen-lockfile
+pnpm run dev
 ```
 
 文档站可单独发布到 Vercel。项目根目录选 `docs`，构建命令填 `pnpm run build`，产物目录填 `.vitepress/dist`。部署后，可在工作台的 `web/.env.local` 中设置 `VITE_DOCS_URL` 指向实际站点，重启前端开发服务或重新构建后生效。

@@ -29,6 +29,8 @@ from .ciphertalk import SourceError
 from .history_images import load_image_keys
 from .workspace_export_media import export_local_media
 
+SQLITE_EXPORT_BATCH_SIZE = 100_000
+EXPORT_WRITE_BATCH_SIZE = 250
 CSV_HEADERS = ("内部 ID", "显示名", "联系人备注", "微信昵称", "微信号")
 CSV_FIELDS = ("id", "name", "remark", "original_name", "wechat_id")
 CONTACT_CSV_COLUMNS = (
@@ -179,11 +181,10 @@ def _write_export_header(stream, title, scope, count, format):
                  f'<main><h1>{escape(title)}</h1><p>{escape(scope)} · {count} 条</p>\n')
 
 
-def write_chat_export(source, request, bounds, folder, *, local_data, notify, check_account, record=None, image_keys=None):
+def write_chat_export(source, request, bounds, folder, *, title, local_data, on_total, notify, check_account,
+                      record=None, image_keys=None):
     start, end, scope = bounds
     session = request.session_id
-    details = source.conversation_details([session]).get(session, {})
-    title = details.get("remark") or details.get("original_name") or session
     is_html = request.format == "html"
     final_name = "index.html" if is_html else "chat.txt"
     count, missing = 0, 0
@@ -196,32 +197,35 @@ def write_chat_export(source, request, bounds, folder, *, local_data, notify, ch
         except SourceError:
             pass
     partial = folder / ".body"
-    rows = source.iter_messages_in_range(session, start_seconds=start, end_seconds=end, batch_size=250)
+    rows = source.iter_messages_in_range(
+        session, start_seconds=start, end_seconds=end, batch_size=SQLITE_EXPORT_BATCH_SIZE, on_total=on_total,
+    )
     try:
         with partial.open("w", encoding="utf-8", newline="\n") as body:
-            while batch := list(islice(rows, 250)):
+            while batch := list(islice(rows, EXPORT_WRITE_BATCH_SIZE)):
                 check_account()
                 if record:
                     record("rows", batch)
                 for row in batch:
-                    count += 1
                     lines = transcript_message_lines(row)
-                    if not is_html:
+                    if is_html:
+                        try:
+                            media = export_local_media(source, session, row, folder, local_data=local_data, image_keys=keys)
+                        except (SourceError, OSError):
+                            media = (None, 0, "本机媒体读取失败")
+                        if record and media[0]:
+                            record("media", {"message_id": row["messageId"], "relative_path": media[0], "bytes": media[1]})
+                        elif record and media[2]:
+                            record("media_missing", {"message_id": row["messageId"], "reason": media[2]})
+                        missing += int(bool(media[2] and not media[0]))
+                        _render_html_row(body, row, lines, media)
+                    else:
                         body.write("\n".join(lines) + "\n")
-                        continue
-                    try:
-                        media = export_local_media(source, session, row, folder, local_data=local_data, image_keys=keys)
-                    except (SourceError, OSError):
-                        media = (None, 0, "本机媒体读取失败")
-                    if record and media[0]:
-                        record("media", {"message_id": row["messageId"], "relative_path": media[0], "bytes": media[1]})
-                    elif record and media[2]:
-                        record("media_missing", {"message_id": row["messageId"], "reason": media[2]})
-                    missing += int(bool(media[2] and not media[0]))
-                    _render_html_row(body, row, lines, media)
+                    count += 1
                     if count % 25 == 0:
                         notify(count, missing)
-                notify(count, missing)
+                if count % 25:
+                    notify(count, missing)
     finally:
         rows.close()
     with (folder / final_name).open("w", encoding="utf-8", newline="\n") as stream, partial.open("r", encoding="utf-8") as body:
@@ -263,6 +267,11 @@ class WorkbenchExports:
                 raise HTTPException(404, "未找到这次导出")
             return job.copy()
 
+    def list_jobs(self, account_ref):
+        self.account(account_ref)
+        with self.lock:
+            return [job.copy() for job in reversed(self.jobs.values()) if job["account_ref"] == account_ref]
+
     def update(self, job_id, **fields):
         with self.lock:
             self.jobs[job_id].update(fields)
@@ -281,24 +290,32 @@ class WorkbenchExports:
                     if job["status"] in {"completed", "failed"}:
                         del self.jobs[old_id]
                         break
-            fields = {"id": job_id, "account_ref": request.account_ref, "format": request.format,
-                      "status": "queued", "count": 0, "missing_media": 0}
-            self.jobs[job_id] = fields
-        self.running.submit(copy_context().run, self.run, job_id, source, request, bounds, now)
-        return fields.copy()
+            queued = {
+                "id": job_id, "account_ref": request.account_ref, "format": request.format,
+                "session_id": request.session_id, "session_name": request.session_id,
+                "scope": bounds[2], "created_at": now.isoformat(),
+                "status": "queued", "count": 0, "total_count": None, "missing_media": 0,
+            }
+            self.jobs[job_id] = queued.copy()
+            self.running.submit(copy_context().run, self.run, job_id, source, request, bounds, now)
+        return queued
 
     def run(self, job_id, source, request, bounds, now):
         self.update(job_id, status="running")
         try:
             with business_operation("history.export", request.model_dump(mode="json")) as op:
                 self.account(request.account_ref)
+                details = source.conversation_details([request.session_id]).get(request.session_id, {})
+                title = details.get("remark") or details.get("original_name") or request.session_id
+                self.update(job_id, session_name=title)
                 self.output.mkdir(parents=True, exist_ok=True)
                 final = self.output / f"{now:%Y%m%d}-{job_id}"
                 with TemporaryDirectory(prefix=".workspace-export-", dir=self.output) as temp:
                     folder = Path(temp) / "export"
                     folder.mkdir()
                     name, count, missing = write_chat_export(
-                        source, request, bounds, folder, local_data=self.local_data, record=op.record, image_keys=self.image_keys,
+                        source, request, bounds, folder, title=title, local_data=self.local_data, record=op.record,
+                        image_keys=self.image_keys, on_total=lambda total: self.update(job_id, total_count=total),
                         notify=lambda count, missing: self.update(job_id, count=count, missing_media=missing),
                         check_account=lambda: self.account(request.account_ref),
                     )
@@ -339,6 +356,11 @@ def mount_workspace_exports(router, *, history_source, local_account_id, list_gr
     def submit_export(request: ChatExportRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
         return service.submit(request)
+
+    @router.get("/exports/chat")
+    def list_exports(response: Response, account_ref: str = Query(pattern=r"^[0-9a-f]{24}$")):
+        response.headers["Cache-Control"] = "no-store"
+        return service.list_jobs(account_ref)
 
     @router.get("/exports/chat/{job_id}")
     def export_status(job_id: str, response: Response, account_ref: str = Query(pattern=r"^[0-9a-f]{24}$")):

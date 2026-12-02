@@ -1,15 +1,54 @@
 :root {
-  --vp-font-family-base: 'Inter', 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  --vp-c-brand-1: #3157b0;
-  --vp-c-brand-2: #365fc3;
-  --vp-c-brand-3: #325dcc;
-  --vp-c-brand-soft: rgba(55, 100, 213, .1);
+  --vp-font-family-base: 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --vp-c-brand-1: #146650;
+  --vp-c-brand-2: #18725a;
+  --vp-c-brand-3: #1a745c;
+  --vp-c-brand-soft: rgba(34, 150, 113, .1);
 }
 
 .dark {
-  --vp-c-brand-1: #a4beff;
-  --vp-c-brand-2: #8eadff;
-  --vp-c-brand-3: #476dc8;
+  --vp-c-brand-1: #80d9b5;
+  --vp-c-brand-2: #55b692;
+  --vp-c-brand-3: #206e57;
+  --vp-c-brand-soft: rgba(72, 175, 135, .16);
+}
+
+.handbook-home {
+  background-color: #fafbf7;
+}
+
+.dark .handbook-home {
+  background-color: #191d1c;
+}
+
+.VPNavBarTitle .title::before {
+  content: '';
+  flex: none;
+  width: 24px;
+  height: 23px;
+  margin-right: 9px;
+  border-radius: 7px 7px 7px 2px;
+  background:
+    linear-gradient(#d3f8d9 0 0) 6px 7px / 12px 2px no-repeat,
+    linear-gradient(#d3f8d9 0 0) 6px 12px / 8px 2px no-repeat,
+    #205c45;
+}
+
+.vp-doc :is(p, ul, ol) {
+  line-height: 1.9;
+}
+
+.vp-doc h1 {
+  text-wrap: balance;
+}
+
+.vp-doc h1 + p {
+  font-size: 1.08em;
+}
+
+.vp-doc :is(th, td) {
+  vertical-align: top;
+  line-height: 1.7;
 }
 
 .vp-doc img {

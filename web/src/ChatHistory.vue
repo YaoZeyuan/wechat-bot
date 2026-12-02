@@ -8,6 +8,7 @@ import { refreshReaderContext } from './readerContext'
 import HistoryMessageBody from './HistoryMessageBody.vue'
 import WorkspaceAvatar from './WorkspaceAvatar.vue'
 import WorkspaceExport from './WorkspaceExport.vue'
+import WorkspaceExportTasks from './WorkspaceExportTasks.vue'
 import WorkspaceCsvExport from './WorkspaceCsvExport.vue'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 
@@ -574,12 +575,17 @@ onBeforeUnmount(() => {
         <h1>聊天记录</h1>
         <p class="page-description">浏览本地会话，查看上下文，管理群机器人。</p>
       </div>
-      <RouterLink class="account-link" to="/setup">
-        <span class="account-dot" aria-hidden="true"></span>
-        {{ activeAccount?.nickname || activeAccount?.wechat_id || '读取账号' }}
-        <span class="account-link-action">切换账号 ↗</span>
-      </RouterLink>
-      <WorkspaceCsvExport v-if="canRead && accountReference" :account-ref="accountReference" />
+      <div class="history-actions">
+        <RouterLink class="account-link" to="/setup">
+          <span class="account-dot" aria-hidden="true"></span>
+          {{ activeAccount?.nickname || activeAccount?.wechat_id || '读取账号' }}
+          <span class="account-link-action">切换账号 ↗</span>
+        </RouterLink>
+        <template v-if="canRead && accountReference">
+          <WorkspaceCsvExport :account-ref="accountReference" />
+          <WorkspaceExportTasks :key="accountReference" :account-ref="accountReference" />
+        </template>
+      </div>
     </header>
 
     <div v-if="accountBusy" class="workspace-loading" role="status" aria-live="polite">
@@ -832,6 +838,7 @@ onBeforeUnmount(() => {
 .member-profile dd { margin: 0; overflow-wrap: anywhere; }
 .history-page { max-width: 1440px; margin: auto; padding: 26px clamp(18px, 2.6vw, 36px) 24px; }
 .history-title { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
+.history-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .eyebrow { margin: 0 0 5px; color: var(--console-muted, #687386); font-size: 11px; letter-spacing: .08em; }
 .history-title h1 { font-size: 27px; font-weight: 650; line-height: 1.3; letter-spacing: -.04em; }
 .page-description { margin: 6px 0 0; color: var(--console-muted, #687386); font-size: 13px; }

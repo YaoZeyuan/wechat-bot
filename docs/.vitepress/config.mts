@@ -1,36 +1,38 @@
 import { defineConfig } from 'vitepress'
 
-const userPages = [
-  { text: '从零打开第一段聊天', link: '/getting-started' },
-  { text: '一条群消息怎样变成回复', link: '/message-flow' },
-  { text: '消息与名单导出', link: '/workspace-exports' },
-  { text: '架构与配置', link: '/configuration' },
-]
-
-const developmentPages = [
-  { text: '基座关键链路', link: '/platform-flows' },
-  { text: 'Agent 可调用的接口', link: '/agent-tools' },
-  { text: 'MCP 查询群聊历史', link: '/history-mcp' },
-  { text: '安装并调试用户插件', link: '/workspace-plugins' },
-  { text: '运行日志与链路追踪', link: '/runtime-observability' },
-  { text: '群里没有收到报告', link: '/troubleshooting' },
-]
-
 export default defineConfig({
   lang: 'zh-CN',
   title: '群聊机器人工作台',
-  description: 'wechat-bot 的消息处理、配置、Agent 接入和运行日志手册。',
+  description: '用示例群读第一段微信聊天，学习导出记录、接入 Agent 与排查回复失败。',
   srcDir: 'pages',
   themeConfig: {
     siteTitle: 'wechat-bot 文档',
     nav: [
-      { text: '使用手册', link: '/getting-started' },
-      { text: '开发文档', link: '/platform-flows' },
+      { text: '指南', link: '/first-chat', activeMatch: '^/(first-chat|getting-started|workspace-exports|message-flow|configuration)' },
+      { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows)' },
+      { text: '参考', link: '/history-mcp', activeMatch: '^/(history-mcp|runtime-observability)' },
       { text: '排障', link: '/troubleshooting' },
     ],
     sidebar: [
-      { text: '使用手册', items: userPages },
-      { text: '开发与排障', items: developmentPages },
+      { text: '开始使用', items: [
+        { text: '读一段示例聊天', link: '/first-chat' },
+        { text: '连接本机微信', link: '/getting-started' },
+      ] },
+      { text: '使用工作台', items: [
+        { text: '导出聊天记录与名单', link: '/workspace-exports' },
+        { text: '让测试群回复一次审判', link: '/message-flow' },
+        { text: '配置与作用范围', link: '/configuration' },
+      ] },
+      { text: '开发指南', items: [
+        { text: '第一次调用群聊工具', link: '/agent-tools' },
+        { text: '编写和预览用户插件', link: '/workspace-plugins' },
+        { text: '工作台怎样处理消息', link: '/platform-flows' },
+      ] },
+      { text: '参考', items: [
+        { text: '群聊历史 MCP', link: '/history-mcp' },
+        { text: '运行日志与编号', link: '/runtime-observability' },
+      ] },
+      { text: '排障', items: [{ text: '按现象查找原因', link: '/troubleshooting' }] },
     ],
     socialLinks: [{ icon: 'github', link: 'https://github.com/YaoZeyuan/wechat-bot' }],
     outline: { label: '本页内容', level: [2, 3] },
@@ -38,6 +40,9 @@ export default defineConfig({
     sidebarMenuLabel: '目录',
     returnToTopLabel: '回到顶部',
     darkModeSwitchLabel: '外观',
+    lightModeSwitchTitle: '切换到浅色模式',
+    darkModeSwitchTitle: '切换到深色模式',
+    skipToContentLabel: '跳到正文',
     search: {
       provider: 'local',
       options: {

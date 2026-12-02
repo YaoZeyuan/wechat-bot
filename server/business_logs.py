@@ -372,6 +372,19 @@ def execute_business_sql(connection, sql, params=(), *, record_columns=None):
         return wrapped
 
 
+def iter_sql_rows(cursor, batch_size):
+    """Use batched SQLite reads while recording rows as they are consumed."""
+    if isinstance(cursor, BusinessCursor):
+        return cursor.iter_rows(batch_size)
+    return _fetch_batches(cursor, batch_size)
+
+
+def _fetch_batches(cursor, batch_size):
+    while rows := cursor.fetchmany(batch_size):
+        yield from rows
+        del rows
+
+
 class BusinessCursor:
     def __init__(self, cursor, operation, record_columns):
         self.cursor = cursor
@@ -406,10 +419,14 @@ class BusinessCursor:
         return rows
 
     def __iter__(self):
+        return self.iter_rows()
+
+    def iter_rows(self, batch_size=None):
         batch = []
         wrote = False
+        rows = self.cursor if batch_size is None else _fetch_batches(self.cursor, batch_size)
         try:
-            for row in self.cursor:
+            for row in rows:
                 batch.append(row)
                 if len(batch) == 100:
                     self._rows(batch)

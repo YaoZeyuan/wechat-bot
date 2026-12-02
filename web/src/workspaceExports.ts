@@ -5,19 +5,38 @@ export type ExportFormat = 'txt' | 'html'
 
 export interface ChatExport {
   id: string
+  session_id: string
+  session_name: string
+  scope: string
+  created_at: string
   format: ExportFormat
   status: 'queued' | 'running' | 'completed' | 'failed'
   count: number
+  total_count: number | null
   missing_media: number
   path?: string
   error?: string
+}
+
+export function isChatExportPending(job: ChatExport) {
+  return job.status === 'queued' || job.status === 'running'
+}
+
+export class ExportRequestError extends Error {
+  readonly status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
 }
 
 async function exportResponse(path: string, options?: RequestInit) {
   const response = await fetch(readerImageUrl('/api/reader/exports/' + path), options)
   if (!response.ok) {
     const failure = await response.json().catch(() => null)
-    throw new Error(typeof failure?.detail === 'string' ? failure.detail : '导出失败（HTTP ' + response.status + '）')
+    const detail = typeof failure?.detail === 'string' ? failure.detail : '导出失败（HTTP ' + response.status + '）'
+    throw new ExportRequestError(detail, response.status)
   }
   return response
 }
@@ -35,6 +54,11 @@ export async function startChatExport(
 export async function getChatExport(id: string, account: string, signal: AbortSignal): Promise<ChatExport> {
   const query = new URLSearchParams({ account_ref: account })
   return (await exportResponse('chat/' + encodeURIComponent(id) + '?' + query, { signal })).json()
+}
+
+export async function listChatExports(account: string, signal: AbortSignal): Promise<ChatExport[]> {
+  const query = new URLSearchParams({ account_ref: account })
+  return (await exportResponse('chat?' + query, { signal })).json()
 }
 
 export function chatDownloadUrl(id: string, account: string) {

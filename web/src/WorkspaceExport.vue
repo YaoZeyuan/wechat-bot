@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
 import {
-  chatDownloadUrl, getChatExport, startChatExport,
+  ExportRequestError, getChatExport, isChatExportPending, startChatExport,
   type ChatExport, type ExportFormat, type ExportRange,
 } from './workspaceExports'
 import TroubleshootingLink from './TroubleshootingLink.vue'
+import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 
 const props = defineProps<{ sessionId: string; sessionName: string; accountRef: string }>()
 const emit = defineEmits<{ close: [] }>()
@@ -14,12 +15,12 @@ const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).fo
 const start = ref(today)
 const end = ref(today)
 const job = ref<ChatExport>()
-const busy = ref(false)
+const submitting = ref(false)
+const tracking = ref(false)
+const busy = computed(() => submitting.value || tracking.value)
 const error = ref('')
-const copied = ref(false)
 const valid = computed(() => !!props.accountRef
   && (range.value !== 'custom' || (!!start.value && !!end.value && start.value <= end.value)))
-const directory = computed(() => job.value?.path?.replace(/[/\\]index\.html$/i, '') || '')
 
 let request: AbortController | undefined
 let poll: ReturnType<typeof setTimeout> | undefined
@@ -29,23 +30,29 @@ onBeforeUnmount(() => {
   clearTimeout(poll)
 })
 
-function watchJob(current: ChatExport, scope: AbortController) {
+function watchJob(current: ChatExport, scope: AbortController, delay = 800) {
   job.value = current
-  if (current.status === 'completed' || current.status === 'failed') {
-    busy.value = false
-    return
-  }
+  tracking.value = isChatExportPending(current)
+  if (!tracking.value) return
   poll = setTimeout(async () => {
     try {
       const next = await getChatExport(current.id, props.accountRef, scope.signal)
-      if (!scope.signal.aborted) watchJob(next, scope)
+      if (scope.signal.aborted) return
+      error.value = ''
+      watchJob(next, scope)
     } catch (cause) {
-      if (!scope.signal.aborted) {
-        busy.value = false
-        error.value = cause instanceof Error ? cause.message : String(cause)
+      if (scope.signal.aborted) return
+      const detail = cause instanceof Error ? cause.message : String(cause)
+      if (cause instanceof ExportRequestError && (cause.status === 404 || cause.status === 409)) {
+        tracking.value = false
+        job.value = undefined
+        error.value = detail
+        return
       }
+      error.value = `暂时无法更新进度，正在重试。${detail}`
+      watchJob(current, scope, 1600)
     }
-  }, 800)
+  }, delay)
 }
 
 async function submit() {
@@ -53,33 +60,22 @@ async function submit() {
   request?.abort()
   const scope = request = new AbortController()
   error.value = ''
-  busy.value = true
-  copied.value = false
+  submitting.value = true
   job.value = undefined
   try {
     const result = await startChatExport(props.accountRef, props.sessionId, format.value,
       range.value, start.value, end.value, scope.signal)
     if (!scope.signal.aborted) watchJob(result, scope)
   } catch (cause) {
-    if (!scope.signal.aborted) {
-      error.value = cause instanceof Error ? cause.message : String(cause)
-      busy.value = false
-    }
-  }
-}
-
-async function copyDirectory() {
-  try {
-    await navigator.clipboard.writeText(directory.value)
-    copied.value = true
-  } catch {
-    error.value = '请选中文本后复制保存目录。'
+    if (!scope.signal.aborted) error.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (!scope.signal.aborted) submitting.value = false
   }
 }
 </script>
 
 <template>
-  <a-modal :visible="true" title="导出聊天记录" :footer="false" @cancel="emit('close')">
+  <a-modal :visible="true" title="导出聊天记录" :footer="false" :mask-closable="false" :esc-to-close="false" @cancel="emit('close')">
     <form class="export-fields" @submit.prevent="submit">
       <p>{{ sessionName }} · 北京时间</p>
       <label>格式
@@ -102,32 +98,27 @@ async function copyDirectory() {
         <label>开始日期 <input v-model="start" type="date" :max="end" required :disabled="busy"></label>
         <label>结束日期 <input v-model="end" type="date" :min="start" required :disabled="busy"></label>
       </div>
-      <a-alert v-if="error || job?.error" type="error">{{ error || job?.error }}
-        <TroubleshootingLink v-if="job?.status !== 'completed'" area="history-export" :detail="error || job?.error || ''" :session-id="sessionId" />
+      <a-alert v-if="error" type="error">{{ error }}
+        <TroubleshootingLink area="history-export" :detail="error" :session-id="sessionId" />
       </a-alert>
       <a-alert v-else-if="!accountRef" type="warning">会话账号尚未读取，请返回消息列表后重试。</a-alert>
-      <p v-if="busy" role="status">{{ job?.status === 'running' ? '已写入 ' + job.count + ' 条消息' : '等待导出' }}</p>
-      <div v-if="job?.status === 'completed'" class="export-result" role="status">
-        <strong>已导出 {{ job.count }} 条消息</strong>
-        <p v-if="job.missing_media">有 {{ job.missing_media }} 条消息保留了媒体缺失提示。</p>
-        <a v-if="job.format === 'txt'" :href="chatDownloadUrl(job.id, accountRef)">下载 TXT</a>
-        <template v-else>
-          <p>在文件管理器中打开保存目录，再打开 index.html。</p>
-          <code class="export-directory">{{ directory }}</code>
-          <a-button size="small" @click="copyDirectory">{{ copied ? '已复制目录' : '复制目录' }}</a-button>
-        </template>
+      <p v-if="submitting" role="status">正在提交导出任务</p>
+      <WorkspaceExportStatus v-if="job" :key="job.id" :job="job" :account-ref="accountRef" />
+      <p v-if="tracking" class="export-hint">关闭后可在「导出任务」查看进度。</p>
+      <div class="export-actions">
+        <a-button html-type="button" @click="emit('close')">关闭</a-button>
+        <a-button html-type="submit" type="primary" :disabled="!valid" :loading="busy">{{ job?.status === 'completed' ? '重新导出' : '生成导出' }}</a-button>
       </div>
-      <a-button html-type="submit" type="primary" :disabled="!valid" :loading="busy">{{ job?.status === 'completed' ? '重新导出' : '生成导出' }}</a-button>
     </form>
   </a-modal>
 </template>
 
 <style scoped>
-.export-fields, .export-fields label, .export-result { display: grid; gap: 8px; }
+.export-fields, .export-fields label { display: grid; gap: 8px; }
 .export-fields { gap: 12px; }
 .export-fields p { margin: 0; }
 .export-fields :is(select, input) { min-height: 32px; padding: 5px 8px; border-radius: 4px; border: 1px solid #cbd3e2; }
 .date-range { display: flex; gap: 10px; flex-wrap: wrap; }
-.export-directory { display: block; overflow-wrap: anywhere; user-select: all; }
-.export-result { justify-items: start; }
+.export-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.export-hint { color: var(--color-text-3); }
 </style>

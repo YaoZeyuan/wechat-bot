@@ -1,26 +1,102 @@
-# 安装并调试用户插件
+---
+description: 在工作台预览一份回执，用两个文件编写 Python 插件，再通过 HTTP 检查回复和附件。
+---
 
-从群机器人配置打开「用户插件」。把仓库中的 `plugins/example_receipt` 整个目录复制到 `local-data/plugins/`，然后刷新插件。选中「群聊回执示例」，用 `生成回执` 运行预览。工作台显示一条文字和一个可下载的 `回执.txt`，还可以下载 `tasks.jsonl`。输入 `回执无操作` 可以检查返回空数组的情况。
+# 编写和预览用户插件
 
-预览使用已经保存的配置，生成目录位于 `local-data/plugin-previews/<批次 ID>/`。启用本群插件后，由既有群监听处理真实触发，生成目录位于 `local-data/plugin-runs/<批次 ID>/`。这两条链路的输出是操作清单和附件，生成完成时可以在运行日志核对结果。
+用户插件是一个由群消息触发的本地脚本。工作台把消息交给脚本，脚本返回它想生成的文字或附件。下面先用已有插件看清一次回复，再用两个文件写一个自己的插件。
 
-要从程序发起预览，可以调用本机 HTTP 接口。工作台当前提供生成与下载插件操作清单的能力，实际发送阶段的证据在 Sender 任务中查看。预览失败时，在「运行日志 → 业务记录」筛选 `plugin.preview`，按业务运行编号展开本次请求和错误。[HTTP 预览示例](./agent-tools#用-http-预览插件输出) · [关联编号](./runtime-observability#如何选关联编号)
+## 先看看一份回执
+
+打开群的机器人配置，找到「用户插件」。如果在使用[合成工作台](./first-chat)，已经安装了「群聊回执示例」。如果使用自己的工作台，将仓库自带的 `plugins/example_receipt` 整个目录复制到页面显示的安装目录（默认 `local-data/plugins/`），然后点「刷新插件」。
+
+1. 选中「群聊回执示例」，在「模拟消息」输入 `生成回执`，点击「运行预览」。即使插件显示「已停用」，也可以预览。
+2. 你会看到两项操作。第一项是「群聊回执已生成。」，第二项是 `回执.txt`。打开附件，里面记录了这次模拟消息的群 ID 和消息 ID。
+3. 将模拟消息改成 `回执无操作` 再运行。这次触发成功，页面显示生成 **0 项操作**。如果输入 `你好`，页面会显示「未匹配触发词」，脚本没有运行。
+
+这三种结果能分别验证输出、空结果和触发条件。预览只生成本地文件。要跟踪真实投递，请查看 [Sender 的发送记录](./runtime-observability)。
+
+## 写一个只回复文字的插件
+
+在页面显示的安装目录中新建 `hello_group` 文件夹，放入下面两个 UTF-8 文件。先写 `plugin.json`，告诉工作台收到哪句话时启动哪个脚本。
+
+```json [plugin.json]
+{
+  "version": 1,
+  "id": "hello_group",
+  "name": "问候群友",
+  "runtime": "python",
+  "entry": "run.py",
+  "triggers": ["向群友问好"]
+}
+```
+
+再写 `run.py`。脚本从标准输入（stdin）读取一次触发事件，向标准输出（stdout）写一个含 `operations` 的 JSON 对象。数组的顺序就是回复的顺序。
+
+```python [run.py]
+import json
+import sys
+
+request = json.load(sys.stdin)
+greeting = f"大家好！收到了「{request['event']['text']}」。"
+reply = {"operations": [{"type": "text", "text": greeting}]}
+print(json.dumps(reply, ensure_ascii=False))
+```
+
+回到工作台，点「刷新插件」，选中「问候群友」。在模拟消息里输入 `向群友问好` 并运行预览。页面应显示“大家好！收到了「向群友问好」。” 到这一步就可以修改 `run.py`，用下一次预览检验新的文案。
+
+需要让群内真实消息触发时，先保存插件配置，再点「在本群启用」，并开启该群监听。启用状态按账号和群分别保存。同一群的两个已启用用户插件不能占用同一个触发词。[开启群监听](./message-flow)
+
+## 从程序运行预览 {#http-preview}
+
+自动化验收可以直接使用 HTTP。先[启动合成后端](./agent-tools#用合成群聊验证调用)，保持它在 `8149` 端口运行。下面的 PowerShell 示例使用预装的回执插件，无需安装上面的问候插件。
+
+```powershell
+$backend = 'http://127.0.0.1:8149'
+$account = (Invoke-RestMethod "$backend/api/reader/local-accounts").selected.account_ref
+$payload = @{
+    account_ref = $account
+    text = '生成回执'
+    preview_id = [guid]::NewGuid().ToString()
+} | ConvertTo-Json
+$plugin = "$backend/api/reader/user-plugins"
+$http = Invoke-WebRequest -UseBasicParsing -Method Post -Uri "$plugin/example_receipt/preview?group_id=fixture%40chatroom" `
+    -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes($payload))
+$result = [Text.Encoding]::UTF8.GetString($http.RawContentStream.ToArray()) | ConvertFrom-Json
+$result.operations | Select-Object sequence, type, text
+```
+
+返回的 `matched_trigger` 应为 `生成回执`，`operations` 依次为 `text` 和 `file`。每次独立预览使用新的 UUID。相同预览 ID、触发文本、账号、群和插件会复用已完成批次。
+
+要查看清单，用本次响应中的 `run_id` 访问 `preview-runs`。同一目录下，把 `tasks.jsonl` 换成文件操作实际返回的 `attachment.path`，即可取得附件。
+
+```powershell
+$batch = "$plugin/preview-runs/$($result.run_id)"
+$download = Invoke-WebRequest -UseBasicParsing -Uri "$batch/tasks.jsonl?account_ref=$account"
+[Text.Encoding]::UTF8.GetString($download.RawContentStream.ToArray())
+```
 
 ## 插件接口
 
-| 文件或字段 | 约定 |
+| 环节 | 约定 |
 | --- | --- |
-| `plugin.json` | `version: 1`、`id`、`name`、`runtime`、`entry`、`triggers`、可选 `timeout_seconds` 和 `settings`。目录名等于 `id`。支持 `python` 与 `node` 两种运行时。 |
-| `triggers` | 使用去掉首尾空白后的整条文本匹配。同一个账号同一个群只允许一个已启用的用户插件占用同一个触发词。 |
-| stdin | UTF-8 JSON，含 `version`、`run_id`、`account_ref`、`preview`、`event`、`settings`、`output_directory`。`event` 包括群 ID、消息 ID、发送者 ID、时间和正文。 |
-| stdout | 一个 UTF-8 JSON 对象，形如 `{"operations":[{"type":"text","text":"处理完毕"},{"type":"file","path":"报告.txt"}]}`。最多 20 项，按数组顺序处理。 |
-| 附件 | 写入 `output_directory`，返回相对路径。单件最多 32 MiB。工作台把文件复制到批次的 `resource/`，记录文件名、字节数、媒体类型和 SHA-256。 |
-| 失败与超时 | 退出码、无效返回或超时记入日志，整批生成失败。stdout 仅写协议 JSON，诊断文字写 stderr。超时默认 15 秒，可设 1–60 秒。 |
+| 清单 | `version` 为 `1`。目录名等于 `id`，首字符是小写字母，之后使用小写字母、数字或下划线，总长 2–64。`runtime` 支持 `python` 或 `node`。`entry` 是目录内入口文件 |
+| 触发与配置 | `triggers` 至少一项，去掉首尾空白后按整条消息匹配。可选 `settings` 提供默认值，工作台预览读取该群已保存的配置 |
+| 输入 | UTF-8 JSON，顶层含 `version`、`run_id`、`account_ref`、`preview`、`event`、`settings` 和 `output_directory`。`event` 提供 `group_id`、`message_id`、`sender_id`、`timestamp_ms` 与 `text` |
+| 文字操作 | `{"type":"text","text":"处理完毕"}`。文字不能为空，最多 20,000 字符 |
+| 文件操作 | 先在 `output_directory` 中写入文件，再返回 `{"type":"file","path":"报告.txt"}`。路径相对该目录，单件上限 32 MiB |
+| 执行限制 | stdout 只输出一个 JSON 对象，最多 1 MiB、20 项操作。诊断文字写 stderr。`timeout_seconds` 默认 15，可设 1–60。超时、非零退出码或结果无效会使本批次失败 |
 
-每行 JSONL 代表一项操作，包括 `version`、`batch_id`、`task_id`、`sequence`、`account_ref`、`source_message_id`、`group_id`、`plugin_id` 和 `type`。文本操作附 `text`，文件操作附 `attachment`。相同账号、群、消息和插件的已完成批次会复用同一组编号。
+### 去哪里找生成的文件
 
-## 给本机 Harness 的开发提示词
+预览保存到 `local-data/plugin-previews/<批次 ID>/`，群监听触发的批次保存到 `local-data/plugin-runs/<批次 ID>/`。每批的 `tasks.jsonl` 一行对应一项操作。`batch_id` 等于预览返回的 `run_id`，`sequence` 从 1 开始，`source_message_id` 来自触发事件。每行还包含 `version`、`task_id`、`account_ref`、`group_id`、`plugin_id` 和 `type`。
 
-```text
-在当前仓库为工作台编写一个本机用户插件。先阅读 docs/pages/workspace-plugins.md 和 plugins/example_receipt/，沿用 version 1 的 stdin/stdout 协议。用唯一的插件 ID 和明确的整条消息触发词实现需求。返回有序 operations，文件写到 output_directory 并使用相对路径。用合成群聊验证命中、空操作、文件下载和无效返回。提交清单、脚本、使用说明及测试结果。
+文件操作的 `attachment` 给出 `resource/` 下的相对路径、原文件名、字节数、媒体类型和 SHA-256。群内重复处理同一触发消息时，同一插件会复用已完成的批次。若预览失败，在「运行日志 → 业务记录」查找 `plugin.preview` 并展开这次错误。[理解日志里的运行编号](./runtime-observability#如何选关联编号)
+
+### 给本机 Harness 的开发提示词 {#给本机-harness-的开发提示词}
+
+可以在项目根目录的 PowerShell 执行下面一行。输出会带上本机的项目绝对路径，复制后再补充你想实现的触发词与回复即可。
+
+```powershell
+"请在项目 $((Get-Location).Path) 中编写一个用户插件。先读 docs/pages/workspace-plugins.md 和 plugins/example_receipt/。沿用 version 1 的输入输出协议，用合成消息预览命中、未命中和附件下载，并说明如何复现。"
 ```
