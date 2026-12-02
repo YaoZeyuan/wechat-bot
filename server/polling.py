@@ -6,6 +6,7 @@ from .automation import Automation
 from .ciphertalk import SourceError
 from .reply import MessageAuthor, MessageEvent
 from .group_plugins import dispatch as dispatch_builtin, robot_wxid
+from .workspace_plugins import PluginError, dispatch_matching
 
 log = structlog.get_logger("wechat_bot.polling")
 PAGE_SIZE = 50
@@ -106,6 +107,11 @@ def poll_group(source, automation: Automation, group_id: str, source_id: str = "
                 "remark": contact.get("remark") or event.author.remark,
             })
             event = event.model_copy(update={"author": author})
+            if source_id:
+                try:
+                    dispatch_matching(automation.settings.path.parent / "local-data", automation.settings, source_id, event)
+                except (PluginError, OSError) as exc:
+                    log.warning("workspace_plugin_failed", group_id=group_id, message_id=event.message_id, error=str(exc))
             if row.get("kind") == "quote":
                 dispatch_builtin(source, automation, event, quotes=row.get("quotes") or [])
             else:

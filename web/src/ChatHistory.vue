@@ -2,10 +2,14 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Dropdown as ADropdown, Doption as ADoption } from '@arco-design/web-vue'
-import { api, downloadChatTranscript, isLocationShareEnd, type Conversation, type ConversationDetails, type HistoryMessage, type LocalReaderAccount, type MonitoredGroup } from './api'
+import { api, isLocationShareEnd, requestIdOf, type Conversation, type ConversationDetails, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
 import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
 import HistoryMessageBody from './HistoryMessageBody.vue'
+import WorkspaceAvatar from './WorkspaceAvatar.vue'
+import WorkspaceExport from './WorkspaceExport.vue'
+import WorkspaceCsvExport from './WorkspaceCsvExport.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -30,6 +34,7 @@ const messagesBusy = ref(false)
 const openingSession = ref(false)
 const listError = ref('')
 const messageError = ref('')
+const errorRequests = ref<Partial<Record<'account' | 'list' | 'message' | 'robot' | 'members' | 'details', string>>>({})
 const messageWarnings = ref<string[]>([])
 const restoredHistory = ref(false)
 const ordered = computed(() => [...messages.value].reverse())
@@ -43,11 +48,39 @@ let navigationVersion = 0
 let accountVersion = 0
 let conversationOffset = 0
 let messageOffset = 0
+let messageCursor: string | undefined
 let appliedQuery = ''
 let messageAccountRef = ''
 let retryMessagesAppend = false
 let followLatest = false
 let lastTimelineTop = 0
+const accountReference = computed(() => activeAccount.value?.account_ref || '')
+const filterMember = ref('')
+const filterStart = ref('')
+const filterEnd = ref('')
+const messageFilter = ref<Omit<HistoryQuery, 'account_ref' | 'cursor'>>({})
+
+function filterDate(value: string, end = false) {
+  if (!value) return undefined
+  return Date.parse(value + 'T00:00:00+08:00') + (end ? 86400000 : 0)
+}
+
+function clearMessageFilter() {
+  filterMember.value = filterStart.value = filterEnd.value = ''
+  messageFilter.value = {}
+}
+
+function applyMessageFilter() {
+  if (!selected.value || !accountReference.value) return
+  if (filterStart.value && filterEnd.value && filterStart.value > filterEnd.value) {
+    messageError.value = '结束日期不能早于开始日期。'
+    errorRequests.value.message = undefined
+    return
+  }
+  messageFilter.value = { member_id: filterMember.value.trim() || undefined,
+    start_ms: filterDate(filterStart.value), end_ms: filterDate(filterEnd.value, true) }
+  void openConversation(selected.value)
+}
 
 function atLatest() {
   const element = timeline.value
@@ -153,14 +186,19 @@ async function loadConversations(append = false) {
     moreConversations.value = false
   }
   try {
-    const result = await api.conversations(appliedQuery, kind.value, conversationOffset)
+    const result = accountReference.value
+      ? await api.conversations(appliedQuery, kind.value, conversationOffset, accountReference.value)
+      : await api.conversations(appliedQuery, kind.value, conversationOffset)
     if (disposed || version !== listVersion) return
     const known = new Set(conversations.value.map(item => item.id))
     conversations.value.push(...result.items.filter(item => !known.has(item.id)))
     conversationOffset += result.items.length
     moreConversations.value = result.has_more
   } catch (error) {
-    if (!disposed && version === listVersion) listError.value = (error as Error).message
+    if (!disposed && version === listVersion) {
+      listError.value = (error as Error).message
+      errorRequests.value.list = requestIdOf(error)
+    }
   } finally {
     if (!disposed && version === listVersion) listBusy.value = false
   }
@@ -193,11 +231,15 @@ async function openConversation(conversation: Conversation, append = false) {
     messages.value = []
     messageWarnings.value = []
     messageOffset = 0
+    messageCursor = undefined
     moreMessages.value = false
     restoredHistory.value = false
   }
   try {
-    const result = await api.conversationMessages(conversation.id, messageOffset)
+    const query = accountReference.value && (!append || messageCursor)
+      ? { account_ref: accountReference.value, ...messageFilter.value, cursor: messageCursor } : undefined
+    const result = query ? await api.conversationMessages(conversation.id, messageOffset, query)
+      : await api.conversationMessages(conversation.id, messageOffset)
     if (disposed || version !== messageVersion) return
     if (messageAccountRef && result.account_ref !== messageAccountRef) {
       clearHistoryWorkspace()
@@ -205,6 +247,7 @@ async function openConversation(conversation: Conversation, append = false) {
       conversations.value = []
       moreMessages.value = moreConversations.value = false
       accountError.value = '读取账号已切换，请在「账号与读取」确认后重新进入。'
+      errorRequests.value.account = undefined
       return
     }
     messageAccountRef = result.account_ref
@@ -212,6 +255,7 @@ async function openConversation(conversation: Conversation, append = false) {
     const seen = new Set(messages.value.map(message => message.messageId))
     messages.value.push(...result.items.filter(message => !seen.has(message.messageId)))
     messageOffset += result.items.length
+    messageCursor = result.next_cursor
     moreMessages.value = result.has_more
     await nextTick()
     if (!disposed && version === messageVersion && timeline.value) {
@@ -219,7 +263,10 @@ async function openConversation(conversation: Conversation, append = false) {
       setTimelineTop(append ? previousTop + timeline.value.scrollHeight - previousHeight : timeline.value.scrollHeight)
     }
   } catch (error) {
-    if (!disposed && version === messageVersion) messageError.value = (error as Error).message
+    if (!disposed && version === messageVersion) {
+      messageError.value = (error as Error).message
+      errorRequests.value.message = requestIdOf(error)
+    }
   } finally {
     if (!disposed && version === messageVersion) messagesBusy.value = false
   }
@@ -246,6 +293,7 @@ async function syncRoute() {
   messageError.value = ''
   restoredHistory.value = false
   selected.value = undefined
+  clearMessageFilter()
   invalidateDialogs()
   if (!state.session) {
     openingSession.value = false
@@ -254,12 +302,15 @@ async function syncRoute() {
   openingSession.value = true
   try {
     const existing = conversations.value.find(item => item.id === state.session)
-    const conversation = existing ?? { ...(await api.conversationDetails(state.session)), timestamp_ms: 0 }
+    const conversation = existing ?? { ...(await api.conversationDetails(state.session, accountReference.value || undefined)), timestamp_ms: 0 }
     if (disposed || version !== navigationVersion) return
     openingSession.value = false
     await openConversation(conversation)
   } catch (error) {
-    if (!disposed && version === navigationVersion) messageError.value = (error as Error).message
+    if (!disposed && version === navigationVersion) {
+      messageError.value = (error as Error).message
+      errorRequests.value.message = requestIdOf(error)
+    }
   } finally {
     if (!disposed && version === navigationVersion) openingSession.value = false
   }
@@ -285,6 +336,7 @@ async function loadRobotGroups() {
     if (!disposed && version === robotVersion) {
       robotGroups.value = undefined
       robotError.value = (error as Error).message
+      errorRequests.value.robot = requestIdOf(error)
     }
   } finally {
     if (!disposed && version === robotVersion) robotLoading.value = false
@@ -306,7 +358,10 @@ async function configureRobot() {
       await router.push({ path: '/group', query: { group: group.id, returnTo: route.fullPath } })
     }
   } catch (error) {
-    if (!disposed) robotError.value = (error as Error).message
+    if (!disposed) {
+      robotError.value = (error as Error).message
+      errorRequests.value.robot = requestIdOf(error)
+    }
   } finally {
     if (!disposed) robotBusy.value = false
   }
@@ -321,8 +376,25 @@ const membersError = ref('')
 const memberQuery = ref('')
 let membersVersion = 0
 const filteredMembers = computed(() => memberList.value.filter(member =>
-  [member.name, member.id, member.original_name, member.remark].some(
+  [member.name, member.id, member.original_name, member.remark, member.wechat_id, member.group_nickname].some(
     value => value?.toLowerCase().includes(memberQuery.value.trim().toLowerCase()))))
+
+function openSender(message: HistoryMessage) {
+  const sender = message.sender
+  if (!sender.username) return
+  membersVersion++
+  membersBusy.value = false
+  membersError.value = ''
+  membersVisible.value = true
+  memberDetail.value = { ...sender, id: sender.username, name: sender.display_name || sender.username,
+    group_nickname: sender.group_nickname || '' }
+}
+
+function showMemberMessages(member: Member) {
+  filterMember.value = member.id
+  membersVisible.value = false
+  applyMessageFilter()
+}
 
 async function showMembers(id: string) {
   const version = ++membersVersion
@@ -333,10 +405,13 @@ async function showMembers(id: string) {
   memberDetail.value = undefined
   memberList.value = []
   try {
-    const result = await api.groupMembers(id)
+    const result = await api.groupMembers(id, accountReference.value || undefined)
     if (!disposed && version === membersVersion) memberList.value = result
   } catch (error) {
-    if (!disposed && version === membersVersion) membersError.value = (error as Error).message
+    if (!disposed && version === membersVersion) {
+      membersError.value = (error as Error).message
+      errorRequests.value.members = requestIdOf(error)
+    }
   } finally {
     if (!disposed && version === membersVersion) membersBusy.value = false
   }
@@ -354,58 +429,23 @@ async function showDetails() {
   details.value = undefined
   detailsError.value = ''
   try {
-    const result = await api.conversationDetails(selected.value.id)
+    const result = await api.conversationDetails(selected.value.id, accountReference.value || undefined)
     if (!disposed && version === detailsVersion) details.value = result
   } catch (error) {
-    if (!disposed && version === detailsVersion) detailsError.value = (error as Error).message
+    if (!disposed && version === detailsVersion) {
+      detailsError.value = (error as Error).message
+      errorRequests.value.details = requestIdOf(error)
+    }
   }
 }
 
 const exportTarget = ref<Conversation>()
-const exportStart = ref('')
-const exportEnd = ref('')
-const exportBusy = ref(false)
-const exportError = ref('')
-
-function showExport(target: Conversation) {
-  exportTarget.value = target
-  exportStart.value = exportEnd.value = new Intl.DateTimeFormat('sv-SE', {
-    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date())
-  exportError.value = ''
-}
-
-async function exportHistory() {
-  const target = exportTarget.value
-  if (!target || exportBusy.value || !exportStart.value || !exportEnd.value) return
-  if (exportStart.value > exportEnd.value) {
-    exportError.value = '开始日期不能晚于结束日期。'
-    return
-  }
-  exportBusy.value = true
-  exportError.value = ''
-  try {
-    const blob = await downloadChatTranscript(target.id, exportStart.value, exportEnd.value)
-    if (disposed || exportTarget.value?.id !== target.id) return
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = '聊天记录-' + exportStart.value + '-' + exportEnd.value + '.txt'
-    link.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    exportTarget.value = undefined
-  } catch (cause) {
-    if (!disposed) exportError.value = cause instanceof Error ? cause.message : String(cause)
-  } finally {
-    if (!disposed) exportBusy.value = false
-  }
-}
 
 function moreAction(action: string | number | Record<string, unknown> | undefined) {
   if (!selected.value) return
   if (action === 'members') void showMembers(selected.value.id)
   if (action === 'details') void showDetails()
-  if (action === 'export') showExport(selected.value)
+  if (action === 'export') exportTarget.value = selected.value
 }
 
 async function restoreWorkspace(snapshot: HistoryWorkspaceSnapshot) {
@@ -414,13 +454,21 @@ async function restoreWorkspace(snapshot: HistoryWorkspaceSnapshot) {
   conversationOffset = snapshot.conversationOffset
   moreConversations.value = snapshot.moreConversations
   listError.value = snapshot.listError
+  errorRequests.value.list = snapshot.listRequestId
   if (routeState().session === snapshot.selected?.id) {
     selected.value = snapshot.selected
     messages.value = snapshot.messages.slice()
     messageOffset = snapshot.messageOffset
+    messageCursor = snapshot.messageCursor
+    messageFilter.value = snapshot.messageFilter ?? {}
+    filterMember.value = messageFilter.value.member_id || ''
+    const localDate = (ms: number) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(ms)
+    filterStart.value = messageFilter.value.start_ms == null ? '' : localDate(messageFilter.value.start_ms)
+    filterEnd.value = messageFilter.value.end_ms == null ? '' : localDate(messageFilter.value.end_ms - 1)
     moreMessages.value = snapshot.moreMessages
     messageWarnings.value = snapshot.messageWarnings.slice()
     messageError.value = snapshot.messageError
+    errorRequests.value.message = snapshot.messageRequestId
     retryMessagesAppend = snapshot.retryMessagesAppend
     messageAccountRef = snapshot.messageAccountRef
     restoredHistory.value = true
@@ -436,6 +484,7 @@ async function initialize() {
   const version = ++accountVersion
   accountBusy.value = true
   accountError.value = ''
+  errorRequests.value.account = undefined
   ready = false
   try {
     const accounts = await refreshReaderContext(true)
@@ -457,6 +506,7 @@ async function initialize() {
       conversations.value = []
       messages.value = []
       selected.value = undefined
+      clearMessageFilter()
       messageAccountRef = ''
     }
     accountKey = nextKey
@@ -479,7 +529,10 @@ async function initialize() {
     ready = true
     await syncRoute()
   } catch (error) {
-    if (!disposed && version === accountVersion) accountError.value = (error as Error).message
+    if (!disposed && version === accountVersion) {
+      accountError.value = (error as Error).message
+      errorRequests.value.account = requestIdOf(error)
+    }
   } finally {
     if (!disposed && version === accountVersion) accountBusy.value = false
   }
@@ -493,9 +546,11 @@ onBeforeUnmount(() => {
       conversations: conversations.value.slice(), conversationOffset, moreConversations: moreConversations.value,
       listPending: listBusy.value,
       selected: messagesBusy.value ? undefined : selected.value,
-      messages: messages.value.slice(), messageOffset, moreMessages: moreMessages.value,
+      messages: messages.value.slice(), messageOffset, messageCursor, messageFilter: messageFilter.value, moreMessages: moreMessages.value,
       messageAccountRef, messageWarnings: messageWarnings.value.slice(), listError: listError.value,
       messageError: messageError.value, retryMessagesAppend, listScrollTop: conversationList.value?.scrollTop ?? 0,
+      listRequestId: listError.value ? errorRequests.value.list : undefined,
+      messageRequestId: messageError.value ? errorRequests.value.message : undefined,
       timelineScrollTop: timeline.value?.scrollTop ?? 0,
     })
   }
@@ -524,6 +579,7 @@ onBeforeUnmount(() => {
         {{ activeAccount?.nickname || activeAccount?.wechat_id || '读取账号' }}
         <span class="account-link-action">切换账号 ↗</span>
       </RouterLink>
+      <WorkspaceCsvExport v-if="canRead && accountReference" :account-ref="accountReference" />
     </header>
 
     <div v-if="accountBusy" class="workspace-loading" role="status" aria-live="polite">
@@ -538,6 +594,7 @@ onBeforeUnmount(() => {
       <div class="empty-actions">
         <RouterLink class="primary-link" to="/setup">前往账号与读取</RouterLink>
         <a-button @click="initialize">重试连接</a-button>
+        <TroubleshootingLink area="reader-check" :detail="accountError" :request-id="errorRequests.account" />
       </div>
     </section>
 
@@ -560,6 +617,7 @@ onBeforeUnmount(() => {
             <strong>会话读取失败</strong>
             <p>{{ listError }}</p>
             <a-button size="small" @click="loadConversations(!!conversations.length)">重试</a-button>
+            <TroubleshootingLink area="history-conversations" :detail="listError" :request-id="errorRequests.list" />
           </div>
           <div v-else-if="listBusy && !conversations.length" class="list-skeleton" role="status" aria-label="正在读取会话">
             <div v-for="n in 6" :key="n"><span></span><i></i></div>
@@ -573,7 +631,7 @@ onBeforeUnmount(() => {
           <button v-for="conversation in conversations" :key="conversation.id" class="conversation"
             :class="{ active: selected?.id === conversation.id }" :aria-pressed="selected?.id === conversation.id"
             @click="chooseConversation(conversation)">
-            <span class="avatar" :class="{ 'group-avatar': conversation.kind === 'group' }" aria-hidden="true">{{ conversation.name.slice(0, 1) }}</span>
+            <WorkspaceAvatar :name="conversation.name" :url="conversation.avatar_url" />
             <span class="conversation-label">
               <strong>{{ conversation.name }}</strong>
               <small>{{ conversation.kind === 'group' ? '群聊' : '联系人' }}</small>
@@ -612,13 +670,23 @@ onBeforeUnmount(() => {
             </div>
           </header>
 
+          <form v-if="accountReference" class="message-filters" aria-label="定位消息" @submit.prevent="applyMessageFilter">
+            <label>开始日期 <input v-model="filterStart" type="date" /></label>
+            <label>结束日期 <input v-model="filterEnd" type="date" /></label>
+            <label v-if="selected.kind === 'group'">发言者 ID <input v-model="filterMember" maxlength="256" placeholder="可从成员详情选择" /></label>
+            <a-button html-type="submit" size="small" :loading="messagesBusy">定位消息</a-button>
+            <a-button size="small" type="text" @click="clearMessageFilter(); openConversation(selected)">清除条件</a-button>
+          </form>
+
           <div class="chat-notices" aria-live="polite">
             <a-alert v-if="selected.kind === 'group' && robotError" type="error">
               群配置读取失败：{{ robotError }}
               <a-button type="text" size="small" @click="loadRobotGroups">重试</a-button>
+              <TroubleshootingLink area="group-config" :detail="robotError" :request-id="errorRequests.robot" :session-id="selected.id" />
             </a-alert>
             <a-alert v-if="messageError" type="error">
               {{ messageError }} <a-button type="text" size="small" @click="retryMessages">重试读取</a-button>
+              <TroubleshootingLink area="history-messages" :detail="messageError" :request-id="errorRequests.message" :session-id="selected.id" />
             </a-alert>
             <a-alert v-for="warning in messageWarnings" :key="warning" type="warning">{{ warning }}</a-alert>
             <p v-if="restoredHistory" class="restored-note">
@@ -642,7 +710,14 @@ onBeforeUnmount(() => {
             </div>
             <article v-for="message in ordered" :key="message.messageId" class="message-row"
               :class="{ outgoing: message.direction === 'out' }">
-              <small v-if="!isLocationShareEnd(message)">{{ messageAuthor(message) }} · {{ date(message.timestampMs) }}</small>
+              <small v-if="!isLocationShareEnd(message)" class="message-heading">
+                <button v-if="message.sender.username && !message.is_system_notice" class="sender-identity" type="button" @click="openSender(message)">
+                  <WorkspaceAvatar :name="messageAuthor(message)" :url="message.sender.avatar_url" />
+                  <span>{{ messageAuthor(message) }}</span>
+                </button>
+                <span v-else>{{ messageAuthor(message) }}</span>
+                <time>{{ date(message.timestampMs) }}</time>
+              </small>
               <HistoryMessageBody :message="message" />
             </article>
           </div>
@@ -661,6 +736,7 @@ onBeforeUnmount(() => {
             <h2>会话暂时无法读取</h2>
             <p>{{ messageError }}</p>
             <a-button @click="retryMessages">重试</a-button>
+            <TroubleshootingLink area="history-details" :detail="messageError" :request-id="errorRequests.message" :session-id="routeState().session" />
           </template>
           <template v-else>
             <svg class="chat-empty-icon" viewBox="0 0 64 64" fill="none" aria-hidden="true">
@@ -673,41 +749,39 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
-    <a-modal :visible="!!exportTarget" title="导出聊天记录" :footer="false"
-      @cancel="!exportBusy && (exportTarget = undefined)">
-      <form class="export-form" @submit.prevent="exportHistory">
-        <p>{{ exportTarget?.name }} · 北京时间 · Markdown 文本（.txt）</p>
-        <label>开始日期 <input v-model="exportStart" type="date" :max="exportEnd" required :disabled="exportBusy" /></label>
-        <label>结束日期 <input v-model="exportEnd" type="date" :min="exportStart" required :disabled="exportBusy" /></label>
-        <a-alert v-if="exportError" type="error">{{ exportError }}</a-alert>
-        <a-button type="primary" html-type="submit" :loading="exportBusy">下载 TXT</a-button>
-      </form>
-    </a-modal>
+    <WorkspaceExport v-if="exportTarget" :key="accountReference + exportTarget.id" :account-ref="accountReference"
+      :session-id="exportTarget.id" :session-name="exportTarget.name" @close="exportTarget = undefined" />
     <a-modal v-model:visible="membersVisible" :title="memberDetail ? '成员详情' : '群成员'" :width="'min(820px, 94vw)'" :footer="false">
       <a-alert v-if="membersError" type="error">{{ membersError }}
         <a-button v-if="selected" type="text" @click="showMembers(selected.id)">重试</a-button>
+        <TroubleshootingLink area="history-members" :detail="membersError" :request-id="errorRequests.members" :session-id="selected?.id" />
       </a-alert>
       <p v-else-if="membersBusy" role="status">正在读取群成员…</p>
       <template v-else-if="memberDetail">
-        <a-button type="text" @click="memberDetail = undefined">← 返回成员列表</a-button>
+        <a-button v-if="selected?.kind === 'group'" type="text" @click="showMembers(selected.id)">← 返回成员列表</a-button>
+        <div class="identity-profile"><WorkspaceAvatar :name="memberDetail.name" :url="memberDetail.avatar_url" /><strong>{{ memberDetail.name }}</strong></div>
         <dl class="member-profile">
           <dt>成员 ID</dt><dd>{{ memberDetail.id }}</dd>
+          <dt>微信号</dt><dd>{{ memberDetail.wechat_id || '未记录' }}</dd>
           <dt>群昵称</dt><dd>{{ memberDetail.group_nickname || '未设置' }}</dd>
           <dt>微信昵称</dt><dd>{{ memberDetail.original_name || '未设置' }}</dd>
           <dt>本机备注</dt><dd>{{ memberDetail.remark || '未设置' }}</dd>
         </dl>
+        <a-button v-if="selected?.kind === 'group' && accountReference" @click="showMemberMessages(memberDetail)">查看此人在本群的发言</a-button>
       </template>
       <template v-else>
         <div class="member-toolbar">
           <input v-model="memberQuery" placeholder="搜索昵称、备注或成员 ID" aria-label="搜索群成员" />
           <span>显示 {{ filteredMembers.length }} / {{ memberList.length }} 位成员</span>
+          <WorkspaceCsvExport v-if="selected?.kind === 'group'" :account-ref="accountReference" :group-id="selected.id" />
         </div>
         <div class="member-table">
           <table>
             <thead><tr><th scope="col">成员 / ID</th><th scope="col">微信昵称</th><th scope="col">操作</th></tr></thead>
             <tbody>
               <tr v-for="member in filteredMembers" :key="member.id">
-                <td><strong>{{ member.name }}</strong><small>{{ member.id }}</small></td>
+                <td><div class="identity-profile"><WorkspaceAvatar :name="member.name" :url="member.avatar_url" />
+                  <div><strong>{{ member.name }}</strong><small>{{ member.id }}</small></div></div></td>
                 <td>{{ member.original_name || '—' }}</td>
                 <td><a-button type="text" size="small" @click="memberDetail = member">查看详情</a-button></td>
               </tr>
@@ -720,11 +794,14 @@ onBeforeUnmount(() => {
     <a-modal v-model:visible="detailsVisible" title="会话详情" :footer="false">
       <a-alert v-if="detailsError" type="error">{{ detailsError }}
         <a-button type="text" @click="showDetails">重试</a-button>
+        <TroubleshootingLink area="history-details" :detail="detailsError" :request-id="errorRequests.details" :session-id="selected?.id" />
       </a-alert>
       <dl v-else-if="details" class="details">
+        <dt>头像</dt><dd><WorkspaceAvatar :name="details.name" :url="details.avatar_url" /></dd>
         <dt>{{ details.kind === 'group' ? '群名' : '昵称' }}</dt><dd>{{ details.original_name || '未记录' }}</dd>
         <dt>备注名</dt><dd>{{ details.remark || '未设置' }}</dd>
         <dt>{{ details.kind === 'group' ? '群 ID' : '用户 ID' }}</dt><dd>{{ details.id }}</dd>
+        <template v-if="details.kind === 'private'"><dt>微信号</dt><dd>{{ details.wechat_id || '未记录' }}</dd></template>
       </dl>
       <p v-else role="status">正在读取详情…</p>
     </a-modal>
@@ -732,6 +809,12 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.identity-profile, .message-heading, .sender-identity { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.sender-identity { background: none; border: 0; padding: 0; color: inherit; cursor: pointer; font: inherit; --avatar-size: 27px; }
+.sender-identity:hover span { text-decoration: underline; }
+.message-filters { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 12px; padding: 9px 16px; border-bottom: 1px solid var(--color-border-2); }
+.message-filters label { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px; color: var(--color-text-2); }
+.message-filters input { min-width: 0; max-width: 155px; }
 .member-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
 .member-toolbar input { flex: 1 1 240px; min-width: 0; }
 .member-toolbar span, .member-table small { color: var(--color-text-3); }
@@ -747,8 +830,6 @@ onBeforeUnmount(() => {
 .member-profile { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px 20px; padding: 16px; border-radius: 10px; background: var(--color-fill-1); }
 .member-profile dt { color: var(--color-text-3); }
 .member-profile dd { margin: 0; overflow-wrap: anywhere; }
-.export-form { display: grid; gap: 12px; }
-.export-form label { display: grid; gap: 4px; }
 .history-page { max-width: 1440px; margin: auto; padding: 26px clamp(18px, 2.6vw, 36px) 24px; }
 .history-title { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 22px; }
 .eyebrow { margin: 0 0 5px; color: var(--console-muted, #687386); font-size: 11px; letter-spacing: .08em; }
@@ -771,8 +852,6 @@ onBeforeUnmount(() => {
 .conversation { position: relative; width: 100%; display: flex; align-items: center; gap: 10px; text-align: left; background: transparent; padding: 12px 9px; border: 1px solid transparent; border-radius: 7px; }
 .conversation:hover { background: #f7f8fb; }
 .conversation.active { background: #eef3ff; border-color: #dce7ff; }
-.avatar { display: grid; place-items: center; flex: 0 0 36px; height: 36px; border-radius: 10px; background: #eef1f6; color: #667994; font-size: 14px; font-weight: 600; }
-.group-avatar { color: #4765a4; background: #eaf0fc; }
 .conversation-label { min-width: 0; flex: 1; }
 .conversation-label strong, .conversation-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-label strong { font-size: 13px; font-weight: 550; color: var(--console-ink, #192332); }

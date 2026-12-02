@@ -94,3 +94,19 @@ test('filters round trip through URL and pagination only appends matching pages'
   assert.equal(requests.at(-1).get('cursor'), 'page2')
   assert.deepEqual(vm.events.value.map(e => e.id), ['newest', 'older'])
 })
+
+test('business failure prompt opens the selected payload and only its run', async t => {
+  const first = { ...sample('b-first'), run_id: 'first-run', payload_bytes: 32 }
+  const second = { ...sample('b-second'), run_id: 'second-run', payload_bytes: 38 }
+  const { vm, route, clipboard } = mount(t, {
+    runtimeLogs: async () => ({ items: [second, first], next_cursor: null }),
+    runtimeLog: async id => ({ repository_path: 'D:/fixture', event: id === first.id ? first : second, related: [] }),
+  }, { event_id: first.id, source: 'business' })
+  route.query = { event_id: second.id, source: 'business' }
+  await tick()
+  await vm.copyPrompt()
+  assert.match(clipboard(), /\/runtime-logs\/b-second\/payload/)
+  assert.match(clipboard(), /\/runtime-logs\/runs\/second-run/)
+  assert.match(clipboard(), /next_offset/)
+  assert.doesNotMatch(clipboard(), /first|fixture-private/)
+})

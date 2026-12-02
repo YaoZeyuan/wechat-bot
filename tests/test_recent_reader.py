@@ -4,10 +4,12 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from sqlcipher3 import dbapi2
 import zstandard
 
+from server import business_logs
 from server.ciphertalk import SourceError
 from server.recent_reader import recent_messages
 from server.sqlcipher_reader import SqlCipherReader
@@ -82,6 +84,23 @@ class RecentReaderTests(unittest.TestCase):
         self.assertEqual([row["sender"] for row in rows], ["member", "member", "member"])
         self.assertEqual(rows[0]["text"], "普通文本提到拍一拍")
         self.assertEqual(rows[2]["text"], '"测试甲" 拍了拍 "测试乙"')
+
+    def test_recent_business_log_records_display_values_and_sql_rows_without_resource_credentials(self):
+        self.shard(0, "fixture@chatroom", [
+            (1, 1, 1, 1, "member:\n收到"),
+            (2, 2, 2, 47, '<msg><emoji aeskey="fixture-resource-secret" md5="sample"/></msg>'),
+        ])
+        logs = business_logs.BusinessLog(self.root / "business")
+        with patch.object(business_logs, "_store", logs):
+            rows, warnings = self.read(3)
+        self.assertEqual(warnings, [])
+        self.assertEqual(rows[1]["text"], "收到")
+        events, _ = logs.events()
+        self.assertTrue(any(item["operation"] == "sql.query" and item["phase"] == "rows" for item in events))
+        self.assertEqual(len({item["run_id"] for item in events}), 1)
+        raw = [logs.payload(item["id"], 0, 8192)["text"] for item in events]
+        self.assertIn("收到", "".join(raw))
+        self.assertNotIn("fixture-resource-secret", "".join(raw))
 
     def test_partial_results_empty_database_and_missing_keys(self):
         absent = self.shard(0, "first", [(1, 1, 1, 1, "a")])

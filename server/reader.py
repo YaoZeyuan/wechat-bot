@@ -22,7 +22,7 @@ from threading import Lock, RLock
 from tempfile import NamedTemporaryFile
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
-from pydantic import BaseModel, Field, SecretStr
+from pydantic import BaseModel, Field, SecretStr, computed_field
 
 from .ciphertalk import SourceError
 from .sqlcipher_reader import SqlCipherReader
@@ -39,6 +39,9 @@ from .plugins import HANDLERS, PLUGINS
 from . import group_plugins as builtin_plugins
 from .polling import incoming_text, message_id, poll_group
 from .reply import SendTask
+from .business_logs import business_operation
+from .history_query import HistoryQueryError, query_history
+from .workspace_exports import mount_workspace_exports
 
 router = APIRouter(prefix="/api/reader", tags=["desktop reader"])
 local_history_router = APIRouter()
@@ -277,7 +280,8 @@ def poll_once(generation: int | None = None):
         if not reader_status["enabled"] or generation != monitoring_generation:
             break
         try:
-            poll_group(source, automation, group_id, source_id)
+            with business_operation("history.poll", {"account_ref": source_id, "group_id": group_id}) as operation:
+                operation.result({"processed": poll_group(source, automation, group_id, source_id)})
         except SourceError as exc:
             errors.append(str(exc))
             log.warning("desktop_group_poll_failed", group_id=group_id, error=str(exc))
@@ -575,7 +579,16 @@ def open_local_account(selected: ReaderProfile | None, count: int) -> SqlCipherR
 
 
 def local_account_id(source):
-    return hashlib.sha256(f"{source.account}\0{source.root}".encode()).hexdigest()[:24]
+    return account_reference(source.account, source.root)
+
+
+def account_reference(account, root):
+    return hashlib.sha256(f"{account}\0{root}".encode()).hexdigest()[:24]
+
+
+def current_account_reference():
+    _, selected = local_account_choices()
+    return account_reference(selected.account, storage_path(Path(selected.database_path))) if selected else None
 
 
 class LocalAccountDisplay(ReaderProfile):
@@ -584,6 +597,11 @@ class LocalAccountDisplay(ReaderProfile):
     avatar_url: str = ""
     current_login: bool = False
     keys_available: bool = False
+
+    @computed_field
+    @property
+    def account_ref(self) -> str:
+        return account_reference(self.account, storage_path(Path(self.database_path)))
 
 
 class AccountCatalog(BaseModel):
@@ -653,7 +671,7 @@ def selected_catalog_account(items):
 def save_account_catalog(catalog):
     global _account_catalog_memory
     path = profile_path.with_name("account-cache.json")
-    save_local_json(path, catalog.model_dump())
+    save_local_json(path, catalog.model_dump(exclude={"items": {"__all__": {"account_ref"}}}))
     stat = path.stat()
     _account_catalog_memory = (path, stat.st_mtime_ns, stat.st_size, catalog.model_copy(deep=True))
 
@@ -1136,9 +1154,25 @@ def list_group_plugins(group_id: str) -> list[dict]:
 
 
 @router.get("/monitored-groups/{group_id}/members")
-def list_group_members(group_id: str) -> list[dict]:
+def list_group_members(group_id: str, account_ref: str | None = None) -> list[dict]:
     source = history_source()
+    actual_ref = local_account_id(source)
+    if account_ref and actual_ref != account_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新页面")
+    result = workspace_group_members(source, group_id)
+    if account_ref and current_account_reference() != actual_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新页面")
+    return result
+
+
+def workspace_group_members(source, group_id):
     try:
+        if hasattr(source, "group_member_profiles"):
+            with business_operation("history.members", {"account_ref": local_account_id(source), "group_id": group_id}) as operation:
+                result = sorted(source.group_member_profiles(group_id), key=lambda member: (member["name"].casefold(), member["id"]))
+                add_avatar_links(source, result)
+                operation.result(result)
+                return result
         ids = sorted(source.group_members(group_id))
         names = source.group_nicknames(group_id)
         contacts = {}
@@ -1147,7 +1181,7 @@ def list_group_members(group_id: str) -> list[dict]:
     except SourceError as exc:
         raise HTTPException(502, str(exc)) from exc
     return sorted([
-        {"id": user_id, "name": names.get(user_id) or contacts.get(user_id, {}).get("original_name") or user_id,
+        {"id": user_id, "name": contacts.get(user_id, {}).get("remark") or names.get(user_id) or contacts.get(user_id, {}).get("original_name") or user_id,
          "group_nickname": names.get(user_id) or "", **contacts.get(user_id, {})}
         for user_id in ids
     ], key=lambda member: (member["name"].casefold(), member["id"]))
@@ -1183,32 +1217,52 @@ def update_group_plugin(group_id: str, plugin_id: str, settings: GroupPluginSett
 
 
 @router.get("/history/details")
-def browse_details(session_id: str = Query(min_length=1, max_length=256)) -> dict:
+def browse_details(session_id: str = Query(min_length=1, max_length=256), account_ref: str | None = None) -> dict:
     try:
-        details = history_source().conversation_details([session_id]).get(session_id, {})
+        source = history_source()
+        if account_ref and local_account_id(source) != account_ref:
+            raise HTTPException(409, "读取账号已切换，请刷新页面")
+        with business_operation("history.details", {"account_ref": local_account_id(source), "session_id": session_id}) as operation:
+            details = source.conversation_details([session_id]).get(session_id, {})
+            if hasattr(source, "contact_profiles"):
+                details.update(next(iter(source.contact_profiles([session_id])), {}))
+                add_avatar_links(source, [details])
+            operation.result(details)
     except SourceError as exc:
         log.warning("chat_history_read_failed", area="details", error=str(exc))
         raise HTTPException(502, str(exc)) from None
     original = details.get("original_name", "")
     remark = details.get("remark", "")
     log.info("chat_history_read", area="details", count=int(bool(details)))
+    if account_ref and current_account_reference() != account_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新页面")
     return {
         "id": session_id, "kind": "group" if session_id.endswith("@chatroom") else "private",
         "original_name": original, "remark": remark, "name": remark or original or session_id,
+        "wechat_id": details.get("wechat_id", ""), "avatar_url": details.get("avatar_url", ""),
     }
 
 
 @router.get("/history/conversations")
 def browse_conversations(
     q: str = Query("", max_length=100), kind: Literal["all", "private", "group"] = "all",
-    offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100), account_ref: str | None = None,
 ) -> dict:
     try:
-        result = history_source().conversations(q=q, kind=kind, offset=offset, limit=limit)
+        source = history_source()
+        if account_ref and local_account_id(source) != account_ref:
+            raise HTTPException(409, "读取账号已切换，请刷新页面")
+        with business_operation("history.conversations", {"account_ref": local_account_id(source), "q": q, "kind": kind,
+                                                         "offset": offset, "limit": limit}) as operation:
+            result = source.conversations(q=q, kind=kind, offset=offset, limit=limit)
+            add_avatar_links(source, result["items"])
+            operation.result(result)
     except SourceError as exc:
         log.warning("chat_history_read_failed", area="conversations", error=str(exc))
         raise HTTPException(502, str(exc)) from None
     log.info("chat_history_read", area="conversations", count=len(result["items"]))
+    if account_ref and current_account_reference() != account_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新页面")
     return result
 
 
@@ -1233,20 +1287,92 @@ def export_chat_history(
 def browse_messages(
     session_id: str = Query(min_length=1, max_length=256),
     offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100),
-    response: Response = None,
+    response: Response = None, account_ref: str | None = None,
+    member_id: str | None = Query(None, min_length=1, max_length=256),
+    start_ms: int | None = Query(None, ge=0), end_ms: int | None = Query(None, ge=0),
+    cursor: str | None = Query(None, max_length=4096),
 ) -> dict:
     if response is not None:
         response.headers["Cache-Control"] = "no-store"
     try:
         source = history_source()
-        result = source.history(session_id, offset=offset, limit=limit)
-        result["account_ref"] = local_account_id(source)
+        actual_ref = local_account_id(source)
+        if account_ref:
+            result = query_history(source, account_ref=account_ref, current_account_ref=actual_ref,
+                                   session_id=session_id, member_id=member_id, start_ms=start_ms, end_ms=end_ms,
+                                   limit=limit, cursor=cursor, verify_account=current_account_reference)
+        else:
+            if any(value is not None for value in (member_id, start_ms, end_ms, cursor)):
+                raise HTTPException(422, "筛选消息时必须指定账号引用")
+            result = source.history(session_id, offset=offset, limit=limit)
+            result["account_ref"] = actual_ref
         result["warnings"] = attach_message_images(source, result["items"], session_id=session_id)
+        add_avatar_links(source, [message["sender"] for message in result["items"] if message.get("sender")])
+        if account_ref and current_account_reference() != account_ref:
+            raise HTTPException(409, "读取账号已切换，请刷新页面")
+    except HistoryQueryError as exc:
+        raise HTTPException(exc.status, str(exc)) from None
     except SourceError as exc:
         log.warning("chat_history_read_failed", area="messages", error=str(exc))
         raise HTTPException(502, str(exc)) from None
     log.info("chat_history_read", area="messages", count=len(result["items"]))
     return result
+
+
+def query_mcp_history(*, account_ref, **filters):
+    try:
+        source = history_source()
+        return query_history(source, account_ref=account_ref, current_account_ref=local_account_id(source),
+                             verify_account=current_account_reference, **filters)
+    except SourceError as exc:
+        raise HistoryQueryError(502, str(exc)) from None
+
+
+def add_avatar_links(source, people):
+    if not hasattr(source, "contact_avatar"):
+        return
+    account_ref = local_account_id(source)
+    for person in people:
+        user_id = person.get("id") or person.get("username")
+        if user_id and not person.get("avatar_url"):
+            person["avatar_url"] = "/api/reader/history/avatar?" + urlencode({"account_ref": account_ref, "member_id": user_id})
+
+
+@router.get("/history/avatar")
+def workspace_contact_avatar(account_ref: str = Query(min_length=24, max_length=24),
+                             member_id: str = Query(min_length=1, max_length=256)):
+    try:
+        source = history_source()
+        if local_account_id(source) != account_ref:
+            raise HTTPException(409, "读取账号已切换，请刷新页面")
+        avatar = source.contact_avatar(member_id)
+    except SourceError as exc:
+        raise HTTPException(502, str(exc)) from None
+    if current_account_reference() != account_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新页面")
+    if not avatar:
+        raise HTTPException(404, "本机没有此头像")
+    data, media_type = avatar
+    return Response(data, media_type=media_type, headers={"Cache-Control": "private, max-age=300", "X-Content-Type-Options": "nosniff"})
+
+
+def export_image_keys(source):
+    accounts, selected = local_account_choices()
+    if not selected or local_account_id(source) != current_account_reference():
+        raise SourceError("读取账号已切换，请重新发起导出")
+    catalog = account_catalog()
+    keys = load_image_keys(profile_path.parent, selected.account,
+                           allow_shared=len(accounts) == 1 and catalog.inventory_complete and len(catalog.items) == 1)
+    profile = matching_profile(selected)
+    if profile:
+        for field in ("image_xor_key", "image_aes_key"):
+            keys.setdefault(field, getattr(profile, field).get_secret_value())
+    return keys
+
+
+mount_workspace_exports(router, history_source=lambda: history_source(), local_account_id=local_account_id,
+                        list_group_members=workspace_group_members, export_root=profile_path.parent / "exports",
+                        local_data=profile_path.parent, image_keys=export_image_keys)
 
 
 def get_profile():

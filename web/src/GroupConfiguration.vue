@@ -5,6 +5,7 @@ import { Empty as AEmpty, InputSearch as AInputSearch } from '@arco-design/web-v
 import { api, type Conversation, type MonitoredGroup } from './api'
 import ReaderRules from './ReaderRules.vue'
 import GroupMonitoring from './GroupMonitoring.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -104,7 +105,9 @@ onUnmounted(() => { disposed = true; loadVersion++ })
         <a-input-search v-model="listQuery" placeholder="查找已配置的群" aria-label="查找已配置的群" allow-clear />
         <div class="group-filters" aria-label="群状态筛选"><button v-for="item in [{ id: 'all', name: '全部' }, { id: 'enabled', name: '已启用' }, { id: 'paused', name: '已暂停' }]" :key="item.id" :class="{ selected: filter === item.id }" :aria-pressed="filter === item.id" @click="filter = item.id">{{ item.name }}</button></div>
       </div>
-      <a-alert v-if="error" type="error">{{ error }} <a-button type="text" @click="load">重试</a-button></a-alert>
+      <a-alert v-if="error" type="error">{{ error }} <a-button type="text" @click="load">重试</a-button>
+        <TroubleshootingLink area="group-config" :detail="error" />
+      </a-alert>
       <div v-else-if="loading && !groups.length" class="empty-state" role="status"><span class="loading-bar"></span><p>正在读取群配置…</p></div>
       <div v-else-if="!groups.length" class="empty-state"><span class="empty-symbol" aria-hidden="true">#</span><h3>从一个群开始</h3><p>选择测试群，配置插件后再启用机器人。</p><a-button type="primary" @click="openAdd">添加第一个群</a-button><RouterLink to="/history">先看看聊天记录 →</RouterLink></div>
       <ul v-else-if="visibleGroups.length" class="group-list">
@@ -122,7 +125,9 @@ onUnmounted(() => { disposed = true; loadVersion++ })
     <a-modal :visible="adding" title="添加并配置群" :footer="false" :closable="!busy" :esc-to-close="!busy" :mask-closable="false" @cancel="!busy && (adding = false)">
       <p class="dialog-intro">从当前读取账号的群聊中选择。新群先保持暂停，不会立即开始处理消息。</p>
       <a-input-search v-model="query" placeholder="搜索群名或群 ID" aria-label="搜索可添加的群" search-button :disabled="busy" @search="search()" />
-      <a-alert v-if="dialogError" type="error">{{ dialogError }} <a-button type="text" :disabled="busy" @click="search()">重试</a-button></a-alert>
+      <a-alert v-if="dialogError" type="error">{{ dialogError }} <a-button type="text" :disabled="busy" @click="search()">重试</a-button>
+        <TroubleshootingLink area="group-config" :detail="dialogError" />
+      </a-alert>
       <p v-if="busy && !candidates.length" class="dialog-intro" role="status">正在读取群聊…</p>
       <ul class="candidate-list">
         <li v-for="group in candidates" :key="group.id"><span class="group-avatar" aria-hidden="true">{{ group.name.slice(0, 1) }}</span><div class="identity"><strong>{{ group.name }}</strong><small>{{ group.id }}</small></div><a-button size="small" :disabled="busy || groups.some(item => item.group_id === group.id)" @click="addGroup(group)">{{ groups.some(item => item.group_id === group.id) ? '已添加' : '添加并配置' }}</a-button></li>

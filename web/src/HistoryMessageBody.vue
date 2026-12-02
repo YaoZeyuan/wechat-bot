@@ -88,7 +88,7 @@ function linkText(url: string) {
   width: 9px; height: 9px; transform: rotate(45deg); background: inherit;
 }
 .card-tail.outgoing::before { left: auto; right: -4px; }
-.bubble.link-card { width: min(296px, 100%); max-width: 100%; padding: 12px; border: 0; border-radius: 7px; background: #ededf0; }
+.bubble.link-card { width: 368px; max-width: 100%; padding: 12px; border: 0; border-radius: 7px; background: #ededf0; }
 .shared-link { display: grid; gap: 6px; min-width: 0; }
 .link-title, .link-description {
   display: -webkit-box;

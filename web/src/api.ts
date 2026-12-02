@@ -70,6 +70,7 @@ export interface Conversation {
   name: string
   kind: 'group' | 'private'
   timestamp_ms: number
+  avatar_url?: string
 }
 
 export interface LocalReaderAccount {
@@ -77,6 +78,7 @@ export interface LocalReaderAccount {
   database_path: string
   current_login: boolean
   keys_available: boolean
+  account_ref?: string
   nickname?: string | null
   wechat_id?: string | null
   avatar_url?: string | null
@@ -194,7 +196,8 @@ export interface HistoryMessage extends ActivityMessage {
   link?: { url: string; title: string; description: string; source: string; cover: string } | null
   file_name?: string | null
   type_code: number
-  sender: { username: string | null; display_name: string | null }
+  sender: { username: string | null; display_name: string | null; avatar_url?: string; group_nickname?: string;
+    remark?: string; original_name?: string; wechat_id?: string }
   image?: ReaderImage | null
   emoji?: ReaderEmoji | null
   mini_program?: ReaderMiniProgram | null
@@ -242,6 +245,31 @@ export interface ConversationDetails {
   kind: 'private' | 'group'
   original_name: string
   remark: string
+  avatar_url?: string
+  wechat_id?: string
+}
+
+export interface HistoryQuery {
+  account_ref: string
+  member_id?: string
+  start_ms?: number
+  end_ms?: number
+  cursor?: string
+}
+
+export interface UserPlugin {
+  id: string
+  name: string
+  enabled: boolean
+  triggers: string[]
+  settings: Record<string, unknown>
+}
+
+export interface UserPluginPreview {
+  run_id: string
+  matched_trigger: string | null
+  operations: ({ task_id: string; type: 'text'; text: string } |
+    { task_id: string; type: 'file'; attachment: { name: string; path: string; bytes: number } })[]
 }
 
 type TrialSettings = { trial_warning_hours?: number; trial_auto_warn?: boolean; trial_intro?: string; trial_summary?: string; trial_judges?: string; trial_clerk?: string; trial_hours?: number; trial_limit?: number; trial_cooldown?: number; trial_prompt?: string }
@@ -285,6 +313,19 @@ export interface ReaderStatus {
   mock_enabled: boolean
 }
 
+class ApiRequestError extends Error {
+  readonly requestId: string | undefined
+
+  constructor(detail: string, requestId: string | undefined) {
+    super(detail)
+    this.requestId = requestId
+  }
+}
+
+export function requestIdOf(cause: unknown): string | undefined {
+  return cause instanceof ApiRequestError ? cause.requestId : undefined
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(`${BASE}${path}`, {
     ...init,
@@ -294,11 +335,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     let detail = `${response.status} ${response.statusText}`
     try {
       const body = (await response.json()) as { detail?: string }
-      if (body.detail) detail = body.detail
+      if (typeof body.detail === 'string' && body.detail) detail = body.detail
     } catch {
       detail = `${detail}（响应不是 JSON）`
     }
-    throw new Error(detail)
+    throw new ApiRequestError(detail, response.headers.get('X-Request-ID') || undefined)
   }
   return (await response.json()) as T
 }
@@ -322,6 +363,8 @@ export interface SenderHistoryItem {
 }
 
 export const api = {
+  workspaceLocation: (signal: AbortSignal) =>
+    request<{ repository_path: string; server_path: string }>('/workspace/location', { signal, cache: 'no-store' }),
   runtimeLogs: (query: URLSearchParams, signal: AbortSignal) =>
     request<RuntimeLogPage>('/runtime-logs?' + query.toString(), { signal, cache: 'no-store' }),
   runtimeLog: (id: string, signal: AbortSignal) =>
@@ -398,12 +441,23 @@ export const api = {
     request<Omit<GroupPlugin, 'enabled'> & { default_enabled: boolean }>(`/reader/plugins/${encodeURIComponent(pluginId)}`, {
       method: 'PUT', body: JSON.stringify(settings),
     }),
-  conversationDetails: (session_id: string) =>
-    request<ConversationDetails>(`/reader/history/details?${new URLSearchParams({ session_id })}`),
+  conversationDetails: (session_id: string, account_ref?: string) =>
+    request<ConversationDetails>(`/reader/history/details?${new URLSearchParams({ session_id, ...(account_ref ? { account_ref } : {}) })}`),
   groupPlugins: (groupId: string) =>
     request<GroupPlugin[]>(`/reader/monitored-groups/${encodeURIComponent(groupId)}/plugins`),
-  groupMembers: (groupId: string) => request<{ id: string; name: string; group_nickname: string; original_name?: string; remark?: string }[]>(
-    `/reader/monitored-groups/${encodeURIComponent(groupId)}/members`),
+  userPlugins: (group_id: string, account_ref: string) =>
+    request<{ items: UserPlugin[]; directory: string; issues: { directory: string; error: string }[] }>(
+      `/reader/user-plugins?${new URLSearchParams({ group_id, account_ref })}`),
+  saveUserPlugin: (group_id: string, account_ref: string, plugin: UserPlugin) =>
+    request<{ enabled: boolean }>(`/reader/user-plugins/${plugin.id}?${new URLSearchParams({ group_id, account_ref })}`, {
+      method: 'PUT', body: JSON.stringify({ enabled: plugin.enabled, settings: plugin.settings }),
+    }),
+  previewUserPlugin: (group_id: string, account_ref: string, pluginId: string, text: string, preview_id: string) =>
+    request<UserPluginPreview>(`/reader/user-plugins/${pluginId}/preview?${new URLSearchParams({ group_id })}`, {
+      method: 'POST', body: JSON.stringify({ account_ref, text, preview_id }),
+    }),
+  groupMembers: (groupId: string, accountRef?: string) => request<{ id: string; name: string; group_nickname: string; original_name?: string; remark?: string; wechat_id?: string; avatar_url?: string }[]>(
+    `/reader/monitored-groups/${encodeURIComponent(groupId)}/members${accountRef ? '?' + new URLSearchParams({ account_ref: accountRef }) : ''}`),
   saveGroupPlugin: (groupId: string, pluginId: string, enabled: boolean, assistant_name?: string | null, intro_reply?: string | null, history_count?: number, max_chars?: number, admin_ids?: string[], trial?: TrialSettings) =>
     request<GroupPlugin>(`/reader/monitored-groups/${encodeURIComponent(groupId)}/plugins/${encodeURIComponent(pluginId)}`, {
       method: 'PUT', body: JSON.stringify({ enabled, assistant_name, intro_reply, history_count, max_chars, admin_ids, ...trial }),
@@ -417,14 +471,19 @@ export const api = {
     request<{ items: { sessionId: string; displayName: string; original_name: string; remark: string }[]; hasMore: boolean }>(
       `/reader/groups?${new URLSearchParams({ q })}`,
     ),
-  conversations: (q: string, kind: string, offset: number) =>
+  conversations: (q: string, kind: string, offset: number, account_ref?: string) =>
     request<{ items: Conversation[]; has_more: boolean }>(
-      `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset) })}`,
+      `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset), ...(account_ref ? { account_ref } : {}) })}`,
     ),
-  conversationMessages: (session_id: string, offset: number) =>
-    request<{ items: HistoryMessage[]; has_more: boolean; warnings?: string[]; account_ref: string }>(
-      `/reader/history/messages?${new URLSearchParams({ session_id, offset: String(offset) })}`,
-    ),
+  conversationMessages: (session_id: string, offset: number, query?: HistoryQuery) => {
+    const params = new URLSearchParams({ session_id, offset: String(offset) })
+    if (query) for (const [key, value] of Object.entries(query)) {
+      if (value != null && value !== '') params.set(key, String(value))
+    }
+    return request<{ items: HistoryMessage[]; has_more: boolean; warnings?: string[]; account_ref: string; next_cursor?: string }>(
+      `/reader/history/messages?${params}`,
+    )
+  },
   localReaderAccounts: () =>
     request<LocalReaderAccounts>('/reader/local-accounts'),
   refreshLocalReaderAccounts: () =>

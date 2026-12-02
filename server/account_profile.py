@@ -54,7 +54,7 @@ def _owner_contact(source: SqlCipherReader) -> dict:
     return {}
 
 
-def read_contact_profile(source: SqlCipherReader) -> dict[str, str]:
+def read_contact_profile(source: SqlCipherReader, *, include_avatar=True) -> dict[str, str]:
     profile = {}
     contact = _owner_contact(source)
 
@@ -64,6 +64,8 @@ def read_contact_profile(source: SqlCipherReader) -> dict[str, str]:
     wechat_id = contact.get("alias")
     if isinstance(wechat_id, str) and wechat_id.strip():
         profile["wechat_id"] = wechat_id.strip()
+    if not include_avatar:
+        return profile
     avatar = wechat_avatar_url(contact.get("small_head_url")) or wechat_avatar_url(contact.get("big_head_url"))
     try:
         with source.open(source.root / "head_image" / "head_image.db") as db:

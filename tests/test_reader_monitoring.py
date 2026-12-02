@@ -54,6 +54,31 @@ class ReaderMonitoringTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.state["enabled"])
         self.assertFalse(self.bot.monitoring_enabled())
 
+    async def test_one_second_polling_waits_for_the_previous_read(self):
+        self.bot.set_monitoring(True, 1)
+        entered, release, ran_again = threading.Event(), threading.Event(), threading.Event()
+
+        def poll(generation):
+            if entered.is_set():
+                ran_again.set()
+            else:
+                entered.set()
+                if not release.wait(4):
+                    raise AssertionError("测试轮询没有释放")
+            return True
+
+        with patch.object(reader, "poll_once", side_effect=poll):
+            async with reader.reader_lifespan(None):
+                try:
+                    await self.wait_until(entered.is_set)
+                    await asyncio.sleep(1.05)
+                    self.assertEqual(reader.status()["interval_seconds"], 1)
+                    self.assertFalse(ran_again.is_set())
+                    release.set()
+                    await self.wait_until(ran_again.is_set)
+                finally:
+                    release.set()
+
     async def wait_until(self, condition):
         async def wait():
             while not condition():

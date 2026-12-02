@@ -16,7 +16,7 @@ import uvicorn
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from server import runtime_logs
+from server import business_logs, runtime_logs
 
 
 def fixture(directory):
@@ -38,6 +38,19 @@ def fixture(directory):
         db.execute("CREATE TABLE sender_history (job_id TEXT PRIMARY KEY)")
         db.executemany("INSERT INTO sender_history VALUES (?)", ((job["id"],) for job in jobs))
     (directory / "server.log").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+    business_logs.enable_business_logging(directory)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE TABLE fixture_messages (message_id INTEGER, body TEXT)")
+        db.executemany("INSERT INTO fixture_messages VALUES (?, ?)", [(1, "第一次请求的记录"), (2, "第二次请求的记录")])
+        for attempt in (1, 2):
+            try:
+                with business_logs.business_operation("fixture.history", {"attempt": attempt, "session_id": "fixture@chatroom"}):
+                    business_logs.execute_business_sql(
+                        db, "SELECT body FROM fixture_messages WHERE message_id=?", (attempt,),
+                    ).fetchall()
+                    raise TimeoutError("合成查询超时")
+            except TimeoutError:
+                pass
     return jobs
 
 

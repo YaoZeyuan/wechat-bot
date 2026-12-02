@@ -40,9 +40,9 @@ class MessageSummaryTests(unittest.TestCase):
             with self.subTest(value=value):
                 raw = f'fixture-user:\n<msg><voicemsg voicelength="{value}"/></msg>'
                 for content in (raw, raw.encode(), zstandard.ZstdCompressor().compress(raw.encode())):
-                    self.check_summary(34, content, ("voice", f"语音:{label}秒", ""))
+                    self.check_summary(34, content, ("voice", f"语音消息:{label}秒", ""))
         self.check_summary(34, '\ufeff<voicemsg voicelength="7500"/>'.encode(),
-                           ("voice", "语音:7.5秒", ""))
+                           ("voice", "语音消息:7.5秒", ""))
 
     def test_invalid_missing_and_oversized_voice_metadata_fall_back_to_typed_summary(self):
         oversize = '<msg><voicemsg voicelength="7500"/><!--' + ("x" * MAX_XML_SIZE) + "--></msg>"
@@ -55,7 +55,7 @@ class MessageSummaryTests(unittest.TestCase):
             zstandard.ZstdCompressor().compress(oversize.encode()),
             zstandard.ZstdCompressor(write_content_size=False).compress(oversize.encode()),
         ):
-            self.check_summary(34, raw, ("voice", "语音", ""))
+            self.check_summary(34, raw, ("voice", "语音消息", ""))
 
     def test_video_duration_uses_playlength_seconds_and_accumulates_minutes(self):
         for duration, expected in ((5, "00:05"), (12, "00:12"), (59, "00:59"),

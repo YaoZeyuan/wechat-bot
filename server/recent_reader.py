@@ -5,6 +5,7 @@ import heapq
 import re
 from itertools import chain
 
+from .business_logs import business_operation, execute_business_sql
 from .ciphertalk import SourceError
 from .sqlcipher_reader import STRUCTURED_MESSAGE_FIELDS, SqlCipherReader
 
@@ -37,7 +38,7 @@ def _shard_messages(source, path, limit):
                 fields = {row[1] for row in db.execute(f'PRAGMA table_info("{table}")')}
                 columns[table] = fields
                 sequence = "sort_seq" if "sort_seq" in fields else "create_time"
-                for stamp, seq, local_id in db.execute(f"""
+                for stamp, seq, local_id in execute_business_sql(db, f"""
                     SELECT create_time, {sequence}, local_id FROM "{table}"
                     ORDER BY create_time DESC, {sequence} DESC, local_id DESC LIMIT ?
                 """, (limit,)):
@@ -50,7 +51,7 @@ def _shard_messages(source, path, limit):
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='Name2Id' COLLATE NOCASE"
         ).fetchone()
         wanted = {position[-1][4:].lower() for position in winners}
-        sessions = _match_sessions(db.execute("SELECT user_name FROM Name2Id"), wanted) if has_names else {}
+        sessions = _match_sessions(execute_business_sql(db, "SELECT user_name FROM Name2Id"), wanted) if has_names else {}
         messages = []
         for position in winners:
             _, _, _, local_id, table = position
@@ -61,11 +62,11 @@ def _shard_messages(source, path, limit):
             join = "LEFT JOIN Name2Id n ON n.rowid=m.real_sender_id" if has_names and "real_sender_id" in fields else ""
             sender = "n.user_name" if join else "NULL"
             msg_source = "m.source" if "source" in fields else "NULL"
-            row = db.execute(f"""
+            row = execute_business_sql(db, f"""
                 SELECT m.local_id, m.local_type, m.create_time, {content} AS message_content,
                        {sender} AS user_name, {msg_source} AS message_source
                 FROM "{table}" m {join} WHERE m.local_id=? LIMIT 1
-            """, (local_id,)).fetchone()
+            """, (local_id,), record_columns=("local_id", "local_type", "create_time", "user_name")).fetchone()
             if row is None:
                 continue
             message = source.message(row, shard)
@@ -88,6 +89,13 @@ def _shard_messages(source, path, limit):
 
 
 def recent_messages(source: SqlCipherReader, limit: int) -> tuple[list[dict], list[str]]:
+    with business_operation("history.recent", {"account": source.account, "limit": limit}) as op:
+        items, warnings = _recent_messages(source, limit)
+        op.result({"count": len(items), "items": items, "warnings": warnings})
+        return items, warnings
+
+
+def _recent_messages(source, limit):
     if not 1 <= limit <= 100:
         raise SourceError("最近消息条数必须在 1 至 100 之间")
     shards = sorted(path for path in (source.root / "message").glob("message_*.db")
@@ -120,7 +128,7 @@ def recent_messages(source: SqlCipherReader, limit: int) -> tuple[list[dict], li
             continue
         try:
             with source.open(path) as db:
-                matches = _match_sessions(db.execute(statement), missing)
+                matches = _match_sessions(execute_business_sql(db, statement), missing)
         except SourceError:
             continue
         session_names.update(matches)

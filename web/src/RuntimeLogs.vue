@@ -8,7 +8,7 @@ const router = useRouter()
 const route = useRoute()
 const param = (name: string) => typeof route.query[name] === 'string' ? route.query[name] as string : ''
 const selectedId = computed(() => param('event_id'))
-const filterKeys = ['level', 'module', 'event', 'reference', 'start', 'end', 'failed_only'] as const
+const filterKeys = ['source', 'level', 'module', 'event', 'reference', 'start', 'end', 'failed_only'] as const
 const applied = computed(() => {
   const params = new URLSearchParams()
   for (const key of filterKeys) if (param(key)) params.set(key, param(key))
@@ -22,7 +22,7 @@ function localInput(iso: string) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
 }
 function fromUrl() {
-  return { level: param('level'), module: param('module'), event: param('event'), reference: param('reference'),
+  return { source: param('source'), level: param('level'), module: param('module'), event: param('event'), reference: param('reference'),
     start: localInput(param('start')), end: localInput(param('end')), failures: param('failed_only') === 'true' }
 }
 const form = ref(fromUrl())
@@ -31,12 +31,19 @@ const cursor = ref<string | null>(null)
 const listBusy = ref(false)
 const listError = ref('')
 const formError = ref('')
+const recordingError = ref('')
 const detail = ref<RuntimeLogDetail>()
 const detailBusy = ref(false)
 const detailError = ref('')
 const copyStatus = ref<'idle' | 'copied' | 'manual'>('idle')
+const payload = ref<{ text: string; next_offset: number | null; total_bytes: number }>()
+const payloadOffset = ref(0)
+const payloadBusy = ref(false)
+const payloadError = ref('')
+const payloadTrail = ref<number[]>([])
 let listRequest: AbortController | undefined
 let detailRequest: AbortController | undefined
+let payloadRequest: AbortController | undefined
 
 async function loadList(append = false) {
   if (append && (listBusy.value || !cursor.value)) return
@@ -47,11 +54,13 @@ async function loadList(append = false) {
   else { cursor.value = null; events.value = [] }
   listBusy.value = true
   listError.value = ''
+  recordingError.value = ''
   try {
     const page = await api.runtimeLogs(params, request.signal)
     if (request.signal.aborted) return
     events.value = append ? [...events.value, ...page.items] : page.items
     cursor.value = page.next_cursor
+    recordingError.value = page.recording_error || ''
   } catch (error) {
     if (!request.signal.aborted) listError.value = error instanceof Error ? error.message : '日志读取失败'
   } finally { if (!request.signal.aborted) listBusy.value = false }
@@ -61,6 +70,12 @@ async function loadDetail() {
   const request = detailRequest = new AbortController()
   const id = selectedId.value
   detail.value = undefined
+  payloadRequest?.abort()
+  payload.value = undefined
+  payloadOffset.value = 0
+  payloadTrail.value = []
+  payloadError.value = ''
+  payloadBusy.value = false
   copyStatus.value = 'idle'
   detailError.value = ''
   detailBusy.value = !!id
@@ -77,7 +92,7 @@ function applyFilters(reset = false) {
   const query: Record<string, string> = {}
   if (!reset) {
     const values = form.value
-    for (const key of ['level', 'module', 'event', 'reference'] as const) {
+    for (const key of ['source', 'level', 'module', 'event', 'reference'] as const) {
       if (values[key].trim()) query[key] = values[key].trim()
     }
     for (const key of ['start', 'end'] as const) {
@@ -86,16 +101,17 @@ function applyFilters(reset = false) {
     if (query.start && query.end && query.start > query.end) { formError.value = '结束时间需晚于或等于开始时间。'; return }
     if (values.failures) query.failed_only = 'true'
   }
-  if (reset) form.value = { level: '', module: '', event: '', reference: '', start: '', end: '', failures: false }
+  if (reset) form.value = { source: '', level: '', module: '', event: '', reference: '', start: '', end: '', failures: false }
   if (new URLSearchParams(query).toString() === applied.value) void loadList()
   void router.push({ path: '/runtime-logs', query })
 }
 watch(applied, () => { form.value = fromUrl(); formError.value = ''; void loadList() }, { immediate: true })
 watch(selectedId, () => { void loadDetail() }, { immediate: true })
-onUnmounted(() => { listRequest?.abort(); detailRequest?.abort() })
+onUnmounted(() => { listRequest?.abort(); detailRequest?.abort(); payloadRequest?.abort() })
 
 const visibleDetail = computed(() => detail.value?.event.id === selectedId.value ? detail.value : undefined)
 const jsonUrl = computed(() => new URL(api.runtimeLogUrl(selectedId.value), window.location.href).href)
+const payloadUrl = computed(() => jsonUrl.value + '/payload')
 const prompt = computed(() => {
   if (!visibleDetail.value) return ''
   const href = router.resolve({ path: '/runtime-logs', query: { event_id: selectedId.value } }).href
@@ -108,6 +124,28 @@ async function copyPrompt() {
     await navigator.clipboard.writeText(prompt.value)
     if (selectedId.value === id) copyStatus.value = 'copied'
   } catch { if (selectedId.value === id) copyStatus.value = 'manual' }
+}
+async function loadPayload(offset = 0, direction: 'next' | 'back' | '' = '') {
+  payloadRequest?.abort()
+  const request = payloadRequest = new AbortController()
+  payloadBusy.value = true
+  payloadError.value = ''
+  try {
+    const response = await fetch(payloadUrl.value + '?' + new URLSearchParams({ offset: String(offset) }), {
+      signal: request.signal, cache: 'no-store',
+    })
+    const body = await response.json()
+    if (!response.ok) throw new Error(body.detail || '业务原文读取失败')
+    if (request.signal.aborted) return
+    if (direction === 'next') payloadTrail.value.push(payloadOffset.value)
+    if (direction === 'back') payloadTrail.value.pop()
+    payloadOffset.value = offset
+    payload.value = body
+  } catch (error) {
+    if (!request.signal.aborted) payloadError.value = error instanceof Error ? error.message : '业务原文读取失败'
+  } finally {
+    if (!request.signal.aborted) payloadBusy.value = false
+  }
 }
 function eventLink(id: string) { return { path: '/runtime-logs', query: { ...route.query, event_id: id } } }
 function formatTime(iso: string | null) {
@@ -124,6 +162,7 @@ function formatTime(iso: string | null) {
       <button class="ghost" type="button" :disabled="listBusy" @click="loadList(); loadDetail()">刷新日志</button>
     </header>
     <form class="console-panel filters" aria-label="日志筛选" @submit.prevent="applyFilters()">
+      <label>来源<select v-model="form.source"><option value="">运行摘要</option><option value="business">业务记录</option></select></label>
       <label>级别<select v-model="form.level"><option value="">全部级别</option>
         <option v-for="level in ['debug','info','warning','error','critical']" :key="level" :value="level">{{ level.toUpperCase() }}</option></select></label>
       <label>模块<input v-model="form.module" placeholder="例如 ai_chat" maxlength="100" /></label>
@@ -139,6 +178,7 @@ function formatTime(iso: string | null) {
       <section class="console-panel list-panel" aria-labelledby="event-list">
         <div class="section-title"><h2 id="event-list">事件列表</h2><span v-if="events.length">已载入 {{ events.length }} 条</span></div>
         <p v-if="listError" class="error" role="alert">{{ listError }} <button type="button" class="ghost" @click="loadList()">重新读取</button></p>
+        <p v-if="recordingError" class="error" role="status">近期有业务原文未写入。{{ recordingError }}</p>
         <p v-if="listBusy && !events.length" role="status">正在读取事件…</p>
         <p v-if="!listBusy && !events.length && !listError" class="empty">{{ applied ? '没有符合筛选条件的事件。' : '尚无运行日志。服务记录的事件会出现在这里。' }}</p>
         <ul v-if="events.length" class="event-list">
@@ -151,14 +191,15 @@ function formatTime(iso: string | null) {
       </section>
       <article class="console-panel detail-panel" aria-labelledby="event-detail">
         <div class="section-title"><h2 id="event-detail">事件详情</h2>
-          <button v-if="visibleDetail" class="primary" type="button" @click="copyPrompt">复制给 Codex</button></div>
+          <button v-if="visibleDetail" class="primary" type="button" @click="copyPrompt">{{ visibleDetail.event.run_id ? '复制排障提示词' : '复制给 Codex' }}</button></div>
         <p v-if="detailBusy" role="status">正在读取事件详情…</p>
         <p v-else-if="detailError" class="error" role="alert">{{ detailError }} <button class="ghost" type="button" @click="loadDetail">重新读取详情</button></p>
         <template v-else-if="visibleDetail">
-          <p v-if="copyStatus === 'copied'" role="status" class="copy-ok">提示词已复制，可粘贴到本机 Codex 会话。</p>
+          <p v-if="copyStatus === 'copied'" role="status" class="copy-ok">提示词已复制，可粘贴到本机 WorkBuddy 或 Codex。</p>
+          <p v-if="visibleDetail.recording_error" class="error" role="status">{{ visibleDetail.recording_error }}</p>
           <details v-if="copyStatus !== 'idle'" class="prompt-preview" :open="copyStatus === 'manual'">
             <summary>{{ copyStatus === 'manual' ? '请手动复制提示词' : '查看已复制的提示词' }}</summary>
-            <textarea aria-label="Codex 提示词" readonly :value="prompt" rows="6" @focus="($event.target as HTMLTextAreaElement).select()" />
+            <textarea aria-label="排障提示词" readonly :value="prompt" rows="6" @focus="($event.target as HTMLTextAreaElement).select()" />
           </details>
           <h3>{{ visibleDetail.event.summary }}</h3>
           <dl class="facts">
@@ -175,7 +216,21 @@ function formatTime(iso: string | null) {
             <template v-for="ref in eventReferences(visibleDetail.event)" :key="ref.label"><dt>{{ ref.label }}编号</dt><dd><code>{{ ref.value }}</code></dd></template>
           </dl>
           <div class="detail-links"><a :href="jsonUrl" target="_blank" rel="noopener noreferrer">打开只读 JSON ↗</a>
+            <RouterLink v-if="visibleDetail.event.run_id" :to="{ path: '/runtime-logs', query: { source: 'business', reference: visibleDetail.event.run_id, event_id: selectedId } }">查看本次运行 →</RouterLink>
             <RouterLink v-if="visibleDetail.event.job_id" :to="{ path: '/sender-history', query: { job: visibleDetail.event.job_id } }">查看发送任务 →</RouterLink></div>
+          <section v-if="visibleDetail.event.payload_bytes != null" class="related" aria-label="业务原文">
+            <h3>业务原文</h3>
+            <button v-if="!payload" type="button" class="ghost" :disabled="payloadBusy" @click="loadPayload()">{{ payloadBusy ? '读取中…' : '查看原文' }}</button>
+            <p v-if="payloadError" class="error" role="alert">{{ payloadError }}</p>
+            <template v-if="payload">
+              <p><small>第 {{ payloadOffset + 1 }} 至 {{ payload.next_offset ?? payload.total_bytes }} 字节，共 {{ payload.total_bytes }} 字节</small></p>
+              <pre class="payload-text">{{ payload.text }}</pre>
+              <div class="detail-links">
+                <button type="button" class="ghost" :disabled="payloadBusy || !payloadTrail.length" @click="loadPayload(payloadTrail[payloadTrail.length - 1], 'back')">上一段</button>
+                <button v-if="payload.next_offset != null" type="button" class="ghost" :disabled="payloadBusy" @click="loadPayload(payload.next_offset, 'next')">下一段</button>
+              </div>
+            </template>
+          </section>
           <section class="related"><h3>关联事件</h3>
             <p v-if="!visibleDetail.related.length" class="empty">当前保留的日志中，没有其他事件可通过已知编号关联。</p>
             <ul v-else><li v-for="item in visibleDetail.related" :key="item.id"><RouterLink :to="eventLink(item.id)">{{ item.summary }}</RouterLink> <small>{{ formatTime(item.timestamp) }}</small></li></ul>
@@ -213,6 +268,7 @@ function formatTime(iso: string | null) {
 .detail-links,.related { border-top:1px solid var(--console-border); padding-top:12px; margin-top:14px; }
 .related h3 { margin-top:0; }.related ul { padding-left:18px; }.related small { display:inline-block; }
 .copy-ok { color:#0c6550; }
+.payload-text { max-height:38vh; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; background:#f3f6fb; border-radius:8px; }
 .prompt-preview { margin-top:12px; }
 .prompt-preview summary { cursor:pointer; }
 .prompt-preview textarea { width:100%; margin-top:8px; }

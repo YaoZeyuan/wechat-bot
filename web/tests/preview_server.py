@@ -36,7 +36,8 @@ TEST_DIR = Path(__file__).resolve().parent
 DIST = TEST_DIR.parent / "dist"
 GALLERY_DIST = TEST_DIR / "message-gallery" / "dist"
 GALLERY_FIXTURES = TEST_DIR / "message-gallery" / "fixtures"
-SCENARIOS = {"ready", "empty", "partial", "error"}
+SCENARIOS = {"ready", "empty", "partial", "error", "missing-shard"}
+MISSING_SHARD = "逐库密钥清单缺少 message/message_10.db"
 GALLERY_SCENARIO = "message-gallery"
 
 
@@ -226,6 +227,12 @@ class Fixtures:
                                                                    "cover_url": cover_url})
             if index == 4:
                 message.update(kind="red_packet", type_code=(2001 << 32) | 49, text="祝大家周末愉快", message_label="微信红包")
+            if index == 7:
+                message.update(kind="link", type_code=(5 << 32) | 49, text="", link={
+                    "title": "测试小组共享报告", "source": "合成验收",
+                    "description": "点击查看结果\n发起人：测试成员甲\n2026年12月02日 17点43分",
+                    "url": "https://example.test/reports/2026-12-02/workbench-preview", "cover": "",
+                })
             if index == 0:
                 message.update(kind="other", type_code=(62 << 32) | 49, message_label="拍一拍",
                                direction="in", sender={"username": None, "display_name": None}, is_system_notice=True,
@@ -257,6 +264,8 @@ class Fixtures:
             return 503, {"detail": "测试场景：读取服务暂时不可用，请重试。"}, None
         if method == "GET" and (asset := fixture_asset(path)):
             return asset
+        if path == "/api/workspace/location" and method == "GET":
+            return 200, {"repository_path": str(TEST_DIR.parents[1]), "server_path": str(Path(__file__).resolve())}, None
         if path == "/api/reader/local-accounts" and method == "GET":
             return 200, {"items": self.accounts, "selected": self.selected, "note": "", "cached": True, "refreshed_at": self.refreshed_at}, None
         if path == "/api/reader/local-accounts/refresh" and method == "POST":
@@ -308,6 +317,8 @@ class Fixtures:
             item = next((item for item in CONVERSATIONS if item["id"] == query.get("session_id", [""])[0]), None)
             return (200, {**item, "original_name": item["name"], "remark": ""}, None) if item else (404, {"detail": "会话不存在"}, None)
         if path == "/api/reader/history/messages" and method == "GET":
+            if self.scenario == "missing-shard":
+                return 502, {"detail": MISSING_SHARD}, None
             if not self.selected:
                 return 409, {"detail": "请先选择读取账号"}, None
             items = self.messages(query.get("session_id", [CONVERSATIONS[0]["id"]])[0])
@@ -462,6 +473,8 @@ def make_handler(fixtures):
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Fixture-Only", "true")
+            if status == 502 and isinstance(data, dict) and data.get("detail") == MISSING_SHARD:
+                self.send_header("X-Request-ID", "a" * 32)
             self.end_headers()
             if self.command != "HEAD":
                 try:

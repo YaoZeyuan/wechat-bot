@@ -9,12 +9,15 @@ import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 from uuid import UUID, uuid5
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
+from .business_logs import EVENT_ID, RUN_ID, LogExpired, LogMissing, business_log_store
 from .logging_setup import MESSAGES, UVICORN_MESSAGES
 
 router = APIRouter(prefix="/api/runtime-logs", tags=["运行日志"])
@@ -31,6 +34,7 @@ MODULES = {
     "wechat_bot.chat_summary": "生成报告", "wechat_bot.trial": "群聊审判",
     "wechat_bot.sender": "手机发送", "wechat_bot.reader": "读取与监听",
     "wechat_bot.polling": "读取与监听", "wechat_bot.automation": "规则投递",
+    "wechat_bot.business": "业务记录",
     "uvicorn": "服务运行", "uvicorn.error": "服务运行",
 }
 # Messages, exceptions, Uvicorn events, model prompts and command lines may all
@@ -68,7 +72,8 @@ BUSINESS_STATES = {
     "queued", "pending", "ready", "running", "completed", "acknowledged", "failed",
     "uncertain", "unknown", "sending", "sent", "checked", "succeeded", "error",
 }
-REF_KEYS = ("http_request_id", "job_id", "model_request_id", "delivery_id")
+REF_KEYS = ("http_request_id", "job_id", "model_request_id", "delivery_id", "run_id")
+PHASE_LABELS = {"request": "输入参数", "result": "返回结果", "rows": "SQL 结果行", "error": "处理失败"}
 
 
 def _route_templates(request: Request):
@@ -104,7 +109,7 @@ def _history_ids():
         return set()
 
 
-def _event(raw, identifier, tasks, routes):
+def _event(raw, identifier, tasks, routes, *, include_capture_error=False):
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
@@ -162,7 +167,7 @@ def _event(raw, identifier, tasks, routes):
     if model and model.lower().startswith(("sk-", "sk_", "bearer", "eyj")):
         model = None
     provider = data.get("provider")
-    return {
+    row = {
         "id": identifier, "timestamp": timestamp, "level": level, "module": module, "event": event,
         "summary": summary, "stage": MODULES.get(module, "服务运行"), "failed": failed,
         "http_status": http_status, "business_status": business, "http_request_id": http_id,
@@ -170,6 +175,13 @@ def _event(raw, identifier, tasks, routes):
         "duration_ms": duration, "model": model,
         "provider": provider if provider in ("deepseek", "doubao", "compatible") else None,
     }
+    run = _valid(data.get("business_run_id"), RUN_ID)
+    if run:
+        row["run_id"] = run
+    if include_capture_error and event == "business_capture_failed":
+        failure = data.get("capture_error")
+        row["capture_error"] = failure[:2048] if isinstance(failure, str) else "这条业务记录的原文未写入"
+    return row
 
 
 def _snapshots():
@@ -223,18 +235,100 @@ def _gone():
     raise HTTPException(410, "对应日志已轮转清理、已替换或超出可查询范围，请保留复制时的故障摘要。")
 
 
+def _business_summary(row):
+    failed = row["error_type"] is not None
+    return {
+        "id": row["id"], "timestamp": row["timestamp"], "level": "error" if failed else "info",
+        "module": row["operation"].partition(".")[0], "event": f'{row["operation"]}.{row["phase"]}',
+        "summary": f'{row["operation"]} · {PHASE_LABELS.get(row["phase"], row["phase"])}',
+        "stage": "业务记录", "failed": failed, "business_status": "failed" if failed else None,
+        "http_request_id": row["http_request_id"], "error_type": row["error_type"],
+        "duration_ms": row["duration_ms"], "run_id": row["run_id"], "operation_id": row["operation_id"],
+        "payload_bytes": row["size"], "http_status": None, "job_id": None, "model_request_id": None,
+        "delivery_id": None, "model": None, "provider": None,
+    }
+
+
+def _business_call(reader, *args, **kwargs):
+    try:
+        return reader(*args, **kwargs)
+    except LogExpired:
+        _gone()
+    except (LogMissing, sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, str(exc) if isinstance(exc, LogMissing) else "业务日志暂时无法读取") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _is_loopback(host):
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except (TypeError, ValueError):
+        return False
+
+
+def _local_business_access(request, response):
+    if request is not None:
+        origin = request.headers.get("origin")
+        try:
+            origin_ok = not origin or _is_loopback(urlsplit(origin).hostname)
+        except ValueError:
+            origin_ok = False
+        if not (request.client and _is_loopback(request.client.host)
+                and _is_loopback(request.url.hostname) and origin_ok):
+            raise HTTPException(403, "业务原文仅限本机回环地址访问")
+    if response is not None:
+        response.headers["Cache-Control"] = "no-store"
+
+
+@router.get("/runs/{run_id}")
+def business_run(run_id: str, cursor: str | None = None, limit: Annotated[int, Query(ge=1, le=100)] = 50,
+                 request: Request = None, response: Response = None):
+    _local_business_access(request, response)
+    if not RUN_ID.fullmatch(run_id) or (cursor and not EVENT_ID.fullmatch(cursor)):
+        raise HTTPException(422, "业务运行编号或分页位置无效")
+    rows, next_cursor = _business_call(business_log_store().events, run_id=run_id, cursor=cursor, limit=limit)
+    return {"run_id": run_id, "items": [_business_summary(row) for row in rows], "next_cursor": next_cursor}
+
+
+@router.get("/{identifier}/payload")
+def business_payload(identifier: str, offset: Annotated[int, Query(ge=0)] = 0,
+                     limit: Annotated[int, Query(ge=4, le=262144)] = 65536,
+                     request: Request = None, response: Response = None):
+    _local_business_access(request, response)
+    if not EVENT_ID.fullmatch(identifier):
+        raise HTTPException(422, "业务事件编号无效")
+    return _business_call(business_log_store().payload, identifier, offset, limit)
+
+
 @router.get("")
 def list_events(start: str | None = None, end: str | None = None, level: str = "",
                 module: Annotated[str, Query(max_length=100)] = "",
                 event: Annotated[str, Query(max_length=100)] = "",
                 reference: Annotated[str, Query(max_length=100)] = "", failed_only: bool = False,
                 cursor: str | None = None, limit: Annotated[int, Query(ge=1, le=100)] = 50,
-                routes: RouteTemplates = frozenset()):
+                source: str = "system",
+                routes: RouteTemplates = frozenset(), request: Request = None, response: Response = None):
     lower, upper = _iso(start), _iso(end)
     if (start and not lower) or (end and not upper) or (lower and upper and lower > upper):
         raise HTTPException(422, "请指定有效的带时区时间范围")
     if level and level.lower() not in LEVELS:
         raise HTTPException(422, "不支持此日志级别")
+    if source == "business":
+        _local_business_access(request, response)
+        if cursor and not EVENT_ID.fullmatch(cursor):
+            raise HTTPException(422, "业务日志分页位置无效")
+        store = business_log_store()
+        rows, next_cursor = _business_call(
+            store.events, cursor=cursor, limit=limit, start=lower, end=upper,
+            level=level.lower(), module=module, event=event, reference=reference, failed_only=failed_only,
+        )
+        return {"items": [_business_summary(row) for row in rows],
+                "next_cursor": next_cursor, "recording_error": store.last_error}
+    if source != "system":
+        raise HTTPException(422, "不支持此日志来源")
     if cursor:
         _check_id(cursor)
     tasks = _history_ids()
@@ -251,7 +345,7 @@ def list_events(start: str | None = None, end: str | None = None, level: str = "
             continue
         if module.casefold() not in row["module"].casefold() or event.casefold() not in row["event"].casefold():
             continue
-        if reference and not any(row[key] is not None and str(row[key]) == reference for key in REF_KEYS):
+        if reference and not any(row.get(key) is not None and str(row[key]) == reference for key in REF_KEYS):
             continue
         if len(items) == limit:
             return {"items": items, "next_cursor": items[-1]["id"]}
@@ -262,21 +356,37 @@ def list_events(start: str | None = None, end: str | None = None, level: str = "
 
 
 @router.get("/{identifier}")
-def event_detail(identifier: str, routes: RouteTemplates = frozenset()):
+def event_detail(identifier: str, routes: RouteTemplates = frozenset(), request: Request = None, response: Response = None):
+    if EVENT_ID.fullmatch(identifier):
+        _local_business_access(request, response)
+        store = business_log_store()
+        row = _business_call(store.event, identifier)
+        # Same run, including records from other days or volumes.
+        related, _ = _business_call(store.events, reference=row["run_id"], limit=21)
+        return {"event": _business_summary(row), "repository_path": str(REPOSITORY),
+                "related": [_business_summary(item) for item in related if item["id"] != identifier][:20],
+                "recording_error": store.last_error if row["run_id"] == store.last_error_run else None}
     _check_id(identifier)
     tasks = _history_ids()
-    row = next((_event(raw, key, tasks, routes) for key, raw in _lines() if key == identifier), None)
+    row = next((_event(raw, key, tasks, routes, include_capture_error=True)
+                for key, raw in _lines() if key == identifier), None)
     if row is None:
         _gone()
-    refs = {key: row[key] for key in REF_KEYS if row[key] is not None}
+    refs = {key: row[key] for key in REF_KEYS if row.get(key) is not None}
     related = []
     if refs:
         for key, raw in _lines():
             if key == identifier:
                 continue
             candidate = _event(raw, key, tasks, routes)
-            if candidate and any(candidate[field] == value for field, value in refs.items()):
+            if candidate and any(candidate.get(field) == value for field, value in refs.items()):
                 related.append(candidate)
                 if len(related) == 20:
                     break
-    return {"event": row, "repository_path": str(REPOSITORY), "related": related}
+    failure = row.pop("capture_error", None)
+    result = {"event": row, "repository_path": str(REPOSITORY), "related": related}
+    if failure:
+        # The summary remains available when its original payload could not be appended.
+        _local_business_access(request, response)
+        result["recording_error"] = failure
+    return result

@@ -21,7 +21,7 @@ function transpile(source) {
 
 const cache = {}
 new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'historyWorkspaceState.ts'), 'utf8')))(cache)
-const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
+const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, errorRequests, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
 const createSetup = new Function('require', 'exports', transpile(component.descriptor.scriptSetup.content) + expose)
 const createContext = new Function('require', 'exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'readerContext.ts'), 'utf8')))
 
@@ -77,10 +77,10 @@ function harness(options = {}) {
   const vm = scope.run(() => createSetup(name => {
     if (name === 'vue') return { ...vue, onMounted: () => {}, onBeforeUnmount: fn => { onUnmount = fn } }
     if (name === 'vue-router') return { useRoute: () => route, useRouter: () => router }
-    if (name === './api') return { api }
+    if (name === './api') return { api, requestIdOf: cause => cause?.requestId }
     if (name === './historyWorkspaceState') return cache
     if (name === './readerContext') return ctx
-    if (['@arco-design/web-vue', './HistoryMessageBody.vue'].includes(name)) return {}
+    if (['@arco-design/web-vue', './HistoryMessageBody.vue', './WorkspaceAvatar.vue', './WorkspaceExport.vue', './WorkspaceCsvExport.vue', './TroubleshootingLink.vue'].includes(name)) return {}
     throw new Error('Unexpected setup dependency: ' + name)
   }, {}))
   return {
@@ -259,15 +259,20 @@ test('a slow old conversation request cannot overwrite the newly selected conver
 test('conversation and message failures have working retries', async t => {
   let listAttempts = 0
   let messageAttempts = 0
+  const requestId = 'a'.repeat(32)
   const app = harness({
     query: { session: 'group-a' },
     conversations: () => { if (++listAttempts === 1) throw new Error('Fixture list unavailable'); return page(groups) },
-    messages: () => { if (++messageAttempts === 1) throw new Error('Fixture message unavailable'); return page([message('recovered')]) },
+    messages: () => {
+      if (++messageAttempts === 1) throw Object.assign(new Error('逐库密钥清单缺少 message/message_10.db'), { requestId })
+      return page([message('recovered')])
+    },
   })
   t.after(() => app.close())
   await app.vm.initialize(); await settle()
   assert.match(app.vm.listError.value, /Fixture list unavailable/)
-  assert.match(app.vm.messageError.value, /Fixture message unavailable/)
+  assert.match(app.vm.messageError.value, /message_10\.db/)
+  assert.equal(app.vm.errorRequests.value.message, requestId)
   await app.vm.loadConversations()
   app.vm.retryMessages(); await settle()
   assert.equal(app.vm.listError.value, '')

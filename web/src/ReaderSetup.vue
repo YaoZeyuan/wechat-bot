@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { api, hasActivityCard, isLocationShareEnd, isMessageCardKind, isVideoMessage, readerImageUrl, type LocalReaderAccount, type RecentReaderMessage } from './api'
+import { api, hasActivityCard, isLocationShareEnd, isMessageCardKind, isVideoMessage, readerImageUrl, requestIdOf, type LocalReaderAccount, type RecentReaderMessage } from './api'
 import { readerIdentity, refreshReaderContext, scanLocalAccounts, selectedReaderAccount, setReaderAccount } from './readerContext'
 import { clearHistoryWorkspace } from './historyWorkspaceState'
 import MessageImage from './MessageImage.vue'
@@ -14,6 +14,7 @@ import MessageMiniProgram from './MessageMiniProgram.vue'
 import MessageProfileCard from './MessageProfileCard.vue'
 import MessageSummaryText from './MessageSummaryText.vue'
 import ConsoleIcon from './ConsoleIcon.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 
 const props = defineProps<{ standalone?: boolean }>()
 const accounts = ref<LocalReaderAccount[]>([])
@@ -25,6 +26,8 @@ const messages = ref<RecentReaderMessage[]>([])
 const warnings = ref<string[]>([])
 const previewError = ref('')
 const readinessError = ref('')
+const readinessRequestId = ref<string>()
+const previewRequestId = ref<string>()
 const previewWarnings = ref<string[]>([])
 const previewChecked = ref(false)
 const refreshedAt = ref<string | null>(null)
@@ -81,7 +84,10 @@ async function checkAccount(account: LocalReaderAccount) {
       setReaderAccount(verified)
     }
   } catch (error) {
-    if (!disposed) readinessError.value = (error as Error).message
+    if (!disposed) {
+      readinessError.value = (error as Error).message
+      readinessRequestId.value = requestIdOf(error)
+    }
   } finally { if (!disposed) busy.value = '' }
 }
 
@@ -100,7 +106,10 @@ async function readRecent(account: LocalReaderAccount) {
     previewWarnings.value = result.warnings ?? []
     previewChecked.value = true
   } catch (error) {
-    if (!disposed) previewError.value = (error as Error).message
+    if (!disposed) {
+      previewError.value = (error as Error).message
+      previewRequestId.value = requestIdOf(error)
+    }
   } finally {
     if (!disposed) busy.value = ''
   }
@@ -287,15 +296,25 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
             <a-button v-if="canBrowse" :disabled="!!busy" @click="checkAccount(activeAccount!)">重新验证当前账号</a-button>
           </div>
         </div>
-        <p v-if="accountError" class="message error" role="alert">{{ accountError }}</p>
-        <p v-if="readinessError" class="message error" role="alert">{{ readinessError }}</p>
+        <p v-if="accountError" class="message error" role="alert">{{ accountError }}
+          <TroubleshootingLink v-if="!standalone" area="reader-prepare" :detail="accountError" />
+        </p>
+        <p v-if="readinessError" class="message error" role="alert">{{ readinessError }}
+          <TroubleshootingLink v-if="!standalone" area="reader-check" :detail="readinessError" :request-id="readinessRequestId" />
+        </p>
         <div v-if="warnings.length" class="partial-notice" role="status"><strong>有部分内容暂时不可用</strong><p v-for="warning in warnings" :key="warning">{{ warning }}</p></div>
         <p v-if="note" class="prepare-note" role="status">{{ note }}</p>
         <section v-if="activeAccount" class="recent-check">
           <div class="card-head"><h3>最近消息预览</h3><a-button size="small" :disabled="!!busy" :loading="busy === 'recent'" @click="readRecent(activeAccount!)">{{ previewChecked ? '重新读取最近消息' : '读取最近5条' }}</a-button></div>
           <p v-if="!previewChecked" class="hint">按需查询各消息库中的最近消息与图片，不影响进入聊天记录。</p>
-          <p v-if="previewError" class="message error" role="alert">{{ previewError }}</p>
-          <div v-if="previewWarnings.length" class="partial-notice" role="status"><p v-for="warning in previewWarnings" :key="warning">{{ warning }}</p></div>
+          <p v-if="previewError" class="message error" role="alert">{{ previewError }}
+            <TroubleshootingLink v-if="!standalone" area="reader-preview" :detail="previewError" :request-id="previewRequestId" />
+          </p>
+          <div v-if="previewWarnings.length" class="partial-notice" role="status">
+            <p v-for="warning in previewWarnings" :key="warning">{{ warning }}
+              <TroubleshootingLink v-if="!standalone" area="reader-preview" :detail="warning" />
+            </p>
+          </div>
           <details v-if="previewChecked">
           <summary>{{ messages.length ? messages.length + ' 条最近消息已读取' : '查询成功，暂无消息' }}</summary>
           <ol v-if="messages.length" class="message-list">
@@ -325,7 +344,9 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
       <p>切换到「{{ switchTarget && label(switchTarget) }}」前，需要停止全局监听并等待当前读取结束。</p>
       <p>切换后不会自动恢复监听。已生成的发送任务可能继续执行。</p>
       <p v-if="busy" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒</p>
-      <a-alert v-if="switchError" type="error">{{ switchError }}</a-alert>
+      <a-alert v-if="switchError" type="error">{{ switchError }}
+        <TroubleshootingLink v-if="!standalone" area="reader-check" :detail="switchError" />
+      </a-alert>
     </a-modal>
   </main>
 </template>

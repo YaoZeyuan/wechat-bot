@@ -83,7 +83,7 @@ CATEGORIES = (
         emoji("商店表情", MISSING_EMOJI),
     ]),
     ("voice", "语音", [
-        sample(34, kind="voice", message_label="语音:7.5秒"),
+        sample(34, kind="voice", message_label="语音消息:7.5秒"),
     ]),
     ("video", "视频", [
         sample(43, kind="video", message_label="视频: 00:12",

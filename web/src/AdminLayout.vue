@@ -8,7 +8,7 @@ import ConsoleIcon from './ConsoleIcon.vue'
 const route = useRoute()
 const docsUrl = import.meta.env.VITE_DOCS_URL || 'http://127.0.0.1:8136/'
 const sections = [
-  { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/group', label: '群机器人', icon: 'groups' }] },
+  { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/group', label: '群机器人', icon: 'groups' }, { path: '/troubleshooting', label: '排障指南', icon: 'book' }] },
   { label: '设置', items: [{ path: '/setup', label: '账号与读取', icon: 'account' }, { path: '/rules', label: '全局配置', icon: 'settings' }, { path: '/plugins', label: '插件管理', icon: 'plugins' }] },
   { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/runtime-logs', label: '运行日志', icon: 'activity' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
 ]

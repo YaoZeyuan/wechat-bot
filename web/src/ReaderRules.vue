@@ -7,6 +7,8 @@ import SummaryPreview from './SummaryPreview.vue'
 import RobotAccount from './RobotAccount.vue'
 import GlobalAiConfig from './GlobalAiConfig.vue'
 import GroupMonitoring from './GroupMonitoring.vue'
+import WorkspaceUserPlugins from './WorkspaceUserPlugins.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
 import { api, type GroupPlugin, type MonitoredGroup } from './api'
@@ -154,7 +156,9 @@ onUnmounted(() => { disposed = true; loadVersion++; pluginVersion++; window.remo
     <template v-else>
       <RouterLink class="back-link" to="/group">← 返回群机器人</RouterLink>
       <header class="group-heading"><div class="group-title"><span class="group-avatar" aria-hidden="true">{{ groupName.slice(0, 1) }}</span><div><span class="section-label">群机器人配置</span><h1>{{ groupName }}</h1></div></div><RouterLink v-if="currentGroup" class="history-link" :to="historyLink">查看聊天记录 →</RouterLink></header>
-      <a-alert v-if="error" type="error">{{ error }} <a-button type="text" :disabled="loading" @click="load">重试</a-button></a-alert>
+      <a-alert v-if="error" type="error">{{ error }} <a-button type="text" :disabled="loading" @click="load">重试</a-button>
+        <TroubleshootingLink area="group-config" :detail="error" :session-id="groupId" />
+      </a-alert>
       <a-alert v-if="notice" type="success">{{ notice }}</a-alert>
       <div v-if="loading && !currentGroup" class="loading-panel" role="status">正在读取群配置…</div>
       <template v-else-if="currentGroup">
@@ -165,9 +169,12 @@ onUnmounted(() => { disposed = true; loadVersion++; pluginVersion++; window.remo
           <p v-else-if="!currentGroup.enabled && monitoring?.enabled" class="limit-notice">全局监听已开启，启用本群后会按当前插件配置处理消息。</p>
         </section>
         <GroupMonitoring @status="monitoring = $event" />
+        <WorkspaceUserPlugins :key="groupId" :group-id="groupId" />
         <section class="plugins-section" aria-labelledby="plugins-heading">
           <header class="plugins-heading"><div><h2 id="plugins-heading">本群插件</h2><p>插件开关和参数仅作用于本群。全局停用会覆盖本群开关。</p></div><RouterLink to="/plugins">管理全局插件 →</RouterLink></header>
-          <a-alert v-if="pluginError" type="error">{{ pluginError }} <a-button type="text" :disabled="pluginsLoading" @click="loadPlugins(groupId)">重试</a-button></a-alert>
+          <a-alert v-if="pluginError" type="error">{{ pluginError }} <a-button type="text" :disabled="pluginsLoading" @click="loadPlugins(groupId)">重试</a-button>
+            <TroubleshootingLink area="group-config" :detail="pluginError" :session-id="groupId" />
+          </a-alert>
           <p v-if="pluginsLoading && !plugins.length" class="muted" role="status">正在读取插件…</p>
           <section v-for="[name, items] in sections" :key="name" class="plugin-category"><h3>{{ name }} <span>{{ items.length }}</span></h3><div class="plugin-cards">
             <a-card v-for="plugin in items" :key="plugin.id" class="plugin-card" :bordered="false">

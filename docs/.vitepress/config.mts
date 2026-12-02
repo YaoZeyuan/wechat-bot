@@ -3,6 +3,9 @@ import { defineConfig } from 'vitepress'
 const pages = [
   { text: '从零打开第一段聊天', link: '/getting-started' },
   { text: '一条群消息怎样变成回复', link: '/message-flow' },
+  { text: '消息与名单导出', link: '/workspace-exports' },
+  { text: 'MCP 查询群聊历史', link: '/history-mcp' },
+  { text: '安装并调试用户插件', link: '/workspace-plugins' },
   { text: '架构与配置', link: '/configuration' },
   { text: '群里没有收到报告', link: '/troubleshooting' },
 ]

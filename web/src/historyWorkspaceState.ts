@@ -1,4 +1,4 @@
-import type { Conversation, HistoryMessage } from './api'
+import type { Conversation, HistoryMessage, HistoryQuery } from './api'
 
 export interface HistoryWorkspaceSnapshot {
   accountKey: string
@@ -11,11 +11,15 @@ export interface HistoryWorkspaceSnapshot {
   selected?: Conversation
   messages: HistoryMessage[]
   messageOffset: number
+  messageCursor?: string
+  messageFilter?: Omit<HistoryQuery, 'account_ref' | 'cursor'>
   moreMessages: boolean
   messageAccountRef: string
   messageWarnings: string[]
   listError: string
   messageError: string
+  listRequestId?: string
+  messageRequestId?: string
   retryMessagesAppend: boolean
   listScrollTop: number
   timelineScrollTop: number

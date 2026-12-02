@@ -32,6 +32,7 @@ MESSAGES = {
     "desktop_probe_succeeded": "微信数据库连接验证通过",
     "chat_history_read": "聊天记录读取完成",
     "chat_history_read_failed": "读取聊天记录失败",
+    "business_capture_failed": "业务原文写入失败",
     "webhook_delivery_succeeded": "HTTP 回调成功",
     "webhook_delivery_failed": "HTTP 回调失败",
 }
@@ -71,7 +72,10 @@ def configure_logging(log_dir: Path | None = None, *, write_file: bool = True):
         log_dir = Path(__file__).resolve().parent.parent / "local-data" / "logs"
     handlers = {"console": {"class": "logging.StreamHandler", "formatter": "json"}}
     if write_file:
+        from .business_logs import enable_business_logging
+
         log_dir.mkdir(parents=True, exist_ok=True)
+        enable_business_logging(log_dir)
         handlers["file"] = {
             "class": "logging.handlers.RotatingFileHandler", "formatter": "json",
             "filename": str(log_dir / "server.log"), "encoding": "utf-8",

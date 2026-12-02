@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { Message, Modal } from '@arco-design/web-vue'
 import { api } from './api'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 
 const props = withDefaults(defineProps<{ controls?: boolean; enabledCount?: number }>(), { controls: false, enabledCount: 0 })
 const emit = defineEmits<{ status: [Awaited<ReturnType<typeof api.readerStatus>> | undefined] }>()
@@ -137,6 +138,7 @@ onUnmounted(() => {
         <span class="cell-label">消息读取</span>
         <strong class="state" :class="state.tone" role="status"><i aria-hidden="true"></i>{{ state.label }}</strong>
         <p>{{ state.detail }}</p>
+        <TroubleshootingLink v-if="status?.enabled && status.error" area="reader-check" :detail="status.error" />
       </div>
       <div class="monitor-cell">
         <span class="cell-label">最近成功读取</span><strong class="read-time">{{ lastRead }}</strong>
@@ -148,7 +150,9 @@ onUnmounted(() => {
         <p>连接状态不代表已验证发送。<RouterLink to="/sender">查看发送诊断 →</RouterLink></p>
       </div>
     </div>
-    <p v-if="statusError" class="status-error" role="alert">{{ statusError }}</p>
+    <p v-if="statusError" class="status-error" role="alert">{{ statusError }}
+      <TroubleshootingLink area="reader-check" :detail="statusError" />
+    </p>
     <a-alert v-if="actionError" type="error">{{ actionError }}</a-alert>
     <p v-if="notice" class="action-notice" role="status">{{ notice }}</p>
     <template v-if="controls">
@@ -158,7 +162,7 @@ onUnmounted(() => {
         <details class="interval-settings">
           <summary>读取间隔</summary>
           <form @submit.prevent="changeMonitoring(true)">
-            <label for="poll-interval">每隔</label>
+            <label for="poll-interval">每轮结束后等待</label>
             <input id="poll-interval" v-model.number="interval" type="number" min="1" max="100" required :disabled="!status || busy" />
             <span>秒</span><a-button size="small" html-type="submit" :disabled="!intervalDirty || busy || !status">保存</a-button>
           </form>

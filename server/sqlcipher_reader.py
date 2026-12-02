@@ -7,17 +7,26 @@ import heapq
 import re
 import xml.etree.ElementTree as ET
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .business_logs import BEIJING, execute_business_sql
 from .ciphertalk import SourceError
 from .database_keys import DatabaseKeys
 from .wechat_media_urls import wechat_avatar_url, wechat_cover_url, wechat_music_cover_url
 
 
 MAX_XML_SIZE = 1024 * 1024
+CONTACT_SERVICE_IDS = (
+    "brandsessionholder", "filehelper", "floatbottle", "fmessage", "helper_entry", "medianote",
+    "newsapp", "notification_messages", "qmessage", "qqmail", "weixin", "weixinreminder",
+)
+STARRED_CONTACT_FLAG = 0x40
+CONTACT_GENDERS = {1: "男", 2: "女"}
+EARLIEST_CONTACT_TIMESTAMP = datetime(2011, 1, 1, tzinfo=BEIJING).timestamp()
 LOCATION_SHARE_TYPE = (-1879048186) & 0xFFFFFFFF
 LEGACY_GROUP_NOTICE_TYPE = 570425393
 STRUCTURED_MESSAGE_FIELDS = (
@@ -25,7 +34,7 @@ STRUCTURED_MESSAGE_FIELDS = (
     "location_card", "transfer_card", "gift_card", "music_card",
 )
 NATIVE_MESSAGE_SUMMARIES = {
-    34: ("voice", "语音"),
+    34: ("voice", "语音消息"),
     42: ("contact_card", "服务号名片"),
     43: ("video", "视频"),
     48: ("location", "位置"),
@@ -140,8 +149,8 @@ def profile_card_fields(name, subtitle="", avatar_url=""):
     return card
 
 
-def protobuf_strings(data: bytes):
-    """Read length-delimited fields from WeChat's group member records."""
+def protobuf_values(data: bytes):
+    """Read varint and length-delimited fields from local WeChat records."""
     index = 0
 
     def varint():
@@ -161,7 +170,7 @@ def protobuf_strings(data: bytes):
         tag = varint()
         wire = tag & 7
         if wire == 0:
-            varint()
+            yield tag >> 3, varint()
             continue
         if wire == 2:
             size = varint()
@@ -175,6 +184,87 @@ def protobuf_strings(data: bytes):
         if wire == 2:
             yield tag >> 3, data[index:end]
         index = end
+
+
+def protobuf_strings(data: bytes):
+    for field, value in protobuf_values(data):
+        if isinstance(value, bytes):
+            yield field, value
+
+
+def contact_profile(username, row, group_nickname=""):
+    row = dict(row) if row is not None else {}
+    remark = (row.get("remark") or "").strip()
+    group_nickname = group_nickname.strip()
+    nickname = (row.get("nick_name") or "").strip()
+    return {
+        "id": username, "name": remark or group_nickname or nickname or username,
+        "remark": remark, "group_nickname": group_nickname, "original_name": nickname,
+        "wechat_id": (row.get("alias") or "").strip(),
+        "avatar_url": wechat_avatar_url(row.get("small_head_url")) or wechat_avatar_url(row.get("big_head_url")),
+    }
+
+
+def contact_phones(entries):
+    phones = []
+    try:
+        for field, entry in protobuf_strings(entries):
+            if field == 2:
+                for key, value in protobuf_strings(entry):
+                    if key == 1 and re.fullmatch(rb"\+?(?:[(). -]*[0-9]){3,20}[(). -]*", value.strip()):
+                        phones.append(value.decode("ascii").strip())
+    except ValueError:
+        pass
+    return "、".join(dict.fromkeys(phones))
+
+
+def contact_added_date(value):
+    if not isinstance(value, int):
+        return ""
+    seconds = value / 1000 if value >= 10**12 else value
+    if not EARLIEST_CONTACT_TIMESTAMP <= seconds <= datetime.now(BEIJING).timestamp():
+        return ""
+    return datetime.fromtimestamp(seconds, BEIJING).date().isoformat()
+
+
+def contact_export_details(row, names):
+    extra = {}
+    try:
+        if isinstance(row["extra_buffer"], bytes):
+            extra.update(protobuf_values(row["extra_buffer"]))
+    except ValueError:
+        pass
+
+    def text(field):
+        value = extra.get(field, b"")
+        if isinstance(value, bytes):
+            try:
+                return value.decode("utf-8").strip()
+            except UnicodeError:
+                pass
+        return ""
+
+    # Windows extra_buffer stores signature and region in fields 4–7, phone records in 14,
+    # comma-separated contact label IDs in 30, and an addition timestamp in 41.
+    label_ids = text(30).rstrip(",")
+    labels = []
+    if re.fullmatch(r"[0-9]+(?:,[0-9]+)*", label_ids):
+        labels = list(dict.fromkeys(names[label_id] for label_id in label_ids.split(",") if label_id in names))
+    phone_entries = extra.get(14)
+    phone = str(row["phone"] or "").strip()
+    if not phone and isinstance(phone_entries, bytes):
+        phone = contact_phones(phone_entries)
+    return {
+        "labels": labels,
+        "gender": CONTACT_GENDERS.get(extra.get(2), ""),
+        "region": " ".join(dict.fromkeys(value for key in (5, 6, 7) if (value := text(key)))),
+        "phone": phone,
+        "description": str(row["description"] or "").strip(),
+        "signature": text(4),
+        "source": str(row["source"] or "").strip(),
+        "added_at": row["added_at"] or contact_added_date(extra.get(41)),
+        "favorite": bool(row["flag"] & STARRED_CONTACT_FLAG) if isinstance(row["flag"], int) else None,
+    }
 
 
 def emoji_caption(value: str) -> tuple[str, str]:
@@ -256,7 +346,7 @@ class SqlCipherReader:
 
     def sessions(self, *, q="", limit=50):
         with self.open(self.root / "contact" / "contact.db") as db:
-            rows = db.execute("""
+            rows = execute_business_sql(db, """
                 SELECT username, remark, nick_name,
                        COALESCE(NULLIF(remark,''), NULLIF(nick_name,''), username) AS title
                 FROM contact WHERE username LIKE '%@chatroom'
@@ -278,7 +368,7 @@ class SqlCipherReader:
             return {}
         placeholders = ",".join("?" for _ in session_ids)
         with self.open(self.root / "contact" / "contact.db") as db:
-            rows = db.execute(
+            rows = execute_business_sql(db,
                 f"SELECT username, remark, nick_name FROM contact WHERE username IN ({placeholders})",
                 session_ids,
             ).fetchall()
@@ -290,7 +380,7 @@ class SqlCipherReader:
         with self.open(self.root / "contact" / "contact.db") as db:
             if not db.execute("SELECT 1 FROM chat_room WHERE username=?", (group_id,)).fetchone():
                 raise SourceError("本地数据库中没有该群的当前成员名单")
-            rows = db.execute("""
+            rows = execute_business_sql(db, """
                 SELECT c.username
                 FROM chat_room r JOIN chatroom_member m ON m.room_id = r.id
                 LEFT JOIN contact c ON c.id = m.member_id
@@ -307,7 +397,7 @@ class SqlCipherReader:
             columns = {row[1] for row in db.execute("PRAGMA table_info(chat_room)")}
             if not {"username", "ext_buffer"} <= columns:
                 return {}
-            row = db.execute("SELECT ext_buffer FROM chat_room WHERE username=?", (group_id,)).fetchone()
+            row = execute_business_sql(db, "SELECT ext_buffer FROM chat_room WHERE username=?", (group_id,)).fetchone()
         if not row or not isinstance(row[0], bytes):
             return {}
 
@@ -325,12 +415,132 @@ class SqlCipherReader:
             return {}
         return names
 
+    def contact_profiles(self, ids=None, *, group_id=None):
+        """Return known contact fields and preserve an explicit list of historical sender IDs."""
+        ids = sorted(set(ids)) if ids is not None else None
+        group_names = self.group_nicknames(group_id) if group_id and ids != [] else {}
+        if ids == []:
+            return
+        with self.open(self.root / "contact" / "contact.db") as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(contact)")}
+            fields = [name if name in columns else f"NULL AS {name}" for name in (
+                "remark", "nick_name", "alias", "small_head_url", "big_head_url",
+            )]
+            query = f"SELECT username, {', '.join(fields)} FROM contact"
+
+            if ids is None:
+                where = " WHERE username <> '' AND username NOT LIKE '%@chatroom'"
+                if "local_type" in columns:
+                    where += " AND local_type = 1"
+                for row in execute_business_sql(db, query + where + " ORDER BY username"):
+                    yield contact_profile(row["username"], row, group_names.get(row["username"], ""))
+                return
+            for offset in range(0, len(ids), 500):
+                batch = ids[offset:offset + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                by_id = {row["username"]: row for row in execute_business_sql(
+                    db, query + f" WHERE username COLLATE BINARY IN ({placeholders})", batch,
+                )}
+                for username in batch:
+                    yield contact_profile(username, by_id.get(username), group_names.get(username, ""))
+
+    def export_contact_profiles(self):
+        """Export details from the local address book for saved personal contacts."""
+        from .account_profile import _owner_contact
+
+        with self.open(self.root / "contact" / "contact.db") as db:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(contact)")}
+            fields = [name if name in columns else f"NULL AS {name}" for name in (
+                "id", "remark", "nick_name", "alias", "small_head_url", "big_head_url", "extra_buffer",
+                "description", "flag",
+            )]
+            for alias, candidates in (
+                ("phone", ("phone", "phone_number", "mobile")),
+                ("source", ("friend_source", "add_source", "source")),
+                ("added_at", ("friend_added_at", "added_at", "add_time")),
+            ):
+                name = next((name for name in candidates if name in columns), "NULL")
+                fields.append(f"{name} AS {alias}")
+            if "local_type" in columns:
+                is_friend = "c.local_type = 1"
+            elif "flag" in columns:
+                is_friend = "(c.flag & 1) = 1"
+            else:
+                raise SourceError("联系人库缺少个人联系人类型标志，无法筛选通讯录")
+            owner = _owner_contact(self).get("username")
+            excluded = (*CONTACT_SERVICE_IDS, self.account.casefold(), (owner or "").casefold())
+            placeholders = ", ".join("?" for _ in excluded)
+            filters = [is_friend, "trim(c.username) <> ''", "instr(c.username, '@') = 0",
+                       "lower(substr(c.username, 1, 3)) <> 'gh_'", "lower(substr(c.username, 1, 5)) <> 'fake_'",
+                       f"lower(c.username) NOT IN ({placeholders})"]
+            for field in ("delete_flag", "verify_flag"):
+                if field in columns:
+                    filters.append(f"COALESCE(c.{field}, 0) = 0")
+            if "username" in {row[1] for row in db.execute("PRAGMA table_info(biz_info)")}:
+                filters.append("NOT EXISTS (SELECT 1 FROM biz_info AS b WHERE b.username = c.username)")
+            names = {}
+            if {"label_id_", "label_name_"} <= {row[1] for row in db.execute("PRAGMA table_info(contact_label)")}:
+                names = {str(label_id): name for label_id, name in execute_business_sql(
+                    db, "SELECT label_id_, label_name_ FROM contact_label WHERE trim(label_name_) <> ''",
+                )}
+            common_groups = self.contact_common_groups(db, owner) if owner and "id" in columns else {}
+            query = f"SELECT c.username, {', '.join(fields)} FROM contact AS c WHERE " + " AND ".join(filters)
+            for row in execute_business_sql(db, query + " ORDER BY c.username", excluded, record_columns=(
+                "username", "remark", "nick_name", "alias",
+            )):
+                result = contact_profile(row["username"], row)
+                result.update(contact_export_details(row, names))
+                result["common_group_count"] = common_groups.get(row["id"], 0) if common_groups else None
+                yield result
+
+    @staticmethod
+    def contact_common_groups(db, owner):
+        if not {"room_id", "member_id"} <= {row[1] for row in db.execute("PRAGMA table_info(chatroom_member)")}:
+            return {}
+        if "id" not in {row[1] for row in db.execute("PRAGMA table_info(chat_room)")}:
+            return {}
+        return dict(db.execute("""
+            WITH own_rooms AS (
+                SELECT DISTINCT room.id
+                FROM chat_room AS room
+                JOIN chatroom_member AS own ON own.room_id = room.id
+                JOIN contact AS c ON c.id = own.member_id
+                WHERE c.username COLLATE BINARY = ?
+            )
+            SELECT member.member_id, COUNT(DISTINCT member.room_id)
+            FROM own_rooms JOIN chatroom_member AS member ON member.room_id = own_rooms.id
+            GROUP BY member.member_id
+        """, (owner,)))
+
+    def group_member_profiles(self, group_id: str):
+        profiles = self.contact_profiles(self.group_members(group_id), group_id=group_id)
+        return sorted(profiles, key=lambda member: (member["name"].casefold(), member["id"]))
+
+    def contact_avatar(self, username):
+        from .account_profile import MAX_AVATAR_BYTES
+        from .history_images import _image_format
+
+        path = self.root / "head_image" / "head_image.db"
+        if not path.is_file():
+            return None
+        try:
+            with self.open(path) as db:
+                row = db.execute(
+                    "SELECT image_buffer FROM head_image WHERE username COLLATE BINARY = ? "
+                    "AND typeof(image_buffer) = 'blob' AND length(image_buffer) BETWEEN 1 AND ? LIMIT 1",
+                    (username, MAX_AVATAR_BYTES),
+                ).fetchone()
+        except SourceError:
+            return None
+        media_type = _image_format(row["image_buffer"]) if row is not None else None
+        return (row["image_buffer"], media_type) if media_type else None
+
     def conversations(self, *, q: str, kind: str, offset: int, limit: int):
         matches = []
         skipped = 0
         search = q.casefold()
         with self.open(self.root / "session" / "session.db") as db:
-            sessions = db.execute("""
+            sessions = execute_business_sql(db, """
                 SELECT username, last_timestamp FROM SessionTable
                 WHERE username <> '' AND substr(username, 1, 3) <> 'gh_'
                   AND username <> 'brandsessionholder'
@@ -338,7 +548,7 @@ class SqlCipherReader:
                 ORDER BY sort_timestamp DESC, username
             """, (kind, kind))
             while rows := sessions.fetchmany(100):
-                contacts = self.conversation_details([row["username"] for row in rows])
+                contacts = {profile["id"]: profile for profile in self.contact_profiles([row["username"] for row in rows])}
                 for row in rows:
                     username = row["username"]
                     details = contacts.get(username, {})
@@ -355,33 +565,37 @@ class SqlCipherReader:
                         "id": username, "name": remark or original or username,
                         "kind": "group" if username.endswith("@chatroom") else "private",
                         "timestamp_ms": (row["last_timestamp"] or 0) * 1000,
+                        "avatar_url": details.get("avatar_url", ""),
                     })
         return {"items": matches, "has_more": False}
 
-    def history(self, session_id: str, *, offset: int, limit: int):
-        items = self.messages(session_id, offset=offset, limit=limit + 1)["items"]
+    def history(self, session_id: str, *, offset: int = 0, limit: int = 50,
+                time_range=None, member_id=None, before=None, include_position=False):
+        with closing(self.iter_messages(
+            session_id, limit=offset + limit + 1, time_range=time_range,
+            member_id=member_id, before=before, include_position=include_position,
+        )) as rows:
+            items = list(islice(rows, offset, offset + limit + 1))
         has_more = len(items) > limit
         items = items[:limit]
-        self.populate_sender_names(items)
+        self.populate_sender_names(items, group_id=session_id if session_id.endswith("@chatroom") else None)
         return {"items": items, "has_more": has_more}
 
     def populate_sender_names(self, items, *, include_remarks=True, group_id=None):
         ids = sorted({item["sender"]["username"] for item in items if item["sender"]["username"]})
-        group_names = self.group_nicknames(group_id) if ids and group_id else {}
-        name_column = "COALESCE(NULLIF(remark,''), nick_name)" if include_remarks else "nick_name"
-        names = {}
-        if ids:
-            with self.open(self.root / "contact" / "contact.db") as db:
-                for offset in range(0, len(ids), 500):
-                    batch = ids[offset:offset + 500]
-                    placeholders = ",".join("?" for _ in batch)
-                    names.update(db.execute(f"""
-                        SELECT username, {name_column}
-                        FROM contact WHERE username IN ({placeholders})
-                    """, batch).fetchall())
+        try:
+            profiles = {profile["id"]: profile for profile in self.contact_profiles(ids, group_id=group_id)}
+        except SourceError:
+            profiles = {}
         for item in items:
-            sender = item["sender"]["username"]
-            item["sender"]["display_name"] = group_names.get(sender) or names.get(sender) or (sender if include_remarks else None)
+            sender = item["sender"]
+            profile = profiles.get(sender["username"], {})
+            sender["display_name"] = (
+                profile.get("name", sender["username"]) if include_remarks
+                else profile.get("group_nickname") or profile.get("original_name") or None
+            )
+            if profile and include_remarks:
+                sender.update({key: value for key, value in profile.items() if key not in ("id", "name")})
 
     def messages_in_range(self, session_id: str, *, start_seconds: int, end_seconds: int):
         """Read every stored row in the half-open time range, oldest first."""
@@ -392,11 +606,24 @@ class SqlCipherReader:
                                    group_id=session_id if session_id.endswith("@chatroom") else None)
         return items
 
+    def iter_messages_in_range(self, session_id: str, *, start_seconds=None, end_seconds=None, batch_size=250):
+        """Stream events oldest first from read transactions opened at the start."""
+        if batch_size < 1:
+            raise ValueError("batch_size must be positive")
+        group_id = session_id if session_id.endswith("@chatroom") else None
+        with closing(self.iter_messages(
+            session_id, time_range=(start_seconds, end_seconds), oldest_first=True,
+        )) as rows:
+            while batch := list(islice(rows, batch_size)):
+                self.populate_sender_names(batch, group_id=group_id)
+                yield from batch
+
     def messages(self, session_id: str, *, offset=0, limit=1, **filters):
         with closing(self.iter_messages(session_id, limit=offset + limit)) as rows:
             return {"items": list(islice(rows, offset, offset + limit))}
 
-    def iter_messages(self, session_id: str, *, limit=-1, time_range: tuple[int, int] | None = None):
+    def iter_messages(self, session_id: str, *, limit=-1, time_range=None, member_id=None,
+                      before=None, oldest_first=False, include_position=False):
         table = "Msg_" + hashlib.md5(session_id.encode(), usedforsecurity=False).hexdigest()
         shards = sorted((self.root / "message").glob("message_*.db"))
         shards = [path for path in shards if re.fullmatch(r"message_\d+\.db", path.name)]
@@ -409,42 +636,84 @@ class SqlCipherReader:
         with ExitStack() as stack:
             streams = []
             lookup_dbs = []
-            time_filter = "WHERE m.create_time >= ? AND m.create_time < ?" if time_range is not None else ""
-            parameters = (*time_range, limit) if time_range is not None else (limit,)
+            direction = "ASC" if oldest_first else "DESC"
+            clauses, parameters = [], []
+            if time_range is not None:
+                start, end = time_range
+                if start is not None:
+                    clauses.append("m.create_time >= ?")
+                    parameters.append(start)
+                if end is not None:
+                    clauses.append("m.create_time < ?")
+                    parameters.append(end)
             for path in shards:
                 db = stack.enter_context(self.open(path))
+                if oldest_first:
+                    db.execute("BEGIN")
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                     continue
                 columns = {column[1] for column in db.execute(f'PRAGMA table_info("{table}")')}
-                if "server_id" in columns:
-                    lookup_dbs.append(db)
+                has_senders = "real_sender_id" in columns and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='Name2Id' COLLATE NOCASE",
+                ).fetchone()
+                if member_id is not None and not has_senders:
+                    continue
+                join = "LEFT JOIN Name2Id AS n ON n.rowid=m.real_sender_id" if has_senders else ""
+                sender = "n.user_name" if has_senders else "NULL"
+                sequence = "m.sort_seq" if "sort_seq" in columns else "m.create_time"
                 source_column = "m.source" if "source" in columns else "NULL"
-                cursor = db.execute(f"""
-                    SELECT m.local_id, m.sort_seq, m.create_time, m.local_type,
-                           m.message_content, n.user_name, {source_column} AS message_source
-                    FROM "{table}" AS m LEFT JOIN Name2Id AS n ON n.rowid=m.real_sender_id
-                    {time_filter}
-                    ORDER BY m.sort_seq DESC, m.local_id DESC LIMIT ?
-                """, parameters)
+                filters, bindings = list(clauses), list(parameters)
+                if member_id is not None:
+                    filters.append("m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY = ?)")
+                    bindings.append(member_id)
+                if before is not None:
+                    order, local_id, shard = before
+                    operator = "<=" if path.stem < shard else "<"
+                    filters.append(f"({sequence}, m.local_id) {operator} (?, ?)")
+                    bindings.extend((order, local_id))
+                where = "WHERE " + " AND ".join(filters) if filters else ""
+                by_time = "m.create_time ASC, " if oldest_first else ""
+                content = "m.message_content"
+                if "compress_content" in columns:
+                    content = "CASE WHEN length(m.message_content) > 0 THEN m.message_content ELSE m.compress_content END"
+                if "server_id" in columns:
+                    lookup_dbs.append((db, content, sender, join))
+                cursor = execute_business_sql(db, f"""
+                    SELECT m.local_id, {sequence} AS sort_seq, m.create_time, m.local_type,
+                           {content} AS message_content, {sender} AS user_name, {source_column} AS message_source
+                    FROM "{table}" AS m {join}
+                    {where}
+                    ORDER BY {by_time}{sequence} {direction}, m.local_id {direction} LIMIT ?
+                """, (*bindings, limit),
+                    record_columns=("local_id", "sort_seq", "create_time", "local_type", "user_name"))
                 streams.append(tagged_rows(cursor, path.stem))
+
+            def position(pair):
+                row, shard = pair
+                order = (row["sort_seq"], row["local_id"], shard)
+                return (row["create_time"], *order) if oldest_first else order
+
             merged = heapq.merge(
-                *streams, key=lambda pair: (pair[0]["sort_seq"], pair[0]["local_id"], pair[1]), reverse=True,
+                *streams, key=position, reverse=not oldest_first,
             )
             def lookup_quote(server_id):
                 if not server_id.isascii() or not server_id.isdecimal() or len(server_id) > 19:
                     return None
-                for db in lookup_dbs:
-                    original = db.execute(f"""
-                        SELECT m.message_content, n.user_name
-                        FROM "{table}" AS m LEFT JOIN Name2Id AS n ON n.rowid=m.real_sender_id
+                for db, content, sender, join in lookup_dbs:
+                    original = execute_business_sql(db, f"""
+                        SELECT {content} AS message_content, {sender} AS user_name
+                        FROM "{table}" AS m {join}
                         WHERE m.server_id=? LIMIT 1
-                    """, (server_id,)).fetchone()
+                    """, (server_id,), record_columns=("user_name",)).fetchone()
                     if original is not None:
                         return self.decode_content(original["message_content"], original["user_name"], 49)
                 return None
 
             for row, shard in merged:
-                yield self.message(row, shard, lookup_quote)
+                item = self.message(row, shard, lookup_quote)
+                if include_position:
+                    item["_position"] = position((row, shard))
+                yield item
 
     @staticmethod
     def decode_content(content, sender, type_code):
@@ -538,7 +807,7 @@ class SqlCipherReader:
             if re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,3})?", duration) and (milliseconds := float(duration)) > 0:
                 tenths = int((milliseconds + 50) // 100)
                 seconds = f"{tenths / 10:.1f}".removesuffix(".0")
-                label = f"语音:{seconds}秒"
+                label = f"语音消息:{seconds}秒"
         elif kind == "video":
             duration = video_duration(root)
             video_card = {"duration": duration} if duration else {}
