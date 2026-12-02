@@ -62,6 +62,8 @@ Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8135/__test__/scenario' -C
 
 重置后刷新浏览器页面。还可以设置 `selected_account`、`fail_paths`、`monitoring` 和 `device_connected`。通过 `GET /__test__/state` 可核对内存状态及请求顺序。
 
+消息类型验收使用 `pnpm --dir web run build:message-gallery` 单独构建，再以 `--scenario message-gallery` 启动。打开 `/message-gallery`，可按类型及消息 ID 查看合成样例。[消息展示验收与类型对照](../../plan/任务列表/任务5-考虑迁移为spring-aI-alibaba/任务5-消息展示验收与类型对照.md)
+
 发送设备默认离线。在“发送记录”中打开预置的审判记录，可检查执行步骤和 HTML 报告入口。在“设备连接”中生成测试配对图，模拟配对成功后，点击“前往发送调试”，选择“仅演练”并提交一条样例文本。通过“查看任务记录”可回到刚才的同一项任务。配置、配对和发送操作均只更新本次测试服务的内存。
 
 建议浏览器检查：账号状态与失败恢复、会话筛选、图片晚加载、查看更早消息、群配置返回会话、插件未保存保护、新群默认暂停、间隔编辑保护，以及监听开启时切换账号的停止顺序。布局覆盖 1366 × 768、1920 × 1080 和窄窗口。

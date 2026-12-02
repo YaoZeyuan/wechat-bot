@@ -1,13 +1,18 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { api, readerImageUrl, type LocalReaderAccount, type RecentReaderMessage } from './api'
+import { api, hasActivityCard, isLocationShareEnd, isMessageCardKind, isVideoMessage, readerImageUrl, type LocalReaderAccount, type RecentReaderMessage } from './api'
 import { readerIdentity, refreshReaderContext, scanLocalAccounts, selectedReaderAccount, setReaderAccount } from './readerContext'
 import { clearHistoryWorkspace } from './historyWorkspaceState'
 import MessageImage from './MessageImage.vue'
+import MessageActivityCard from './MessageActivityCard.vue'
 import MessageEmoji from './MessageEmoji.vue'
+import MessageChannelPost from './MessageChannelPost.vue'
+import MessageDetailCard from './MessageDetailCard.vue'
 import MessageRedPacket from './MessageRedPacket.vue'
 import MessageMiniProgram from './MessageMiniProgram.vue'
+import MessageProfileCard from './MessageProfileCard.vue'
+import MessageSummaryText from './MessageSummaryText.vue'
 import ConsoleIcon from './ConsoleIcon.vue'
 
 const props = defineProps<{ standalone?: boolean }>()
@@ -295,14 +300,18 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           <summary>{{ messages.length ? messages.length + ' 条最近消息已读取' : '查询成功，暂无消息' }}</summary>
           <ol v-if="messages.length" class="message-list">
             <li v-for="message in messages" :key="(message.session_id || message.session_hash) + '/' + message.source_message_id">
-              <div class="message-head"><strong>{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
+              <div v-if="!isLocationShareEnd(message)" class="message-head"><strong>{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
               <MessageRedPacket v-if="message.kind === 'red_packet'" class="recent-packet" :greeting="message.text" />
               <MessageMiniProgram v-else-if="message.mini_program" class="recent-card" :program="message.mini_program" />
+              <MessageChannelPost v-else-if="message.channel_post" :post="message.channel_post" />
+              <MessageChannelPost v-else-if="isVideoMessage(message)" class="recent-card" :video="message" />
+              <MessageProfileCard v-else-if="message.profile_card" :card="message.profile_card" :label="message.message_label" />
+              <MessageActivityCard v-else-if="hasActivityCard(message)" class="recent-activity" :message="message" />
+              <MessageDetailCard v-else-if="isMessageCardKind(message.kind)" :kind="message.kind" :label="message.message_label" :text="message.text" />
+              <MessageEmoji v-else-if="message.emoji" :emoji="message.emoji" />
               <template v-else>
-                <div v-if="message.text && !message.emoji" class="message-text">{{ message.text }}</div>
-                <MessageEmoji v-if="message.emoji" :emoji="message.emoji" />
-                <MessageImage v-else-if="message.image" :image="message.image" />
-                <span v-else-if="!message.text" class="hint">{{ message.kind === 'text' ? '（空白文本）' : '（其他类型消息）' }}</span>
+                <MessageSummaryText v-if="!message.image || message.text || message.message_label" class="message-text" :message="message" />
+                <MessageImage v-if="message.image" :image="message.image" />
               </template>
             </li>
           </ol>
@@ -324,6 +333,8 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 <style scoped>
 .reader-setup { max-width: 1340px; }
 .recent-packet, .recent-card { margin-top: 7px; }
+.message-head + .recent-activity { margin-top: 7px; }
+.recent-activity.out { margin-inline: auto 6px; }
 .topbar .sub { margin-top: 8px; }
 .topbar > .arco-btn { margin-top: 16px; }
 .account-reminder { display: flex; align-items: center; gap: 10px; margin: 4px 0 24px; padding: 11px 14px; border: 1px solid #efe3c8; background: #fffaf0; border-radius: 8px; color: #8b6933; font-size: 12px; }

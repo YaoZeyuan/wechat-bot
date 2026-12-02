@@ -129,6 +129,61 @@ class RecentReaderTests(unittest.TestCase):
         link = SqlCipherReader.app_card("<appmsg><type>5</type><title>文章</title><url>https://example.test/read</url></appmsg>")
         self.assertNotIn("mini_program", link)
 
+    def test_history_and_preview_share_card_projection(self):
+        session = "fixture@chatroom"
+        finder = """<appmsg><type>51</type><finderFeed><desc>测试短片</desc><nickname>测试作者</nickname>
+            <mediaList><media><coverUrl>https://finder.video.qq.com/sample-cover</coverUrl>
+            <url>https://finder.video.qq.com/private-playback</url></media></mediaList></finderFeed></appmsg>"""
+        contact = '<msg nickname="测试联系人" smallheadimgurl="https://wx.qlogo.cn/sample-avatar"/>'
+        app_video = ('<appmsg><type>53</type><title>片段</title>'
+                     '<thumburl>https://mmbiz.qpic.cn/sample-cover</thumburl></appmsg>')
+        self.shard(0, session, [(1, 1, 1, 49, finder), (2, 2, 2, 66, contact),
+                                 (3, 3, 3, 49, app_video), (4, 4, 4, 43, '<videomsg playlength="3661"/>')])
+        recent, warnings = self.read(4)
+        history = SqlCipherReader.from_key_manifest(self.root, "account", self.manifest).messages(session, limit=4)["items"]
+        self.assertEqual(warnings, [])
+        for projected, shown, key in zip(history, recent, ("video_card", "video_card", "profile_card", "channel_post"), strict=True):
+            self.assertEqual(shown[key], projected[key])
+            self.assertEqual(shown["kind"], projected["kind"])
+            self.assertEqual(shown["text"], projected["text"])
+        self.assertEqual(recent[0]["video_card"], {"duration": "61:01"})
+        self.assertEqual(recent[1]["video_card"], {"cover_url": "https://mmbiz.qpic.cn/sample-cover"})
+        self.assertNotIn("private-playback", json.dumps(recent))
+
+    def test_preview_preserves_original_type_id_for_unknown_messages(self):
+        session = "fixture@chatroom"
+        self.shard(0, session, [(1, 1, 1, -9999, ""), (2, 2, 2, (9877 << 32) | 49, ""),
+                                 (3, 3, 3, 49, "<appmsg><type>9876</type></appmsg>")])
+        recent, warnings = self.read(3)
+        self.assertEqual(warnings, [])
+        self.assertEqual([(row["type_code"], row["message_label"]) for row in recent], [
+            (49, "其他消息 · 类型 ID 49 / 9876"),
+            ((9877 << 32) | 49, "其他消息 · 类型 ID 49 / 9877"),
+            (-9999, "其他消息 · 类型 ID -9999"),
+        ])
+
+    def test_history_and_preview_share_activity_card_projection(self):
+        session = "fixture@chatroom"
+        cards = (
+            (48, '<location poiname="公园" label="公园北门"/>', "location_card"),
+            (49, '<appmsg><type>2000</type><wcpayinfo><feedesc>¥18.00</feedesc></wcpayinfo></appmsg>', "transfer_card"),
+            (49, '<appmsg><type>115</type><skutitle>礼物</skutitle></appmsg>', "gift_card"),
+            (49, '<appmsg><type>3</type><title>歌曲</title></appmsg>', "music_card"),
+            (-1879048186, '我发起了位置共享', None),
+        )
+        self.shard(0, session, [(index, index, index, code, xml)
+                               for index, (code, xml, _) in enumerate(cards, start=1)])
+        recent, warnings = self.read(len(cards))
+        history = SqlCipherReader.from_key_manifest(self.root, "account", self.manifest).messages(
+            session, limit=len(cards))["items"]
+        self.assertEqual(warnings, [])
+        for projected, shown, (_, _, key) in zip(history, recent, reversed(cards), strict=True):
+            if key:
+                self.assertEqual(shown[key], projected[key])
+            self.assertEqual(shown["kind"], projected["kind"])
+            self.assertEqual(shown["text"], projected["text"])
+            self.assertEqual(shown["direction"], projected["direction"])
+
     def test_red_packet_history_and_preview_keep_greeting_without_payment_metadata(self):
         session = "fixture@chatroom"
         packet = """<msg><appmsg><type>2001</type><title>收到红包，请在手机上查看</title>
@@ -156,7 +211,9 @@ class RecentReaderTests(unittest.TestCase):
             <sendid>private-id</sendid></wcpayinfo></appmsg>"""
         self.assertEqual(SqlCipherReader.app_card(xml)["title"], "万事如意")
         self.assertEqual(SqlCipherReader.app_card(xml.replace("万事如意", ""))["title"], "")
-        self.assertIsNone(SqlCipherReader.app_card(xml.replace("<type>2001", "<type>2000")))
+        transfer = SqlCipherReader.app_card(xml.replace("<type>2001", "<type>2000"))
+        self.assertEqual(transfer, {"kind": "transfer", "label": "转账", "title": "",
+                                    "transfer_card": {"amount": "", "note": ""}})
         quote = f"<appmsg><type>57</type><refermsg><type>49</type><content>{xml}</content></refermsg></appmsg>"
         self.assertEqual(SqlCipherReader.app_card(quote)["quotes"][0]["text"], "[红包] 万事如意")
 

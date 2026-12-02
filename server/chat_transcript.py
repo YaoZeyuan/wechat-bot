@@ -2,9 +2,9 @@
 
 from datetime import date, datetime, time, timedelta, timezone
 
+from .sqlcipher_reader import fallback_message_label
+
 BEIJING = timezone(timedelta(hours=8))
-LABELS = {3: "图片", 34: "语音", 42: "名片", 43: "视频", 47: "表情",
-          48: "位置", 49: "链接或文件", 10000: "系统消息", 10002: "系统消息"}
 
 
 def read_transcript(source, session_id: str, start: date, end: date) -> str:
@@ -22,11 +22,12 @@ def format_transcript(source, session_id, rows, scope):
     for row in rows:
         stamp = datetime.fromtimestamp(row["timestampMs"] / 1000, BEIJING)
         sender = row["sender"]
+        type_code = row.get("type_code")
         # Prefer the parsed type flag: an emoji caption may itself say “拍一拍”.
         # A pat notice names participants in its body but is not their authored speech.
         notice = row.get("is_system_notice")
         if notice is None:
-            notice = (row.get("kind") != "emoji" and (row.get("type_code", 0) & 0xFFFFFFFF) != 47
+            notice = (row.get("kind") != "emoji" and ((type_code or 0) & 0xFFFFFFFF) != 47
                       and row.get("message_label") in {"系统消息", "拍一拍"})
         name = "系统消息" if notice else sender.get("display_name") or "未知发送者"
         heading = f"{name} · "
@@ -42,6 +43,8 @@ def format_transcript(source, session_id, rows, scope):
             lines.append(("[小程序] " + caption).rstrip())
         elif row.get("message_label") is not None:
             label = row["message_label"]
+            if type_code is not None and label in {"其他消息", "链接或文件"}:
+                label = fallback_message_label(type_code)
             lines.append(" ".join(filter(None, (f"[{label}]" if label else "", row["text"]))) or "（空白文本）")
             if row.get("forwarded"):
                 lines.append("")
@@ -60,7 +63,7 @@ def format_transcript(source, session_id, rows, scope):
         elif row["kind"] == "text":
             lines.append(row["text"] or "（空白文本）")
         else:
-            lines.append(f'[{LABELS.get(row["type_code"] & 0xFFFFFFFF, "其他消息")}]')
+            lines.append(f"[{fallback_message_label(type_code)}]")
         if row.get("quotes"):
             lines.append("")
             for depth, quote in enumerate(row["quotes"][:3], 1):

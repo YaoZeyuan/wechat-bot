@@ -2,13 +2,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Dropdown as ADropdown, Doption as ADoption } from '@arco-design/web-vue'
-import { api, downloadChatTranscript, type Conversation, type ConversationDetails, type HistoryMessage, type LocalReaderAccount, type MonitoredGroup } from './api'
+import { api, downloadChatTranscript, isLocationShareEnd, type Conversation, type ConversationDetails, type HistoryMessage, type LocalReaderAccount, type MonitoredGroup } from './api'
 import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
-import MessageImage from './MessageImage.vue'
-import MessageEmoji from './MessageEmoji.vue'
-import MessageRedPacket from './MessageRedPacket.vue'
-import MessageMiniProgram from './MessageMiniProgram.vue'
+import HistoryMessageBody from './HistoryMessageBody.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -142,12 +139,6 @@ function messageAuthor(message: HistoryMessage) {
   if (systemNotice) return '系统消息'
   return message.direction === 'out' ? '我'
     : message.sender.display_name || (selected.value?.kind === 'private' ? selected.value.name : '未知发送者')
-}
-
-function content(message: HistoryMessage) {
-  if (message.kind === 'text') return message.text || '（空白文本）'
-  const labels: Record<number, string> = { 3: '图片', 34: '语音', 43: '视频', 47: '表情', 49: '链接或文件', 10000: '系统消息' }
-  return '[' + (labels[message.type_code % 4294967296] ?? '其他消息') + ']'
 }
 
 async function loadConversations(append = false) {
@@ -651,42 +642,8 @@ onBeforeUnmount(() => {
             </div>
             <article v-for="message in ordered" :key="message.messageId" class="message-row"
               :class="{ outgoing: message.direction === 'out' }">
-              <small>{{ messageAuthor(message) }} · {{ date(message.timestampMs) }}</small>
-              <MessageRedPacket v-if="message.kind === 'red_packet'" :greeting="message.text" :outgoing="message.direction === 'out'" />
-              <MessageMiniProgram v-else-if="message.mini_program" :program="message.mini_program" />
-              <div v-else class="bubble">
-                <MessageEmoji v-if="message.emoji" :emoji="message.emoji" />
-                <MessageImage v-else-if="message.image" :image="message.image" />
-                <template v-else-if="message.kind === 'quote'">
-                  <div v-if="message.text">{{ message.text }}</div>
-                  <div v-for="(quote, index) in message.quotes" :key="index" class="quoted-message"
-                    :style="{ marginInlineStart: `${index * 12}px` }">
-                    <strong v-if="quote.sender">{{ quote.sender }}： </strong>{{ quote.text }}
-                  </div>
-                  <small v-if="!message.quotes?.length">[引用内容不可用]</small>
-                </template>
-                <a v-else-if="message.link" :href="message.link.url" target="_blank" rel="noopener noreferrer" class="shared-link">
-                  <img v-if="message.link.cover" :src="message.link.cover" alt="" loading="lazy" referrerpolicy="no-referrer" />
-                  <strong>{{ message.link.title || '网页链接' }}</strong>
-                  <span v-if="message.link.description" class="link-description">{{ message.link.description }}</span>
-                  <small v-if="message.link.source">{{ message.link.source }}</small>
-                  <small>{{ message.link.url }}</small>
-                </a>
-                <template v-else-if="message.file_name">[文件] {{ message.file_name }}</template>
-                <template v-else-if="message.message_label != null">
-                  <div><strong v-if="message.message_label">[{{ message.message_label }}] </strong>{{ message.text }}</div>
-                  <div v-for="(entry, index) in message.forwarded" :key="index" class="quoted-message"
-                    :style="{ marginInlineStart: `${(entry.depth - 1) * 12}px` }">
-                    <small v-if="entry.sender || entry.time">{{ [entry.sender, entry.time].filter(Boolean).join(' · ') }}</small>
-                    <div>{{ entry.text }}</div>
-                    <div v-for="(quote, quoteIndex) in entry.quotes" :key="quoteIndex" class="quoted-message"
-                      :style="{ marginInlineStart: `${quoteIndex * 12}px` }">
-                      <strong v-if="quote.sender">{{ quote.sender }}： </strong>{{ quote.text }}
-                    </div>
-                  </div>
-                </template>
-                <template v-else>{{ content(message) }}</template>
-              </div>
+              <small v-if="!isLocationShareEnd(message)">{{ messageAuthor(message) }} · {{ date(message.timestampMs) }}</small>
+              <HistoryMessageBody :message="message" />
             </article>
           </div>
           <footer class="chat-footer">
@@ -839,13 +796,6 @@ onBeforeUnmount(() => {
 .message-row { display: flex; flex-direction: column; align-items: flex-start; margin-bottom: 20px; }
 .message-row > small { margin-bottom: 5px; color: #818c9c; font-size: 11px; }
 .message-row.outgoing { align-items: flex-end; }
-.bubble { max-width: min(84%, 680px); white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 13px; border: 1px solid #e8edf3; border-radius: 0 10px 10px; background: white; font-size: 13px; line-height: 1.7; color: #273345; }
-.outgoing .bubble { background: #eaf1ff; border-color: #dce7ff; border-radius: 10px 0 10px 10px; }
-.bubble small { color: #7b8799; }
-.shared-link { display: grid; gap: 5px; max-width: 360px; }
-.shared-link img { width: 100%; max-height: 160px; object-fit: cover; border-radius: 4px; }
-.link-description { color: var(--color-text-2); }
-.quoted-message { margin-top: 7px; padding: 5px 0 5px 9px; border-left: 2px solid #bdcadf; font-size: 12px; background: #526a9110; color: #5a6a81; }
 .chat-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 20px; border-top: 1px solid #e7ebf1; background: #fcfdff; color: #8a94a4; font-size: 10px; }
 .inline-state { padding: 30px 12px; text-align: center; font-size: 12px; color: var(--console-muted, #687386); }
 .inline-state strong { display: block; color: #435268; font-weight: 500; }
@@ -893,7 +843,6 @@ onBeforeUnmount(() => {
   .conversation-footer { display: none; }
   .chat-header { min-height: 100px; }
   .timeline { padding: 16px; }
-  .bubble { max-width: 94%; }
   .chat-footer span:last-child { display: none; }
 }
 </style>

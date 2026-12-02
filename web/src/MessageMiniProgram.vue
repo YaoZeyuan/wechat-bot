@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { IconApps, IconFile, IconLink } from '@arco-design/web-vue/es/icon'
+import { IconApps, IconFile } from '@arco-design/web-vue/es/icon'
 import { readerImageUrl, type ReaderMiniProgram } from './api'
 
 const props = defineProps<{ program: ReaderMiniProgram }>()
@@ -25,7 +25,10 @@ const cover = computed(() => {
       <IconFile v-if="program.name === '腾讯文档'" />
       <IconApps v-else />
     </div>
-    <div class="mini-type"><IconLink aria-hidden="true" />小程序</div>
+    <div class="mini-type">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M5 11a3.3 3.3 0 1 0 4.5 3V6a3.3 3.3 0 1 1 4.7 3"/></svg>
+      小程序
+    </div>
   </div>
 </template>
 
@@ -33,24 +36,25 @@ const cover = computed(() => {
 .mini-card {
   width: min(296px, 100%);
   box-sizing: border-box;
-  padding: 12px 10px 9px;
-  border: 1px solid #e5e9ef;
-  border-radius: 8px;
-  background: #f8f9fb;
+  padding: 11px 7px 9px;
+  border-radius: 7px;
+  background: #ededf0;
   overflow-wrap: anywhere;
 }
-.mini-name, .mini-type { display: flex; align-items: center; gap: 6px; margin-inline: 3px; color: #636e7f; }
-.mini-name { margin-bottom: 9px; font-size: 12px; }
+.mini-name, .mini-type { display: flex; align-items: center; gap: 5px; margin-inline: 5px; color: #757780; }
+.mini-name { margin-bottom: 9px; font-size: 14px; line-height: 1.45; }
 .mini-avatar {
-  display: grid; place-items: center; flex: 0 0 18px; height: 18px;
-  border-radius: 50%; background: #e2ebfa; color: #345fa7; font-size: 11px;
+  display: grid; place-items: center; flex: 0 0 23px; height: 23px;
+  border-radius: 50%; background: #fff; color: #376aa4; font-size: 12px;
 }
-.mini-title { display: block; margin: 0 3px 9px; color: #202835; font-size: 15px; font-weight: 500; line-height: 1.5; }
-.mini-cover { display: block; width: 100%; height: auto; border-radius: 5px; }
+.mini-title { display: block; margin: 0 5px 9px; color: #202126; font-size: 16px; font-weight: 400; line-height: 1.4; }
+.mini-cover { display: block; width: 100%; aspect-ratio: 5 / 4; object-fit: contain; border-radius: 4px; background: #f6f7f8; }
 .mini-preview {
-  display: grid; place-items: center; aspect-ratio: 16 / 9; border-radius: 5px;
+  display: grid; place-items: center; aspect-ratio: 5 / 4; border-radius: 4px;
   background: #edf0f6; color: #778aa9; font-size: 38px;
 }
 .docs-preview { background: #e5f6ef; color: #1a946e; }
-.mini-type { margin-top: 9px; font-size: 12px; }
+.mini-preview > svg { display: block; width: 36px; height: 36px; }
+.mini-type { margin-top: 8px; font-size: 14px; line-height: 1.5; white-space: nowrap; }
+.mini-type > svg { display: block; flex: 0 0 14px; width: 14px; height: 14px; }
 </style>

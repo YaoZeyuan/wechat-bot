@@ -12,11 +12,14 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import zstandard
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from fastapi import HTTPException
 from PIL import Image
 
+from server import reader
 from server.ciphertalk import SourceError
-from server.history_images import load_image_keys, read_message_image, read_mini_program_cover
+from server.history_images import load_image_keys, read_location_map, read_message_image, read_mini_program_cover, read_video_cover
 
 
 PNG = base64.b64decode(
@@ -31,6 +34,7 @@ STAMP = int(datetime(2026, 1, 15, 12).timestamp())
 class FixtureSource:
     def __init__(self, root):
         self.root = root
+        self.account = "wxid_fixture"
 
     @contextmanager
     def open(self, path):
@@ -96,6 +100,81 @@ class HistoryImageTests(unittest.TestCase):
         self.assertEqual(cover(image_xor_key="0x24").status, "unreadable")
         with patch("server.history_images.MAX_BYTES", 2):
             self.assertEqual(cover(image_xor_key="0x23").status, "unreadable")
+
+    def test_location_uses_only_the_matching_message_bubble(self):
+        path = self.set_up_mini_program()
+        path.write_bytes(PNG)
+        self.assertEqual(read_location_map(self.source, CHAT, "message_0:1").status, "not_image")
+        with self.source.open(self.shard) as db:
+            db.execute(f'UPDATE "Msg_{CHAT_HASH}" SET local_type=48, message_content=?',
+                       ('<msg><location poiname="春溪图书馆"/></msg>',))
+            db.commit()
+        self.assertEqual(read_location_map(self.source, CHAT, "message_0:1").data, PNG)
+        self.assertEqual(read_location_map(self.source, "other", "message_0:1").status, "not_image")
+        path.rename(path.with_name(f"1_{STAMP + 1}_b.dat"))
+        self.assertEqual(read_location_map(self.source, CHAT, "message_0:1").status, "missing")
+
+    def test_video_resolves_its_month_and_digest_before_its_exact_bubble(self):
+        def cover():
+            return read_video_cover(self.source, CHAT, "message_0:1")
+
+        bubble = self.set_up_mini_program()
+        self.assertEqual(cover().status, "not_image")
+        xml = f'member:\n<msg><videomsg md5="{DIGEST.upper()}"/></msg>'.encode()
+        with self.source.open(self.shard) as db:
+            db.execute(f'UPDATE "Msg_{CHAT_HASH}" SET local_type=43, message_content=?',
+                       (zstandard.ZstdCompressor().compress(xml),))
+            db.commit()
+        video = self.root / "msg" / "video"
+        for month in ("2026-01", "202601", "2026-02"):
+            (video / month).mkdir(parents=True)
+        (video / "2026-02" / (DIGEST + ".jpg")).write_bytes(PNG)
+        (video / "2026-01" / ("a" * 32 + ".jpg")).write_bytes(PNG)
+        bubble.with_name(f"2_{STAMP}_b.dat").write_bytes(PNG)
+        self.assertEqual(cover().status, "missing")
+        bubble.write_bytes(PNG)
+        self.assertEqual(cover().data, PNG)
+        thumb = video / "2026-01" / (DIGEST + "_thumb.jpg")
+        thumb.write_bytes(PNG)
+        self.assertEqual(cover().status, "thumbnail")
+        full = video / "202601" / (DIGEST + ".jpg")
+        with BytesIO() as jpeg:
+            Image.new("RGB", (16, 9)).save(jpeg, format="JPEG")
+            full.write_bytes(jpeg.getvalue())
+        image = cover()
+        self.assertEqual((image.status, image.media_type, image.data), ("preview", "image/jpeg", full.read_bytes()))
+        self.assertEqual(read_video_cover(self.source, "other", "message_0:1").status, "not_image")
+        self.assertEqual(read_video_cover(self.source, CHAT, "message_0:2").status, "not_image")
+
+    def test_native_video_poster_urls_are_lazy_and_plain_or_missing_posters_skip_image_keys(self):
+        account = reader.ReaderProfile(account=self.source.account, database_path=str(self.source.root))
+        ref = reader.local_account_id(self.source)
+        native = {"kind": "video", "type_code": 43, "session_id": CHAT, "source_message_id": "message_0:1",
+                  "video_card": {"duration_seconds": 8}}
+        app_video = {"kind": "video", "type_code": (53 << 32) | 49, "messageId": "message_0:2",
+                     "video_card": {"cover_url": "https://mmbiz.qpic.cn/fixture"}}
+        with patch.object(reader, "read_video_cover") as read_cover, patch.object(reader, "image_options") as key_options:
+            self.assertEqual(reader.attach_message_images(self.source, [native, app_video]), [])
+            read_cover.assert_not_called()
+            key_options.assert_not_called()
+        self.assertEqual(native["video_card"], {"duration_seconds": 8, "cover_url":
+            f"/api/reader/recent/video-cover?account_ref={ref}&session_id=fixture%40chatroom&message_id=message_0%3A1"})
+        self.assertEqual(app_video["video_card"]["cover_url"], "https://mmbiz.qpic.cn/fixture")
+
+        with self.source.open(self.shard) as db:
+            db.execute(f'UPDATE "Msg_{CHAT_HASH}" SET local_type=43, message_content=?',
+                       (f'<videomsg><md5>{DIGEST}</md5></videomsg>',))
+            db.commit()
+        folder = self.root / "msg" / "video" / "2026-01"
+        folder.mkdir(parents=True)
+        with patch.object(reader, "local_account_choices", return_value=([account], account)), \
+                patch.object(reader, "open_local_account", return_value=self.source), patch.object(reader, "image_options") as options:
+            with self.assertRaises(HTTPException) as missing:
+                reader.preview_video_cover(ref, CHAT, "message_0:1")
+            self.assertEqual(missing.exception.status_code, 404)
+            (folder / (DIGEST + ".jpg")).write_bytes(PNG)
+            self.assertEqual(reader.preview_video_cover(ref, CHAT, "message_0:1").body, PNG)
+            options.assert_not_called()
 
     def link_resource(self, digest):
         with self.source.open(self.shard.with_name("message_resource.db")) as db:

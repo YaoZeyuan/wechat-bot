@@ -145,7 +145,7 @@ def _packed_digest(blob, outer_field, inner_field):
     return ""
 
 
-def _xml_digests(content):
+def _xml_digests(content, element_name="img"):
     if not content or len(content) > 1024 * 1024:
         return ()
     text = SqlCipherReader.decode_content(content, None, 49)
@@ -155,10 +155,11 @@ def _xml_digests(content):
         root = ElementTree.fromstring(text[text.index("<"):].strip())
     except (ElementTree.ParseError, ValueError):
         return ()
-    img = root if root.tag == "img" else root.find("img")
-    if img is None:
+    element = root if root.tag == element_name else root.find(element_name)
+    if element is None:
         return ()
-    values = (img.get("md5", ""), img.get("originsourcemd5", ""))
+    alternate = (element.findtext("md5") or "").strip() if element_name == "videomsg" else element.get("originsourcemd5", "")
+    values = (element.get("md5", ""), alternate)
     return tuple(value.lower() for value in values if MD5.fullmatch(value))
 
 
@@ -256,6 +257,35 @@ def read_mini_program_cover(source, session_id, message_id, *, image_aes_key="",
     return _read_message_media(source, session_id, message_id, 49, image_aes_key, image_xor_key)
 
 
+def read_location_map(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
+    """Read a cached preview only when it belongs to this exact location message."""
+    return _read_message_media(source, session_id, message_id, 48, image_aes_key, image_xor_key)
+
+
+def read_video_cover(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
+    """Read an ordinary video's own poster or bubble thumbnail without opening the video."""
+    return _read_message_media(source, session_id, message_id, 43, image_aes_key, image_xor_key)
+
+
+def _video_cover(account_root, month, row, bubble, aes_key, xor_key):
+    digests = dict.fromkeys((*_xml_digests(row["message_content"], "videomsg"),
+                             *_xml_digests(row["compress_content"], "videomsg")))
+    video_root = account_root / "msg" / "video"
+    failure = MessageImage("missing")
+    for suffix, tier in ((".jpg", "preview"), ("_thumb.jpg", "thumbnail")):
+        for directory in (video_root / month, video_root / month.replace("-", "")):
+            for digest in digests:
+                image = _read_local_file(directory / (digest + suffix), aes_key, xor_key, tier)
+                if image.data is not None:
+                    return image
+                if failure.status == "missing" or image.status == "key_required":
+                    failure = image
+    image = _read_local_file(bubble, aes_key, xor_key, "preview")
+    if image.data is not None or image.status == "key_required" or failure.status == "missing":
+        return image
+    return failure
+
+
 def _read_message_media(source, session_id, message_id, type_code, image_aes_key, image_xor_key):
     match = re.fullmatch(r"(message_[0-9]{1,10}):([0-9]{1,19})", message_id)
     if not match or int(match[2]) > 2**63 - 1:
@@ -289,8 +319,11 @@ def _read_message_media(source, session_id, message_id, type_code, image_aes_key
         card = SqlCipherReader.app_card(content[content.index("<"):])
         if not card or card.get("kind") != "mini_program":
             return MessageImage("not_image")
+    if type_code in (43, 48, 49):
         directory = account_root / "cache" / month / "Message" / chat_hash / "Bubble"
         cache_file = directory / f'{int(match[2])}_{row["create_time"]}_b.dat'
+        if type_code == 43:
+            return _video_cover(account_root, month, row, cache_file, image_aes_key, image_xor_key)
         return _read_local_file(cache_file, image_aes_key, image_xor_key, "preview")
 
     directory = account_root / "msg" / "attach" / chat_hash / month / "Img"

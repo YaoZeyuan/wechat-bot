@@ -14,6 +14,130 @@ from urllib.parse import urlsplit
 
 from .ciphertalk import SourceError
 from .database_keys import DatabaseKeys
+from .wechat_media_urls import wechat_avatar_url, wechat_cover_url, wechat_music_cover_url
+
+
+MAX_XML_SIZE = 1024 * 1024
+LOCATION_SHARE_TYPE = (-1879048186) & 0xFFFFFFFF
+LEGACY_GROUP_NOTICE_TYPE = 570425393
+STRUCTURED_MESSAGE_FIELDS = (
+    "mini_program", "channel_post", "profile_card", "video_card",
+    "location_card", "transfer_card", "gift_card", "music_card",
+)
+NATIVE_MESSAGE_SUMMARIES = {
+    34: ("voice", "语音"),
+    42: ("contact_card", "服务号名片"),
+    43: ("video", "视频"),
+    48: ("location", "位置"),
+    50: ("call", "通话"),
+    66: ("contact_card", "个人名片"),
+    LOCATION_SHARE_TYPE: ("location_share", "位置共享"),
+}
+APP_MESSAGE_LABELS = {
+    "1": "文本", "3": "音乐", "4": "网页链接", "5": "网页链接", "6": "文件",
+    "8": "自定义表情", "19": "合并转发的聊天记录", "33": "小程序", "36": "小程序",
+    "50": "视频号名片", "51": "视频号卡片", "53": "视频", "57": "引用消息", "62": "拍一拍",
+    "87": "群公告", "115": "微信礼物", "2000": "转账", "2001": "微信红包",
+}
+NATIVE_FALLBACK_LABELS = {
+    **{code: label for code, (_, label) in NATIVE_MESSAGE_SUMMARIES.items()},
+    3: "图片", 42: "名片", 47: "表情", 10000: "系统消息", 10002: "系统消息",
+}
+
+
+def unknown_message_label(type_id=None):
+    return "其他消息" if type_id is None else f"其他消息 · 类型 ID {type_id}"
+
+
+def fallback_message_label(type_code):
+    if not isinstance(type_code, int):
+        return unknown_message_label()
+    primary_type, subtype = type_code & 0xFFFFFFFF, (type_code >> 32) & 0xFFFFFFFF
+    if primary_type == 49 and subtype:
+        return APP_MESSAGE_LABELS.get(str(subtype)) or unknown_message_label(f"49 / {subtype}")
+    return NATIVE_FALLBACK_LABELS.get(primary_type) or unknown_message_label(type_code)
+
+
+def message_xml(content):
+    """Read bounded XML carrying message fields."""
+    if not isinstance(content, str) or len(content) > MAX_XML_SIZE:
+        return None
+    content = content.strip().lstrip("\ufeff").lstrip()
+    if not content.startswith("<") or re.search(r"<!\s*(?:DOCTYPE|ENTITY)\b", content, re.I):
+        return None
+    content = re.sub(r"^(<msg>\s*)<\?xml\s+[^?]*\?>", r"\1", content, count=1)
+    try:
+        return ET.fromstring(content)
+    except (ET.ParseError, ValueError):
+        return None
+
+
+def system_template_text(template):
+    plain = (template.findtext("plain") or "").strip()
+    pattern = (template.findtext("template") or "").strip()
+    # A short notification preview can omit the participants listed in the full join notice.
+    lists_participants = bool(re.search(r"群聊(?:参与人|成员)|群成员", pattern))
+    if plain and not lists_participants:
+        return plain
+    values = {}
+    omitted_names = False
+    for link in template.findall("link_list/link"):
+        key = link.get("name")
+        if not key or f"${key}$" not in pattern:
+            continue
+        names = [node.text.strip() for node in link.findall(".//nickname") if node.text and node.text.strip()]
+        omitted_names = omitted_names or any(name not in plain for name in names)
+        values[key] = "、".join(names) or (link.findtext("plain") or link.findtext("title") or "").strip()
+    if plain and (not omitted_names or any(not values.get(key) for key in re.findall(r"\$([\w-]+)\$", pattern))):
+        return plain
+    return re.sub(r"\$([\w-]+)\$", lambda match: values.get(match[1]) or "…", pattern)
+
+
+def group_template_notice(content, *, require_members):
+    if not isinstance(content, str) or "<sysmsg" not in content:
+        return None
+    root = message_xml(re.sub(r"^[^\s:]+@chatroom:\r?\n", "", content))
+    if root is not None and root.tag == "msg" and root.find("appmsg") is None:
+        root = root.find("sysmsg")
+    if root is None or root.tag != "sysmsg" or root.get("type") != "sysmsgtemplate":
+        return None
+    template = root.find("sysmsgtemplate/content_template")
+    if template is None or (require_members and template.find("link_list/link/memberlist") is None):
+        return None
+    text = system_template_text(template)
+    if not text.replace("…", "").strip():
+        return None
+    return {"label": "系统消息", "title": text, "is_system_notice": True}
+
+
+def summary_fields(*values):
+    """Keep readable fields only, preserving their display order."""
+    parts = ((value or "").strip()[:300] for value in values)
+    return "\n".join(dict.fromkeys(part for part in parts if part))
+
+
+def video_duration(root):
+    if root is None:
+        return ""
+    video = root if root.tag == "videomsg" else root.find(".//videomsg")
+    playlength = video.get("playlength", "").strip() if video is not None else ""
+    if not re.fullmatch(r"[0-9]{1,10}", playlength) or not (seconds := int(playlength)):
+        return ""
+    minutes, seconds = divmod(seconds, 60)
+    return f"{minutes:02d}:{seconds:02d}"
+
+
+def location_share_ended(text):
+    return bool(re.fullmatch(r"位置共享(?:已经|已)结束[。！!]?", text))
+
+
+def profile_card_fields(name, subtitle="", avatar_url=""):
+    card = {"name": name}
+    if subtitle and subtitle != name:
+        card["subtitle"] = subtitle
+    if avatar_url:
+        card["avatar_url"] = avatar_url
+    return card
 
 
 def protobuf_strings(data: bytes):
@@ -324,12 +448,17 @@ class SqlCipherReader:
 
     @staticmethod
     def decode_content(content, sender, type_code):
-        if type_code in (1, 47, 49, 10000, 10002) and isinstance(content, bytes):
+        is_summary = type_code in NATIVE_MESSAGE_SUMMARIES or type_code in (49, LEGACY_GROUP_NOTICE_TYPE)
+        if (is_summary or type_code in (1, 47, 10000, 10002)) and isinstance(content, bytes):
+            if is_summary and len(content) > MAX_XML_SIZE:
+                return ""
             if content.startswith(bytes.fromhex("28b52ffd")):
                 import zstandard
 
                 try:
-                    content = zstandard.ZstdDecompressor().decompress(content, max_output_size=1024 * 1024)
+                    if is_summary and zstandard.frame_content_size(content) > MAX_XML_SIZE:
+                        return ""
+                    content = zstandard.ZstdDecompressor().decompress(content, max_output_size=MAX_XML_SIZE)
                 except zstandard.ZstdError:
                     if type_code == 1:
                         raise SourceError("无法解压微信文本消息") from None
@@ -341,11 +470,18 @@ class SqlCipherReader:
 
     def message(self, row, shard, lookup_quote=None):
         sender = row["user_name"]
-        type_code = row["local_type"] & 0xFFFFFFFF
+        raw_type = row["local_type"]
+        type_code = raw_type & 0xFFFFFFFF
         content = self.decode_content(row["message_content"], sender, type_code)
         card = self.app_card(content, lookup_quote) if type_code == 49 and isinstance(content, str) else None
         if type_code in (10000, 10002):
             card = {"label": "系统消息", "title": self.system_message(content)}
+            if location_share_ended(card["title"]):
+                card["kind"] = "location_share"
+        elif type_code in NATIVE_MESSAGE_SUMMARIES:
+            card = self.native_message_summary(type_code, content)
+        elif card is None and type_code in (49, LEGACY_GROUP_NOTICE_TYPE):
+            card = group_template_notice(content, require_members=type_code == 49)
         emoji = self.emoji_attributes(content) if type_code == 47 else None
         link = card if card and card.get("url") else None
         quote = card if card and "quotes" in card else None
@@ -357,25 +493,94 @@ class SqlCipherReader:
             kind = "link"
         elif summary:
             kind = summary.get("kind", kind)
+        if type_code == 47:
+            label = self.emoji_label(emoji)
+        elif summary:
+            label = summary["label"]
+        elif card is None and kind == "other" and type_code != 3:
+            label = fallback_message_label(raw_type)
+        else:
+            label = None
         message = {
             "messageId": f'{shard}:{row["local_id"]}',
             "timestampMs": row["create_time"] * 1000,
             "direction": "out" if sender == self.account else "in",
             "kind": kind,
-            "type_code": row["local_type"],
+            "type_code": raw_type,
             "sender": {"username": sender},
             "mentioned_user_ids": self.mentioned_user_ids(row["message_source"]) if type_code in (1, 49) else [],
             "text": quote["title"] if quote else summary["title"] if summary else content if type_code == 1 and isinstance(content, str) else "",
             "link": link,
             "file_name": card["title"] if card and not link and not quote and not summary else None,
-            "message_label": self.emoji_label(emoji) if type_code == 47 else summary["label"] if summary else None,
-            "is_system_notice": type_code in (10000, 10002) or bool(type_code == 49 and card and card.get("label") == "拍一拍"),
+            "message_label": label,
+            "is_system_notice": (
+                type_code in (10000, 10002)
+                or bool(card and card.get("is_system_notice"))
+                or bool(type_code == 49 and card and card.get("label") == "拍一拍")
+            ),
             "forwarded": summary.get("forwarded", []) if summary else [],
             "quotes": quote["quotes"] if quote else [],
         }
-        if kind == "mini_program":
-            message["mini_program"] = summary["mini_program"]
+        if summary:
+            for key in STRUCTURED_MESSAGE_FIELDS:
+                if key in summary:
+                    message[key] = summary[key]
         return message
+
+    @staticmethod
+    def native_message_summary(type_code, content):
+        kind, label = NATIVE_MESSAGE_SUMMARIES[type_code]
+        title = ""
+        root = message_xml(content)
+        if kind == "voice" and root is not None:
+            voice = root if root.tag == "voicemsg" else root.find(".//voicemsg")
+            duration = voice.get("voicelength", "").strip() if voice is not None else ""
+            if re.fullmatch(r"[0-9]{1,10}(?:\.[0-9]{1,3})?", duration) and (milliseconds := float(duration)) > 0:
+                tenths = int((milliseconds + 50) // 100)
+                seconds = f"{tenths / 10:.1f}".removesuffix(".0")
+                label = f"语音:{seconds}秒"
+        elif kind == "video":
+            duration = video_duration(root)
+            video_card = {"duration": duration} if duration else {}
+            return {"kind": kind, "label": f"{label}: {duration}" if duration else label,
+                    "title": title, "video_card": video_card}
+        elif kind == "contact_card":
+            contact = root if root is None or root.tag == "msg" else root.find(".//msg")
+            profile_card = {"name": ""}
+            if contact is not None:
+                if (contact.get("username") or "").strip().startswith("gh_"):
+                    label = "公众号名片"
+                nickname = summary_fields(contact.get("nickname"))
+                alias = summary_fields(contact.get("alias"))
+                avatar_url = (wechat_avatar_url(contact.get("bigheadimgurl"))
+                              or wechat_avatar_url(contact.get("smallheadimgurl")))
+                profile_card = profile_card_fields(nickname or alias, alias, avatar_url)
+            title = summary_fields(profile_card["name"], profile_card.get("subtitle"))
+            return {"kind": kind, "label": label, "title": title, "profile_card": profile_card}
+        elif kind == "location":
+            location = root if root is None or root.tag == "location" else root.find(".//location")
+            name = summary_fields(location.get("poiname")) if location is not None else ""
+            address = summary_fields(location.get("label")) if location is not None else ""
+            return {"kind": kind, "label": label, "title": summary_fields(name, address),
+                    "location_card": {"name": name, "address": address}}
+        elif kind == "location_share":
+            if root is not None:
+                plain_text = root.text if root.tag in {"msg", "plain", "text"} and not len(root) else ""
+                title = summary_fields(plain_text or SqlCipherReader.system_message(content))
+            elif isinstance(content, str) and len(content) <= 300:
+                title = summary_fields(content)
+            ended = location_share_ended(title)
+            if not ended and not re.fullmatch(r"[^<>\r\n]{0,80}发起(?:了)?位置共享[。！!]?", title):
+                title = ""
+            return {"kind": kind, "label": label, "title": title, "is_system_notice": ended}
+        elif kind == "call":
+            if root is not None:
+                if (root.findtext(".//room_type") or "").strip() == "0":
+                    label = "视频通话"
+                title = summary_fields(root.text if root.tag == "msg" and not len(root) else root.findtext(".//msg"))
+            elif isinstance(content, str) and len(content) <= 300 and "<" not in content and ">" not in content:
+                title = summary_fields(content)
+        return {"kind": kind, "label": label, "title": title}
 
     @classmethod
     def emoji_attributes(cls, content):
@@ -436,15 +641,7 @@ class SqlCipherReader:
             return notice if "撤回" in notice and not notice.startswith("<") else "撤回了一条消息"
         template = root.find(".//content_template")
         if template is not None:
-            plain = (template.findtext("plain") or "").strip()
-            if plain:
-                return plain
-            values = {}
-            for link in template.findall("link_list/link"):
-                names = [name.text.strip() for name in link.findall(".//nickname") if name.text and name.text.strip()]
-                values[link.get("name")] = "、".join(names) or (link.findtext("plain") or link.findtext("title") or "").strip()
-            return re.sub(r"\$([\w-]+)\$", lambda match: values.get(match[1]) or "…",
-                          (template.findtext("template") or "").strip())
+            return system_template_text(template)
         for path in (".//replacemsg", ".//plain", ".//text"):
             value = (root.findtext(path) or "").strip()
             if value:
@@ -453,10 +650,9 @@ class SqlCipherReader:
 
     @staticmethod
     def app_element(content: str):
-        if len(content) > 1024 * 1024:
+        root = message_xml(content)
+        if root is None:
             return None
-        content = re.sub(r"^(<msg>\s*)<\?xml\s+[^?]*\?>", r"\1", content.strip(), count=1)
-        root = ET.fromstring(content)
         return root if root.tag == "appmsg" else root.find("appmsg")
 
     @staticmethod
@@ -545,14 +741,19 @@ class SqlCipherReader:
                   "8": "文件", "10": "名片", "15": "表情", "34": "语音", "43": "视频", "47": "表情"}
         items = []
         for item in root.findall("datalist/dataitem"):
-            kind = item.get("datatype", "")
+            kind = item.get("datatype", "").strip()
+            type_id = int(kind) if re.fullmatch(r"-?[0-9]{1,10}", kind) else None
+            kind = str(type_id) if type_id is not None else ""
             title = (item.findtext("datatitle") or "").strip()
             description = (item.findtext("datadesc") or "").strip()
             nested = item.find("recordxml")
             if nested is None:
                 nested = item.find("recorditem")
             is_forward = kind == "17" or nested is not None
-            label = "聊天记录" if is_forward and depth == 2 else "合并转发的聊天记录" if is_forward else labels.get(kind, "其他消息")
+            if is_forward:
+                label = "聊天记录" if depth == 2 else "合并转发的聊天记录"
+            else:
+                label = labels.get(kind) or unknown_message_label(type_id)
             body = (description or title or "（空白文本）") if kind == "1" and not is_forward else f"[{label}]"
             if not is_forward and kind != "1" and (title or description):
                 body += " " + "\n".join(filter(None, (title, description)))
@@ -571,42 +772,104 @@ class SqlCipherReader:
     @staticmethod
     def app_card(content: str, lookup_quote=None):
         try:
-            app = SqlCipherReader.app_element(content)
+            root = message_xml(content)
+            app = root if root is None or root.tag == "appmsg" else root.find("appmsg")
             if app is None:
                 return None
             kind = (app.findtext("type") or "").strip()
+            if re.fullmatch(r"-?[0-9]{1,10}", kind):
+                kind = str(int(kind))
+            else:
+                return None
+            if kind not in APP_MESSAGE_LABELS:
+                return {"label": unknown_message_label(f"49 / {kind}"), "title": ""}
+            label = APP_MESSAGE_LABELS[kind]
             if kind in {"33", "36"}:
                 title = (app.findtext("title") or "").strip()[:300]
                 name = ((app.findtext("sourcedisplayname") or "").strip()
                         or (app.findtext("weappinfo/nickname") or "").strip())[:120]
-                return {"kind": "mini_program", "label": "小程序", "title": title,
+                return {"kind": "mini_program", "label": label, "title": title,
                         "mini_program": {"name": name, "title": title}}
             if kind == "2001":
-                return {"kind": "red_packet", "label": "微信红包",
+                return {"kind": "red_packet", "label": label,
                         "title": SqlCipherReader.red_packet_greeting(app.find("wcpayinfo"))}
+            if kind == "2000":
+                amount = summary_fields(app.findtext("wcpayinfo/feedesc"))
+                note = summary_fields(app.findtext("wcpayinfo/pay_memo"))
+                transfer_card = {"amount": amount, "note": note}
+                heading = summary_fields(app.findtext("title"))
+                if "转账" in heading and heading not in {amount, note, "转账", "微信转账"}:
+                    transfer_card["title"] = heading
+                return {"kind": "transfer", "label": label,
+                        "title": summary_fields(amount, note), "transfer_card": transfer_card}
+            if kind == "3":
+                title = summary_fields(app.findtext("title"))
+                artist = summary_fields(app.findtext("des"))
+                source = (summary_fields(app.findtext("appname"))
+                          or summary_fields(root.findtext("appinfo/appname"))
+                          or summary_fields(app.findtext("sourcedisplayname")))
+                cover = wechat_music_cover_url(app.findtext("songalbumurl"))
+                music_card = {"title": title, "artist": artist}
+                if source:
+                    music_card["source"] = source
+                if cover:
+                    music_card["cover_url"] = cover
+                return {"label": label, "title": summary_fields(title, artist), "music_card": music_card}
+            if kind == "87":
+                return {"label": label, "title": summary_fields(app.findtext("textannouncement"))}
+            if kind == "115":
+                title = summary_fields(app.findtext("skutitle"))
+                description = summary_fields(app.findtext("wishmessage"))
+                return {"label": label, "title": summary_fields(title, description),
+                        "gift_card": {"title": title, "description": description}}
             if kind == "57":
                 return {"title": (app.findtext("title") or "").strip(), "quotes": SqlCipherReader.quote_lines(app, lookup_quote)}
             if kind == "51":
-                title = (app.findtext("title") or "").strip() or (app.findtext("finderFeed/desc") or "").strip()
-                return {"label": "视频号卡片", "title": title}
+                title = summary_fields(app.findtext("finderFeed/desc")) or summary_fields(app.findtext("title"))
+                author = summary_fields(app.findtext("finderFeed/nickname"))
+                post = {"title": title, "author": author}
+                for media in app.findall("finderFeed/mediaList/media"):
+                    cover = wechat_cover_url(media.findtext("coverUrl"))
+                    thumbnail = wechat_cover_url(media.findtext("thumbUrl"))
+                    if cover:
+                        post["cover_url"] = cover
+                    if thumbnail and thumbnail != cover:
+                        post["thumbnail_url"] = thumbnail
+                    if cover or thumbnail:
+                        break
+                return {"kind": "channel_post", "label": label, "title": title or author, "channel_post": post}
             if kind == "50":
-                nickname = (app.findtext("findernamecard/nickname") or "").strip()
-                account = (app.findtext("findernamecard/username") or "").strip()
-                title = " · ".join(filter(None, (nickname, account))) or (app.findtext("title") or "").strip()
-                return {"label": "视频号名片", "title": title}
-            if kind in {"1", "8", "19", "53", "62"}:
-                labels = {"1": "", "8": "自定义表情", "19": "合并转发的聊天记录", "53": "视频", "62": "拍一拍"}
+                nickname = summary_fields(app.findtext("findernamecard/nickname"))
+                account = summary_fields(app.findtext("findernamecard/username"))
+                subtitle = (summary_fields(app.findtext("findernamecard/desc"))
+                            or summary_fields(app.findtext("findernamecard/signature")) or account)
+                name = nickname or summary_fields(app.findtext("title")) or account
+                avatar_url = (wechat_avatar_url(app.findtext("findernamecard/avatar"))
+                              or wechat_avatar_url(app.findtext("findernamecard/headUrl")))
+                profile_card = profile_card_fields(name, subtitle, avatar_url)
+                title = " · ".join(filter(None, (name, profile_card.get("subtitle"))))
+                return {"kind": "contact_card", "label": label, "title": title, "profile_card": profile_card}
+            if kind == "53":
+                duration = video_duration(app)
+                cover_url = wechat_cover_url(app.findtext("thumburl"))
+                video_card = {}
+                if duration:
+                    video_card["duration"] = duration
+                if cover_url:
+                    video_card["cover_url"] = cover_url
+                return {"label": label, "title": (app.findtext("title") or "").strip(), "video_card": video_card}
+            if kind in {"1", "8", "19", "62"}:
                 title = (app.findtext("title") or "").strip()
-                return {"label": labels[kind], "title": title,
+                return {"label": "" if kind == "1" else label, "title": title,
                         "forwarded": SqlCipherReader.forwarded_items(app.find("recorditem")) if kind == "19" else []}
             title = (app.findtext("title") or "").strip()[:300]
             if kind == "6":
-                return {"title": title}
+                return {"title": title} if title else {"label": label, "title": ""}
             if kind not in {"4", "5"}:
                 return None
             url = (app.findtext("url") or "").strip()
             if not SqlCipherReader.is_web_url(url):
-                return None
+                return {"label": label, "title": title}
             cover = (app.findtext(".//coverpicimageurl") or "").strip()
             return {
                 "url": url, "title": title,
@@ -619,7 +882,10 @@ class SqlCipherReader:
 
     @staticmethod
     def is_web_url(url: str) -> bool:
-        parts = urlsplit(url)
-        return parts.scheme in {"http", "https"} and bool(parts.hostname) and not any(
-            char.isspace() or ord(char) < 32 for char in url
-        )
+        try:
+            parts = urlsplit(url)
+            return parts.scheme in {"http", "https"} and bool(parts.hostname) and not any(
+                char.isspace() or ord(char) < 32 for char in url
+            )
+        except ValueError:
+            return False

@@ -80,7 +80,7 @@ function harness(options = {}) {
     if (name === './api') return { api }
     if (name === './historyWorkspaceState') return cache
     if (name === './readerContext') return ctx
-    if (['@arco-design/web-vue', './MessageImage.vue', './MessageEmoji.vue', './MessageRedPacket.vue'].includes(name)) return {}
+    if (['@arco-design/web-vue', './HistoryMessageBody.vue'].includes(name)) return {}
     throw new Error('Unexpected setup dependency: ' + name)
   }, {}))
   return {
@@ -97,6 +97,39 @@ async function settle() {
 }
 
 beforeEach(() => cache.clearHistoryWorkspace())
+
+test('history and recent summary text identify unknown type codes once and retain known labels and body text', async () => {
+  const types = {}
+  new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'messageTypes.ts'), 'utf8')))(types)
+  const filename = path.join(sourceDirectory, 'MessageSummaryText.vue')
+  const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8'), { filename })
+  const script = compiler.compileScript(descriptor, { id: 'summary-regression', inlineTemplate: true })
+  const compiled = {}
+  new Function('require', 'exports', transpile(script.content))(name => {
+    if (name === './messageTypes') return types
+    if (name === 'vue') return vue
+    throw new Error('Unexpected summary dependency: ' + name)
+  }, compiled)
+  const { renderToString } = require('vue/server-renderer')
+  const packed = subtype => 49 + subtype * 2 ** 32
+  const cases = [
+    [{ type_code: 9999 }, '[其他消息 · 类型 ID 9999]'],
+    [{ type_code: 9999, message_label: '其他消息 · 类型 ID 9999' }, '[其他消息 · 类型 ID 9999]'],
+    [{ type_code: -11 }, '[其他消息 · 类型 ID -11]'],
+    [{ type_code: 49, message_label: '链接或文件' }, '[其他消息 · 类型 ID 49]'],
+    [{ type_code: packed(888), text: '缓存正文' }, '[其他消息 · 类型 ID 49 / 888] 缓存正文'],
+    [{ type_code: 49, message_label: '其他消息 · 类型 ID 49 / 888' }, '[其他消息 · 类型 ID 49 / 888]'],
+    [{ type_code: packed(6), text: 'notes.pdf' }, '[文件] notes.pdf'],
+    [{ type_code: 3 }, '[图片]'],
+    [{ type_code: 1, text: '普通文字', kind: 'text' }, '普通文字'],
+    [{ type_code: 49, text: '应用文字', message_label: '' }, '应用文字'],
+  ]
+  for (const [fields, expected] of cases) {
+    const message = { kind: 'other', text: '', ...fields }
+    const html = await renderToString(vue.h(compiled.default, { message }))
+    assert.equal(html.replace(/<[^>]+>/g, ''), expected)
+  }
+})
 
 test('pat notices display as system events without guessing an actor from the body or private conversation', t => {
   const app = harness()

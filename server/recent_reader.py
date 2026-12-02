@@ -6,7 +6,7 @@ import re
 from itertools import chain
 
 from .ciphertalk import SourceError
-from .sqlcipher_reader import SqlCipherReader
+from .sqlcipher_reader import STRUCTURED_MESSAGE_FIELDS, SqlCipherReader
 
 
 def _match_sessions(usernames, wanted):
@@ -74,12 +74,15 @@ def _shard_messages(source, path, limit):
                 "session_id": sessions.get(digest, ""), "session_hash": digest,
                 "source_message_id": message["messageId"], "timestamp_ms": message["timestampMs"],
                 "sender": message["sender"]["username"] or "", "text": message["text"],
+                "direction": message["direction"],
+                "type_code": message["type_code"],
                 "message_label": message["message_label"],
                 "is_system_notice": message["is_system_notice"],
                 "kind": "image" if row["local_type"] & 0xFFFFFFFF == 3 else message["kind"],
             }
-            if "mini_program" in message:
-                item["mini_program"] = message["mini_program"]
+            for key in STRUCTURED_MESSAGE_FIELDS:
+                if key in message:
+                    item[key] = message[key]
             messages.append((position, item))
         return messages
 

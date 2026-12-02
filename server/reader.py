@@ -29,7 +29,7 @@ from .sqlcipher_reader import SqlCipherReader
 from .database_keys import find_key_manifest
 from .account_profile import read_contact_profile
 from .local_accounts import ReaderProfile, discover_accounts, storage_path
-from .history_images import load_image_keys, read_message_image, read_mini_program_cover
+from .history_images import load_image_keys, read_location_map, read_message_image, read_mini_program_cover, read_video_cover
 from .history_emojis import read_message_emoji
 from .image_keys import ensure_image_keys
 from .recent_reader import recent_messages
@@ -906,8 +906,9 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
     account_ref = local_account_id(source)
     keys = None
     for row in rows:
-        is_emoji = row["kind"] == "emoji" or (row.get("type_code", 0) & 0xFFFFFFFF) == 47
-        if is_emoji or row["kind"] == "mini_program":
+        native_type = row.get("type_code", 0) & 0xFFFFFFFF
+        is_emoji = row["kind"] == "emoji" or native_type == 47
+        if is_emoji or native_type == 43 or row["kind"] == "mini_program" or row.get("location_card") is not None:
             media_session = session_id or row.get("session_id")
             source_message_id = row.get("source_message_id") or row.get("messageId")
             if is_emoji:
@@ -917,6 +918,12 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
                                     "message_id": source_message_id})
                 if is_emoji:
                     row["emoji"]["url"] = "/api/reader/recent/emoji?" + params
+                elif native_type == 43:
+                    if row.get("video_card") is None:
+                        row["video_card"] = {}
+                    row["video_card"]["cover_url"] = "/api/reader/recent/video-cover?" + params
+                elif row.get("location_card") is not None:
+                    row["location_card"]["map_url"] = "/api/reader/recent/location-map?" + params
                 else:
                     row["mini_program"]["cover_url"] = "/api/reader/recent/mini-program-cover?" + params
             elif is_emoji:
@@ -924,7 +931,7 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
             # Resolve media lazily when the browser requests the visible image.
             # Reading the message list must not wait on CDN requests or decoding.
             continue
-        if row["kind"] != "image" and (row.get("type_code", 0) & 0xFFFFFFFF) != 3:
+        if row["kind"] != "image" and native_type != 3:
             continue
         image_session = session_id or row.get("session_id")
         if not image_session:
@@ -989,14 +996,31 @@ def preview_mini_program_cover(account_ref: str = Query(min_length=24, max_lengt
     return _local_image_response(account_ref, session_id, message_id, read_mini_program_cover)
 
 
+@local_history_router.get("/recent/location-map")
+def preview_location_map(account_ref: str = Query(min_length=24, max_length=24),
+                         session_id: str = Query(min_length=1, max_length=256),
+                         message_id: str = Query(min_length=1, max_length=64)):
+    return _local_image_response(account_ref, session_id, message_id, read_location_map)
+
+
+@local_history_router.get("/recent/video-cover")
+def preview_video_cover(account_ref: str = Query(min_length=24, max_length=24),
+                        session_id: str = Query(min_length=1, max_length=256),
+                        message_id: str = Query(min_length=1, max_length=64)):
+    return _local_image_response(account_ref, session_id, message_id, read_video_cover)
+
+
 def _local_image_response(account_ref, session_id, message_id, read_media):
     try:
         accounts, selected = local_account_choices()
         source = open_local_account(selected, len(accounts))
         if account_ref != local_account_id(source):
             raise HTTPException(409, "读取账号已切换，请重新加载消息")
-        keys, _ = image_options(selected, len(accounts), source=source)
-        image = read_media(source, session_id, message_id, **keys)
+        # These posters are often plain images or absent, so defer looking up image keys.
+        image = read_media(source, session_id, message_id) if read_media in (read_location_map, read_video_cover) else None
+        if image is None or image.status == "key_required":
+            keys, _ = image_options(selected, len(accounts), source=source)
+            image = read_media(source, session_id, message_id, **keys)
         _, current = local_account_choices()
         if not same_account(selected, current):
             raise HTTPException(409, "读取账号已切换，请重新加载消息")

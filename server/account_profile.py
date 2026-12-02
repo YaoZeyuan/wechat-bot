@@ -2,11 +2,11 @@
 
 import base64
 import re
-from urllib.parse import urlsplit
 
 from .ciphertalk import SourceError
 from .history_images import _image_format
 from .sqlcipher_reader import SqlCipherReader
+from .wechat_media_urls import wechat_avatar_url
 
 
 MAX_AVATAR_BYTES = 1024 * 1024
@@ -19,24 +19,6 @@ def avatar_data_url(data: bytes) -> str:
     if not media_type:
         return ""
     return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
-
-
-def wechat_avatar_url(value: object) -> str:
-    if not isinstance(value, str) or len(value) > 4096:
-        return ""
-    if "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value):
-        return ""
-    try:
-        parts = urlsplit(value.strip())
-        if (parts.scheme not in ("http", "https") or parts.username is not None
-                or parts.port is not None or not parts.hostname):
-            return ""
-        if not any(parts.hostname == host or parts.hostname.endswith("." + host)
-                   for host in ("qlogo.cn", "qpic.cn")):
-            return ""
-        return parts._replace(scheme="https").geturl()
-    except ValueError:
-        return ""
 
 
 def _owner_contact(source: SqlCipherReader) -> dict:

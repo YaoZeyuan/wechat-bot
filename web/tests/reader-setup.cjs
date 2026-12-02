@@ -77,7 +77,7 @@ function harness(options = {}) {
   const scope = vue.effectScope()
   const vm = scope.run(() => loadSetup(name => {
     if (name === 'vue') return { ...vue, onMounted: () => {}, onUnmounted: fn => { unmount = fn } }
-    if (['vue-router', './MessageImage.vue', './MessageEmoji.vue', './MessageRedPacket.vue', './ConsoleIcon.vue'].includes(name)) return {}
+    if (['vue-router', './MessageImage.vue', './MessageEmoji.vue', './MessageRedPacket.vue', './MessageChannelPost.vue', './MessageDetailCard.vue', './MessageActivityCard.vue', './MessageProfileCard.vue', './MessageSummaryText.vue', './ConsoleIcon.vue'].includes(name)) return {}
     if (name === './api') return { api }
     if (name === './readerContext') return ctx
     if (name === './historyWorkspaceState') return { clearHistoryWorkspace: () => { calls.clears++ } }

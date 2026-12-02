@@ -122,39 +122,90 @@ export interface ReaderMiniProgram {
   cover_url?: string
 }
 
-export interface RecentReaderMessage {
+export interface ReaderChannelPost {
+  title: string
+  author: string
+  cover_url?: string
+  thumbnail_url?: string
+}
+
+export interface ReaderVideoCard {
+  duration?: string
+  cover_url?: string
+}
+
+export interface ReaderProfileCard {
+  name: string
+  subtitle?: string
+  avatar_url?: string
+}
+
+export interface ActivityMessage {
+  kind: string
+  text: string
+  direction?: 'in' | 'out'
+  message_label?: string | null
+  is_system_notice?: boolean
+  location_card?: { name: string; address: string; map_url?: string } | null
+  transfer_card?: { title?: string; amount: string; note: string } | null
+  gift_card?: { title: string; description: string } | null
+  music_card?: { title: string; artist: string; source?: string; cover_url?: string; url?: string } | null
+}
+
+export function hasActivityCard(message: ActivityMessage) {
+  return !!(message.location_card || message.transfer_card || message.gift_card || message.music_card
+    || message.kind === 'location_share' || message.kind === 'location' || message.kind === 'transfer'
+    || message.message_label === '音乐' || message.message_label === '微信礼物')
+}
+
+export function isLocationShareEnd(message: ActivityMessage) {
+  return message.kind === 'location_share' && message.is_system_notice === true
+}
+
+export interface RecentReaderMessage extends ActivityMessage {
   session_id: string
   session_hash?: string
   source_message_id: string
   sender: string
   timestamp_ms: number
-  text: string
-  kind: string
-  message_label?: string | null
-  is_system_notice?: boolean
   type_code?: number
   image?: ReaderImage | null
   emoji?: ReaderEmoji | null
   mini_program?: ReaderMiniProgram | null
+  channel_post?: ReaderChannelPost | null
+  video_card?: ReaderVideoCard | null
+  profile_card?: ReaderProfileCard | null
 }
 
-export interface HistoryMessage {
+const messageCardKinds = ['contact_card', 'call'] as const
+export type MessageCardKind = typeof messageCardKinds[number]
+
+export function isMessageCardKind(kind: string): kind is MessageCardKind {
+  return messageCardKinds.some(value => value === kind)
+}
+
+export interface HistoryMessage extends ActivityMessage {
   messageId: string
   timestampMs: number
   direction: 'in' | 'out'
-  kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'other'
+  kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'channel_post' | 'voice' | 'video' | 'location_share' | 'location' | 'transfer' | 'other' | MessageCardKind
   quotes?: { sender: string; text: string }[]
-  message_label?: string | null
-  is_system_notice?: boolean
   forwarded?: { depth: number; sender: string; time: string; text: string; quotes: { sender: string; text: string }[] }[]
   link?: { url: string; title: string; description: string; source: string; cover: string } | null
   file_name?: string | null
   type_code: number
   sender: { username: string | null; display_name: string | null }
-  text: string
   image?: ReaderImage | null
   emoji?: ReaderEmoji | null
   mini_program?: ReaderMiniProgram | null
+  channel_post?: ReaderChannelPost | null
+  video_card?: ReaderVideoCard | null
+  profile_card?: ReaderProfileCard | null
+}
+
+export function isVideoMessage(message: HistoryMessage | RecentReaderMessage) {
+  return !!message.video_card || message.kind === 'video' || (message.type_code ?? 0) % 4294967296 === 43
+    || /^视频(?:$|\s*[:：])/.test(message.message_label || '')
 }
 
 export interface SenderAiLog {

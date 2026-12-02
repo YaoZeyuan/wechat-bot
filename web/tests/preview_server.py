@@ -1,14 +1,17 @@
 """Serve the built UI with isolated, in-memory fixtures for browser regression.
 
 Run from any directory: python web/tests/preview_server.py --port 8135
-Requires an existing web/dist build. This is a development test harness, not a
-product demo mode. It never imports the application server, reads local-data,
-connects to WeChat, proxies a request, or writes any fixture state to disk.
+Workbench scenarios require an existing web/dist build. The fixture server
+runs in memory and serves local synthetic records and media.
 
 POST /__test__/scenario with {"scenario":"partial", "delay_ms":600} resets
-fixtures. Scenarios: ready, empty, partial, error. Optional selected_account
-(string or null), device_connected, fail_paths (exact API paths), and monitoring overrides permit
-targeted tests. GET /__test__/state exposes test state and recent request records.
+workbench fixtures. Scenarios: ready, empty, partial, error. Optional
+selected_account (string or null), device_connected, fail_paths (exact API
+paths), and monitoring overrides permit targeted tests. GET /__test__/state
+exposes test state and recent request records.
+
+Build the standalone UI with pnpm --dir web run build:message-gallery. Start
+the server with --scenario message-gallery and open /message-gallery.
 """
 
 from __future__ import annotations
@@ -26,9 +29,15 @@ import time
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
+from message_gallery import GALLERY_PATH, gallery_sections
 
-DIST = Path(__file__).resolve().parents[1] / "dist"
+
+TEST_DIR = Path(__file__).resolve().parent
+DIST = TEST_DIR.parent / "dist"
+GALLERY_DIST = TEST_DIR / "message-gallery" / "dist"
+GALLERY_FIXTURES = TEST_DIR / "message-gallery" / "fixtures"
 SCENARIOS = {"ready", "empty", "partial", "error"}
+GALLERY_SCENARIO = "message-gallery"
 
 
 def fixture_emoji_gif():
@@ -114,10 +123,20 @@ for plugin in PLUGINS:
 
 
 def svg_asset(name):
+    if name == "thumbnail.svg":
+        return '<svg xmlns="http://www.w3.org/2000/svg" width="116" height="68"><rect width="116" height="68" rx="8" fill="#edf3fc"/><path d="m16 53 20-23 14 11 16-20 34 32z" fill="#adc2e6"/><circle cx="86" cy="21" r="7" fill="#e9b64b"/></svg>'
     if name == "picture.svg":
         return '<svg xmlns="http://www.w3.org/2000/svg" width="480" height="260" viewBox="0 0 480 260"><rect width="480" height="260" rx="20" fill="#edf3fc"/><rect x="28" y="28" width="106" height="204" rx="12" fill="#d6e2f5"/><rect x="154" y="28" width="298" height="46" rx="10" fill="white"/><rect x="154" y="90" width="298" height="142" rx="10" fill="white"/><path d="M180 121h110m-110 26h238m-238 26h190" stroke="#adc2e6" stroke-width="10" stroke-linecap="round"/><text x="30" y="252" font-size="11" fill="#687386">SYNTHETIC UI FIXTURE</text></svg>'
     letter, background = ("A", "#dfe9fb") if name == "avatar-a.svg" else ("B", "#dcf0e6")
     return f'<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" rx="16" fill="{background}"/><text x="32" y="43" text-anchor="middle" fill="#45648b" font-family="sans-serif" font-size="30">{letter}</text></svg>'
+
+
+def fixture_asset(path):
+    if path in ("/api/__fixtures__/avatar-a.svg", "/api/__fixtures__/avatar-b.svg",
+                "/api/__fixtures__/picture.svg", "/api/__fixtures__/thumbnail.svg"):
+        return 200, svg_asset(path.rsplit("/", 1)[-1]).encode(), "image/svg+xml"
+    if path == "/api/__fixtures__/emoji.gif":
+        return 200, EMOJI_GIF, "image/gif"
 
 
 class Fixtures:
@@ -236,8 +255,8 @@ class Fixtures:
         self.requests = self.requests[-200:]
         if path in self.fail_paths or (self.scenario == "error" and path.startswith("/api/reader/")):
             return 503, {"detail": "测试场景：读取服务暂时不可用，请重试。"}, None
-        if method == "GET" and path in ("/api/__fixtures__/avatar-a.svg", "/api/__fixtures__/avatar-b.svg", "/api/__fixtures__/picture.svg"):
-            return 200, svg_asset(path.rsplit("/", 1)[-1]).encode(), "image/svg+xml"
+        if method == "GET" and (asset := fixture_asset(path)):
+            return asset
         if path == "/api/reader/local-accounts" and method == "GET":
             return 200, {"items": self.accounts, "selected": self.selected, "note": "", "cached": True, "refreshed_at": self.refreshed_at}, None
         if path == "/api/reader/local-accounts/refresh" and method == "POST":
@@ -265,11 +284,12 @@ class Fixtures:
         if path == "/api/reader/recent" and method == "GET":
             if not self.selected:
                 return 409, {"detail": "请先选择读取账号"}, None
-            recent = [{"session_id": CONVERSATIONS[0]["id"], "source_message_id": item["messageId"], "sender": item["sender"]["display_name"] or "",
+            session_id = CONVERSATIONS[0]["id"]
+            recent = [{"session_id": session_id, "source_message_id": item["messageId"], "sender": item["sender"]["display_name"] or "",
                        "timestamp_ms": item["timestampMs"], "text": item["text"], "kind": item["kind"], "image": item.get("image"),
                        "emoji": item.get("emoji"), "mini_program": item.get("mini_program"),
                        "message_label": item.get("message_label"), "is_system_notice": item.get("is_system_notice", False)}
-                      for item in self.messages(CONVERSATIONS[0]["id"])[:int(query.get("limit", [5])[0])]]
+                      for item in self.messages(session_id)[:int(query.get("limit", [5])[0])]]
             return 200, {"account": self.selected_account, "database_path": self.selected["database_path"], "items": recent, "warnings": self.warnings()}, None
         if path == "/api/reader/recent/emoji" and method == "GET":
             if self.scenario == "partial":
@@ -430,6 +450,10 @@ class Fixtures:
 
 
 def make_handler(fixtures):
+    gallery = fixtures is None
+    dist = GALLERY_DIST if gallery else DIST
+    sections = gallery_sections(ACCOUNTS[0]["account"], BASE_MS) if gallery else []
+
     class Handler(BaseHTTPRequestHandler):
         def respond(self, status, data, content_type=None):
             payload = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
@@ -445,9 +469,55 @@ def make_handler(fixtures):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
+        def serve_static(self, path, *, fallback=False):
+            target = (dist / path.lstrip("/")).resolve()
+            if not target.is_relative_to(dist.resolve()):
+                return self.respond(403, {"detail": "Path outside built UI"})
+            if fallback and not target.is_file() and not target.suffix:
+                target = dist / "index.html"
+            if not target.is_file():
+                return self.respond(404, {"detail": "测试页面资源不存在，请检查前端构建。"})
+            kind = {".js": "application/javascript", ".css": "text/css", ".svg": "image/svg+xml"}.get(target.suffix)
+            return self.respond(200, target.read_bytes(), kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+
+        def dispatch_gallery(self, path, query):
+            if self.command not in ("GET", "HEAD"):
+                return self.respond(405, {"detail": "消息验收场景仅提供合成记录的读取。"})
+            if path == "/history":
+                self.send_response(302)
+                self.send_header("Location", GALLERY_PATH)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Fixture-Only", "true")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path in ("/", GALLERY_PATH, GALLERY_PATH + "/"):
+                return self.serve_static("/index.html")
+            if path.startswith("/assets/"):
+                return self.serve_static(path)
+            if path == "/__test__/message-gallery":
+                return self.respond(200, {"sections": sections})
+            if asset := fixture_asset(path):
+                return self.respond(*asset)
+            if path == "/api/reader/recent/location-map" and query.get("message_id") == ["gallery_map"]:
+                return self.respond(200, (GALLERY_FIXTURES / "location-map.png").read_bytes(), "image/png")
+            if path == "/api/__fixtures__/album-cover.png":
+                return self.respond(200, (GALLERY_FIXTURES / "album-cover.png").read_bytes(), "image/png")
+            if path == "/api/reader/recent/mini-program-cover" and query.get("message_id") == ["gallery_cover"]:
+                return self.respond(200, svg_asset("picture.svg").encode(), "image/svg+xml")
+            if path == "/api/reader/recent/video-cover" and query.get("message_id") == ["gallery_video"]:
+                return self.respond(200, svg_asset("picture.svg").encode(), "image/svg+xml")
+            if path == "/__test__/link-example":
+                html = ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
+                        '<title>合成网页链接</title><h1>合成网页链接</h1><p>用于验收消息卡片打开目标页面。</p></html>')
+                return self.respond(200, html.encode(), "text/html; charset=utf-8")
+            return self.respond(404, {"detail": "消息验收页未提供此资源。"})
+
         def dispatch(self):
             parsed = urlsplit(self.path)
             path = unquote(parsed.path)
+            if gallery:
+                return self.dispatch_gallery(path, parse_qs(parsed.query))
             if path.startswith(("/api/", "/__test__/")):
                 try:
                     length = int(self.headers.get("Content-Length", 0))
@@ -471,15 +541,7 @@ def make_handler(fixtures):
                     return self.respond(400, {"detail": f"Invalid fixture request: {exc}"})
             if self.command not in ("GET", "HEAD"):
                 return self.respond(405, {"detail": "Only fixture API writes are allowed"})
-            target = (DIST / path.lstrip("/")).resolve()
-            if not target.is_relative_to(DIST.resolve()):
-                return self.respond(403, {"detail": "Path outside built UI"})
-            if not target.is_file() and not target.suffix:
-                target = DIST / "index.html"
-            if not target.is_file():
-                return self.respond(404, {"detail": "Build web/dist before starting this test server"})
-            kind = {".js": "application/javascript", ".css": "text/css", ".svg": "image/svg+xml"}.get(target.suffix)
-            return self.respond(200, target.read_bytes(), kind or mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+            return self.serve_static(path, fallback=True)
 
         do_GET = dispatch
         do_HEAD = dispatch
@@ -494,12 +556,15 @@ def make_handler(fixtures):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=8135)
-    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="ready")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS | {GALLERY_SCENARIO}), default="ready")
     parser.add_argument("--delay-ms", type=int, default=0)
     args = parser.parse_args()
-    if not (DIST / "index.html").is_file():
+    gallery = args.scenario == GALLERY_SCENARIO
+    if gallery and not (GALLERY_DIST / "index.html").is_file():
+        parser.error("Build the message gallery first with pnpm --dir web run build:message-gallery")
+    if not gallery and not (DIST / "index.html").is_file():
         parser.error("web/dist/index.html is missing; build the frontend first")
-    fixtures = Fixtures(args.scenario, args.delay_ms)
+    fixtures = None if gallery else Fixtures(args.scenario, args.delay_ms)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(fixtures))
     print(f"Fixture-only browser test server: http://127.0.0.1:{args.port} ({args.scenario})", flush=True)
     try:
