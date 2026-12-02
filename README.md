@@ -23,7 +23,7 @@
 
 面向个人用户的本地微信机器人。Windows 端使用 SQLCipher 只读访问已配置的微信数据库，Android 端通过 USB 执行发送，Web 控制台管理初始化、群监听、插件和发送任务。
 
-**项目文档**涵盖从零启动、群消息到回复的业务流程、配置继承和运行日志排障。文档可独立阅读，工作台与业务数据都运行在使用者的电脑上。[快速入门](docs/pages/getting-started.md) · [业务流程](docs/pages/message-flow.md) · [配置与迁移](docs/pages/configuration.md) · [排障指南](docs/pages/troubleshooting.md)
+**项目文档**涵盖从零启动、基座关键链路、Agent 接口、配置与日志追踪。文档可独立阅读，工作台与业务数据都运行在使用者的电脑上。[快速入门](docs/pages/getting-started.md) · [基座关键链路](docs/pages/platform-flows.md) · [Agent 接入](docs/pages/agent-tools.md) · [运行日志](docs/pages/runtime-observability.md) · [排障指南](docs/pages/troubleshooting.md)
 
 在仓库根目录运行以下命令，即可通过工作台顶栏「项目文档」或[本机文档站](http://127.0.0.1:8136/)阅读。
 
@@ -229,6 +229,8 @@ Sender 的 JSON 任务中，单条 `text` 超过 500 字会按顺序分段发送
 `dev-server` 在终端和 `local-data/logs/server.log` 同时输出 JSON 日志。常见日志的 `msg` 为中文，`event` 保留原始事件。日志单个文件约 5 MiB，最多保留 3 个历史文件。请求日志包含路由、状态码、耗时和请求 ID，可用响应头 `X-Request-ID` 定位对应请求。规则和手机任务按投递 ID 关联。
 
 在「调试工具 → 运行日志」筛选并选中一次故障，点击「复制给 Codex」，把提示词粘贴到同机且可访问项目目录的 Codex 会话。提示词包含本次事件的页面、只读 JSON 地址、故障摘要和已知关联编号。[运行日志](http://127.0.0.1:8133/runtime-logs)
+
+运行日志还包含独立的业务记录。按运行编号可查已登记链路的参数、查询和结果，再用相关的 HTTP 请求编号或 Sender 任务编号核对各阶段。[日志覆盖、留存和查询](docs/pages/runtime-observability.md)
 
 在「聊天记录」打开群聊，点击「添加并配置」，该群会出现在「群机器人」的监听群列表。列表最多同时启用 50 个群。全局轮询间隔（1–100 秒，默认 5 秒）在列表页设置。点击群列表的「配置」或直接打开 `/group?group=<群 ID>` 可配置该群的插件。群 ID 用于匹配，界面优先显示备注。暂停群监听会保留规则和游标。
 

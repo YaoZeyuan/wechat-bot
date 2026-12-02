@@ -20,8 +20,10 @@
 
 ![发送记录示例，同一任务中展示报告入口、执行步骤和模型调用](../screenshots/sender-history.jpg)
 
-监听游标描述已读到的消息位置。即使游标已经更新，模型和投递仍可能失败。排障时可保留任务链接，在同一次执行中核对报告和送达结果。[本机发送记录](http://127.0.0.1:8133/sender-history) · [没有收到报告时如何定位](./troubleshooting)
+监听游标描述已读到的消息位置。核对模型、报告和送达状态时，打开对应的 Sender 任务。查看轮询输入用业务记录 `history.poll`，查看现有 Python 审判的逐步进度用服务事件 `trial_group_step`，查看模型请求和响应正文用 `model.complete`。[本机发送记录](http://127.0.0.1:8133/sender-history) · [日志覆盖与编号](./runtime-observability) · [没有收到报告时如何定位](./troubleshooting)
 
 ## Python 实现与 Kotlin 计划
 
 当前可运行的审判流程位于 Python 的 `server/plugin/chat_trial/`，使用已配置的审判时间范围、消息上限和冷却时间。Kotlin + Spring AI Alibaba 的 Agent 编排属于后续任务。计划中的「按上次成功审判位置截取新发言」需要单独保存审判结果和成功位置；当前监听游标承担读取进度的职责。
+
+开发时可以从现有审判预览检查读记录、生成报告和显示步骤，手机可以离线。接入新 Agent 时，可用合成数据先验证 MCP 历史工具和结构化结果，再把结果交给 Python 预览。[基座关键链路](./platform-flows) · [Agent 可调用的接口](./agent-tools)

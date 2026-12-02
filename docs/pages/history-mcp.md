@@ -4,6 +4,8 @@
 
 客户端通过 `POST` 发送 JSON-RPC 请求。该端点以 JSON 返回响应，支持 `initialize`、`tools/list`、`tools/call` 和 `ping`。[MCP Streamable HTTP 传输](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
 
+可以先用合成账号运行 HTTP 调用，依次核对工具列表、结构化结果和下一页游标。[Agent 接入与合成群聊验证](./agent-tools#用合成群聊验证调用)
+
 ## 获取账号、群和成员 ID
 
 - `GET /api/reader/local-accounts` 返回当前选择的 `selected.account_ref`。它标记这一份本机账号库。
