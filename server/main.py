@@ -60,6 +60,7 @@ from server.reader import (automation, current_account_reference, profile_path, 
 from server.business_logs import enable_business_logging
 from server.history_mcp import history_mcp_router
 from server.runtime_logs import router as runtime_logs_router
+from server.sqlcipher_reader import close_message_connection_pool, start_message_connection_pool
 from server.workspace_plugins import workspace_plugin_router
 
 from server.sender_jobs import recover_jobs, router as sender_jobs_router
@@ -68,14 +69,18 @@ from server.sender_jobs import recover_jobs, router as sender_jobs_router
 @asynccontextmanager
 async def lifespan(app):
     enable_business_logging()
-    recover_jobs()
-    async with reader_lifespan(app):
-        keepalive = asyncio.create_task(wireless_keepalive())
-        try:
-            yield
-        finally:
-            keepalive.cancel()
-            await asyncio.gather(keepalive, return_exceptions=True)
+    start_message_connection_pool()
+    try:
+        recover_jobs()
+        async with reader_lifespan(app):
+            keepalive = asyncio.create_task(wireless_keepalive())
+            try:
+                yield
+            finally:
+                keepalive.cancel()
+                await asyncio.gather(keepalive, return_exceptions=True)
+    finally:
+        await asyncio.to_thread(close_message_connection_pool)
 
 
 app = FastAPI(title="wechat-bot", version="0.1.0", lifespan=lifespan)
@@ -95,44 +100,50 @@ sender_steps: list[str] = []
 
 @app.middleware("http")
 async def log_api_request(request: Request, call_next):
-    if request.url.path == "/api/runtime-logs" or request.url.path.startswith("/api/runtime-logs/"):
-        return await call_next(request)
-    if request.method == "GET" and request.url.path == "/api/reader/trial-preview/status":
-        response = await call_next(request)
-        if response.status_code >= 400:
-            request_log.warning("trial_status_failed", status=response.status_code)
-        return response
+    path = request.url.path
+    logs_page = path == "/api/runtime-logs" or path.startswith("/api/runtime-logs/")
+    trial_poll = request.method == "GET" and path == "/api/reader/trial-preview/status"
     started = perf_counter()
     request_id = uuid4().hex
+    request.state.trace_id = request_id
+    request.state.trace_started_at = started
     status = 500
     structlog.contextvars.clear_contextvars()
-    structlog.contextvars.bind_contextvars(request_id=request_id, http_request_id=request_id)
+    structlog.contextvars.bind_contextvars(request_id=request_id, http_request_id=request_id, trace_id=request_id)
     try:
         response = await call_next(request)
         status = response.status_code
         response.headers["X-Request-ID"] = request_id
+        response.headers["X-Trace-ID"] = request_id
         return response
     finally:
-        route = request.scope.get("route")
-        request_log.log(
-            40 if status >= 500 else 20,
-            "http_request",
-            method=request.method,
-            route=getattr(route, "path", "<unmatched>"),
-            status=status,
-            duration_ms=round((perf_counter() - started) * 1000, 1),
-            request_content_type=request.headers.get("content-type"),
-            request_bytes=request.headers.get("content-length"),
-            response_content_type=response.headers.get("content-type") if status != 500 else None,
-            response_bytes=response.headers.get("content-length") if status != 500 else None,
-        )
+        if not logs_page:
+            total_during_ms = round((perf_counter() - started) * 1000, 1)
+            if trial_poll:
+                if status >= 400:
+                    request_log.warning("trial_status_failed", status=status, total_during_ms=total_during_ms)
+            else:
+                route = request.scope.get("route")
+                request_log.log(
+                    40 if status >= 500 else 20,
+                    "http_request",
+                    method=request.method,
+                    route=getattr(route, "path", "<unmatched>"),
+                    status=status,
+                    duration_ms=total_during_ms,
+                    total_during_ms=total_during_ms,
+                    request_content_type=request.headers.get("content-type"),
+                    request_bytes=request.headers.get("content-length"),
+                    response_content_type=response.headers.get("content-type") if status != 500 else None,
+                    response_bytes=response.headers.get("content-length") if status != 500 else None,
+                )
         structlog.contextvars.clear_contextvars()
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Request-ID", "Content-Disposition"],
+    expose_headers=["X-Request-ID", "X-Trace-ID", "Content-Disposition"],
 )
 
 

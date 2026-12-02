@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { api, type WirelessStatus } from './api'
 import type { DevicesResponse } from './types'
@@ -125,10 +126,30 @@ onUnmounted(() => { alive = false; stopQr() })
 <template>
   <main class="console-page device-page">
     <header class="console-page-heading">
-      <div><h1>设备连接</h1><p>检查发送手机的 ADB 连接，或通过同一 Wi-Fi 配对 Android 设备。</p></div>
-      <a-button :loading="checking" :disabled="!!busy" @click="checkDevices">刷新设备状态</a-button>
+      <div><h1>设备连接</h1><p>管理本机用于发送微信消息的 Android 手机。</p></div>
     </header>
     <div class="device-columns">
+      <section class="console-panel device-state">
+        <div class="inventory-head">
+          <h2>当前设备</h2>
+          <a-button size="small" :loading="checking" :disabled="!!busy" @click="checkDevices">刷新设备状态</a-button>
+        </div>
+        <p class="state" :class="{ ready: ready === 1, attention: ready > 1 }" role="status">{{ statusLabel }}</p>
+        <a-alert v-if="deviceError" type="error" role="alert">
+          {{ deviceError }} <a-button type="text" size="small" @click="checkDevices">重试</a-button>
+          <TroubleshootingLink area="device-connection" :detail="deviceError" />
+        </a-alert>
+        <template v-if="inventory">
+          <p v-if="inventory.hint" class="section-intro">{{ inventory.hint }}</p>
+          <p v-else-if="ready > 1" class="section-intro">请仅保留一台发送手机的连接。使用无线连接时可拔掉 USB 数据线。</p>
+          <p v-else-if="!ready && inventory.devices.some(device => device.state === 'unauthorized')" class="section-intro">解锁手机，允许这台电脑调试后刷新设备状态。</p>
+          <p v-else-if="!ready" class="section-intro">可以通过 USB 或无线调试连接发送手机。</p>
+          <ul v-if="inventory.devices.length" class="devices">
+            <li v-for="item in inventory.devices" :key="item.serial"><span><strong>{{ item.model || (pairedDevice?.serial === item.serial && pairedDevice.model) || 'Android 设备' }}</strong><small>{{ item.serial }}</small></span><span>{{ stateLabels[item.state] ?? item.state }}</span></li>
+          </ul>
+          <RouterLink v-if="ready === 1" to="/sender">前往发送调试 →</RouterLink>
+        </template>
+      </section>
       <section class="console-panel wireless-panel">
         <h2>无线连接</h2>
         <p class="section-intro">让手机与电脑连接同一 Wi-Fi，在手机的「开发者选项」中打开「无线调试」。</p>
@@ -136,7 +157,10 @@ onUnmounted(() => { alive = false; stopQr() })
           <button v-for="item in methods" :key="item.value" type="button" :aria-pressed="method === item.value"
             :disabled="!!busy" @click="changeMethod(item.value)">{{ item.label }}</button>
         </div>
-        <a-alert v-if="actionError" type="error" role="alert">{{ actionError }}</a-alert>
+        <a-alert v-if="actionError" type="error" role="alert">
+          {{ actionError }}
+          <TroubleshootingLink area="device-connection" :detail="actionError" />
+        </a-alert>
         <a-alert v-if="notice" type="info" role="status">{{ notice }}</a-alert>
         <div v-if="method === 'qr'" class="method-content">
           <h3>使用二维码配对</h3>
@@ -161,42 +185,29 @@ onUnmounted(() => { alive = false; stopQr() })
           <a-button html-type="submit" type="primary" :loading="busy === 'connect'" :disabled="!!busy || !connectAddress">连接手机</a-button>
         </form>
       </section>
-      <aside class="device-side">
-        <section class="console-panel device-state">
-          <h2>当前设备</h2>
-          <p class="state" :class="{ ready: ready === 1, attention: ready > 1 }" role="status">{{ statusLabel }}</p>
-          <a-alert v-if="deviceError" type="error" role="alert">{{ deviceError }} <a-button type="text" size="small" @click="checkDevices">重试</a-button></a-alert>
-          <template v-if="inventory">
-            <p v-if="inventory.hint" class="section-intro">{{ inventory.hint }}</p>
-            <p v-else-if="ready > 1" class="section-intro">请仅保留一台发送手机的连接。使用无线连接时可拔掉 USB 数据线。</p>
-            <p v-else-if="!ready && inventory.devices.some(device => device.state === 'unauthorized')" class="section-intro">解锁手机，允许这台电脑调试后刷新设备状态。</p>
-            <p v-else-if="!ready" class="section-intro">可以通过 USB 或无线调试连接发送手机。</p>
-            <ul v-if="inventory.devices.length" class="devices">
-              <li v-for="item in inventory.devices" :key="item.serial"><span><strong>{{ item.model || (pairedDevice?.serial === item.serial && pairedDevice.model) || 'Android 设备' }}</strong><small>{{ item.serial }}</small></span><span>{{ stateLabels[item.state] ?? item.state }}</span></li>
-            </ul>
-            <RouterLink v-if="ready === 1" to="/sender">前往发送调试 →</RouterLink>
-          </template>
-        </section>
-        <section class="console-panel support">
-          <h2>连接诊断</h2>
-          <details><summary>通过 USB 连接</summary><p>在手机开发者选项中开启 USB 调试，使用支持数据传输的线缆连接电脑，解锁并允许此电脑调试，然后刷新设备状态。</p></details>
-          <details><summary>配对成功但未发现设备</summary><p>确认两端仍在同一局域网，再使用无线调试主页面上的连接端口。手机重连网络后端口可能变化。</p></details>
-          <details><summary>ADB 服务</summary><p v-if="inventory?.adb">当前路径 <code>{{ inventory.adb }}</code></p><p>重启 ADB 会暂时断开当前设备连接。</p>
-            <a-button size="small" :disabled="!!busy || qrRunning" @click="restartError = ''; restartOpen = true">重启 ADB</a-button></details>
-        </section>
-      </aside>
+      <section class="console-panel support">
+        <h2>连接诊断</h2>
+        <details><summary>通过 USB 连接</summary><p>在手机开发者选项中开启 USB 调试，使用支持数据传输的线缆连接电脑，解锁并允许此电脑调试，然后刷新设备状态。</p></details>
+        <details><summary>配对成功但未发现设备</summary><p>确认两端仍在同一局域网，再使用无线调试主页面上的连接端口。手机重连网络后端口可能变化。</p></details>
+        <details><summary>ADB 服务</summary><p v-if="inventory?.adb">当前路径 <code>{{ inventory.adb }}</code></p><p>重启 ADB 会暂时断开当前设备连接。</p>
+          <a-button size="small" :disabled="!!busy || qrRunning" @click="restartError = ''; restartOpen = true">重启 ADB</a-button></details>
+      </section>
     </div>
     <a-modal :visible="restartOpen" title="重启 ADB 服务" ok-text="确认重启" :ok-loading="busy === 'restart'"
       :closable="!busy" :mask-closable="!busy" :esc-to-close="!busy" :ok-button-props="{ status: 'danger' }" @ok="restart" @cancel="!busy && (restartOpen = false)">
       <p>重启会暂时断开正在使用的设备调试连接。无线设备可能需要重新连接。</p>
-      <a-alert v-if="restartError" type="error">{{ restartError }}</a-alert>
+      <a-alert v-if="restartError" type="error">
+        {{ restartError }}
+        <TroubleshootingLink area="device-connection" :detail="restartError" />
+      </a-alert>
     </a-modal>
   </main>
 </template>
 
 <style scoped>
-.device-columns { display: grid; align-items: start; grid-template-columns: minmax(0, 1.45fr) minmax(235px, .9fr); gap: 18px; }
-.device-side { display: grid; gap: 16px; }
+.device-columns { display: grid; align-items: start; grid-template-columns: minmax(0, 1.5fr) minmax(245px, .8fr); gap: 16px; }
+.device-state { grid-column: 1 / -1; }
+.inventory-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .device-page h2, .device-page h3 { margin: 0; }
 .device-page h3 { font-size: 15px; }
 .device-page .section-intro, .method-content p, .support p { color: var(--console-muted); margin: 6px 0; line-height: 1.65; }
@@ -206,11 +217,12 @@ onUnmounted(() => { alive = false; stopQr() })
   gap: 3px;
   margin: 20px 0 12px;
   padding: 3px;
-  background: #edf0f4;
+  background: var(--console-canvas);
   border-radius: 8px;
 }
 .method-picker button {
   flex: 1 1 auto;
+  border: 0;
   white-space: nowrap;
   padding: 5px 12px;
   font-size: 13px;
@@ -230,30 +242,33 @@ onUnmounted(() => { alive = false; stopQr() })
 .method-content label input { margin-top: 5px; font-size: 14px; }
 .qr-frame { padding: 9px; border: 1px solid var(--console-border); border-radius: 10px; max-width: 100%; }
 .qr-frame img { display: block; width: min(224px, 100%); height: auto; }
-.state { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; margin: 14px 0 4px; }
-.state::before { content: ''; width: 9px; height: 9px; background: #8190a4; border-radius: 50%; }
-.state.ready::before { background: #218963; }
+.state { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; margin: 14px 0 0; color: var(--console-ink); }
+.state::before { content: ''; width: 8px; height: 8px; background: var(--console-muted); border-radius: 50%; }
+.state.ready::before { background: var(--console-accent); }
 .state.attention::before { background: #be7d20; }
 .device-state a { display: inline-block; margin-top: 12px; }
-.devices { padding: 0; list-style: none; margin: 13px 0 0; }
+.devices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px; padding: 0; list-style: none; margin: 12px 0 0; }
 .devices li {
   display: flex;
   justify-content: space-between;
   gap: 8px;
-  border-top: 1px solid var(--console-border);
-  padding: 8px 0;
+  align-items: center;
+  border: 1px solid var(--console-border);
+  border-radius: 8px;
+  background: var(--console-canvas);
+  padding: 10px 12px;
   font-size: 13px;
 }
 .devices small { display: block; color: var(--console-muted); overflow-wrap: anywhere; }
+.devices li > span:first-child { min-width: 0; overflow-wrap: anywhere; }
 .devices li > span:last-child { white-space: nowrap; color: var(--console-muted); }
 .support details { border-top: 1px solid var(--console-border); margin-top: 10px; padding-top: 10px; }
 .support details:first-of-type { margin-top: 14px; }
 .support summary { cursor: pointer; font-weight: 500; }
 .support p { font-size: 13px; overflow-wrap: anywhere; }
 
-@media (max-width: 900px) {
+@media (max-width: 840px) {
   .device-columns { grid-template-columns: minmax(0, 1fr); }
-  .device-side { grid-template-columns: repeat(auto-fit,minmax(min(100%, 240px), 1fr)); }
 }
 
 @media (max-width: 450px) {

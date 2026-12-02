@@ -3,9 +3,10 @@ import hashlib
 import json
 import sqlite3
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from fastapi import FastAPI
 
@@ -172,6 +173,50 @@ class HistoryWorkbenchTests(unittest.TestCase):
         self.assertEqual(len(list(self.source.iter_messages_in_range(GROUP, **bounds))), 5)
         self.assertEqual(list(self.source.iter_messages_in_range("empty@chatroom", **bounds, on_total=totals.append)), [])
         self.assertEqual(totals, [3, 0])
+
+    def test_export_reuses_profiles_and_nicknames_only_within_one_job(self):
+        with closing(sqlite3.connect(self.source.root / "message/message_1.db")) as db, db:
+            db.execute("INSERT INTO Name2Id VALUES ('fixture-unknown')")
+            db.executemany(f'INSERT INTO "{TABLE}" VALUES (?, ?, ?, 1, ?, ?)', [
+                (5, 5, STAMP + 2, 4, "未知一"), (6, 6, STAMP + 2, 4, "未知二"),
+                (7, 7, STAMP + 2, 99, "无发送者"),
+            ])
+        with (
+            patch.object(self.source, "group_nicknames", wraps=self.source.group_nicknames) as nicknames,
+            patch.object(self.source, "contact_profiles", wraps=self.source.contact_profiles) as profiles,
+            closing(self.source.iter_messages_in_range(GROUP, batch_size=1)) as rows,
+        ):
+            first = next(rows)
+            with closing(sqlite3.connect(self.source.root / "contact/contact.db")) as db, db:
+                db.execute("UPDATE contact SET remark=? WHERE username=?", ("已更新的备注", MEMBER))
+            senders = [row["sender"] for row in [first, *rows]]
+            nicknames.assert_called_once_with(GROUP)
+            self.assertEqual([call.args[0] for call in profiles.call_args_list],
+                             [{MEMBER}, {FORMER}, {"fixture-other"}, {"fixture-unknown"}])
+        self.assertEqual([sender["display_name"] for sender in senders],
+                         ["本机备注", "已退群", "本机备注", "群内乙", "fixture-unknown", "fixture-unknown", None])
+        self.assertEqual(senders[0], senders[2])
+        self.assertEqual(senders[0]["avatar_url"], "https://wx.qlogo.cn/example")
+        with closing(self.source.iter_messages_in_range(GROUP, batch_size=1)) as fresh_rows:
+            self.assertEqual(next(fresh_rows)["sender"]["display_name"], "已更新的备注")
+
+    def test_shared_shard_opener_releases_only_snapshots_started_by_the_stream(self):
+        with ExitStack() as connections:
+            databases = {}
+            def open_shard(path):
+                if path not in databases:
+                    databases[path] = connections.enter_context(self.source.open(path))
+                return nullcontext(databases[path])
+
+            with closing(self.source.iter_messages_in_range(GROUP, batch_size=1, open_database=open_shard)) as rows:
+                self.assertEqual(next(rows)["text"], "先")
+                self.assertEqual({path.name for path in databases}, {"message_0.db", "message_1.db"})
+                self.assertTrue(all(db.in_transaction for db in databases.values()))
+            self.assertTrue(all(not db.in_transaction for db in databases.values()))
+            shared = next(iter(databases.values()))
+            shared.execute("BEGIN")
+            self.assertEqual(len(list(self.source.iter_messages_in_range(GROUP, open_database=open_shard))), 4)
+            self.assertTrue(shared.in_transaction)
 
     def test_mcp_discovery_pagination_and_peer_validation(self):
         app = FastAPI()

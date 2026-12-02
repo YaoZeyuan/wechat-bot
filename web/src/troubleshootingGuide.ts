@@ -12,6 +12,15 @@ const workbenchAreas = {
   'contacts-export': { label: '导出联系人', page: '/history' },
   'members-export': { label: '导出群成员', page: '/history' },
   'plugin-preview': { label: '运行插件预览', page: '/group' },
+  'robot-identity': { label: '配置机器人身份', page: '/rules' },
+  'model-config': { label: '配置默认模型连接', page: '/rules' },
+  'trial-model-config': { label: '配置审判模型连接', page: '/plugins' },
+  'plugin-catalog': { label: '读取插件目录', page: '/plugins' },
+  'plugin-defaults': { label: '保存插件默认配置', page: '/plugins' },
+  'device-connection': { label: '检查或连接发送设备', page: '/wireless-debug' },
+  'sender-debug': { label: '调试发送任务', page: '/sender' },
+  'sender-history': { label: '检查发送记录', page: '/sender-history' },
+  'runtime-logs': { label: '读取运行日志', page: '/runtime-logs' },
 } as const
 
 const issues = {
@@ -51,7 +60,7 @@ const issues = {
     title: '插件执行超时',
     explanation: '插件进程在配置的时间内没有结束，可以从本次运行的日志确认触发与执行阶段。',
     checks: [
-      '根据本次请求编号定位失败运行。若有多次相同报错，逐条核对运行编号，找到本次触发词、插件 ID、预览标识及超时配置。',
+      '按 trace_id 定位本次插件调用。若有多次相同报错，请结合发生时间核对触发词、插件 ID、预览标识及超时配置。',
       '核对超时前最后一个阶段，以及这次运行是否生成有效的 JSONL 和附件。请给出最短复现步骤与恢复建议。',
     ],
   },
@@ -84,7 +93,7 @@ function normalizeShard(value: unknown) {
   return databasePattern.test(normalized) ? normalized : ''
 }
 
-const requestId = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{32}$/i.test(value) ? value.toLowerCase() : ''
+const checkedId = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{32}$/i.test(value) ? value.toLowerCase() : ''
 const sessionId = (value: unknown) => typeof value === 'string' && /^[\w-]{1,80}@chatroom$/.test(value) ? value : ''
 const timeoutSeconds = (value: unknown) => typeof value === 'string' && /^(?:[1-9]|[1-5][0-9]|60)$/.test(value) ? value : ''
 
@@ -105,15 +114,43 @@ function classify(message: string): { issue: Issue; shard?: string; seconds?: st
   return { issue: 'generic' }
 }
 
-export function troubleshootingTarget(area: string, detail: string, options?: { requestId?: string; sessionId?: string }) {
+interface ExportIncident {
+  id: string
+  created_at: string
+  format: string
+  trace_id?: string
+  request_id?: string
+}
+
+function exportIncident(query: Record<string, unknown>) {
+  const job = query.area === 'history-export' ? checkedId(query.job_id) : ''
+  if (!job) return undefined
+  const value = query.created_at
+  const stamp = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN
+  return {
+    id: job,
+    created: Number.isFinite(stamp) ? new Date(stamp).toISOString() : '',
+    format: query.format === 'html' || query.format === 'txt' ? query.format : '',
+  }
+}
+
+export function troubleshootingTarget(area: string, detail: string, options?: { traceId?: string; requestId?: string; sessionId?: string; exportJob?: ExportIncident }) {
   const { issue, shard, seconds } = classify(detail)
   const query: Record<string, string> = { issue, area: knownArea(area) }
-  const request = requestId(options?.requestId)
   const session = sessionId(options?.sessionId)
   if (shard) query.shard = shard
   if (seconds) query.seconds = seconds
-  if (request) query.request_id = request
   if (session) query.session_id = session
+  const job = options?.exportJob
+  const incident = job && exportIncident({ area, job_id: job.id, created_at: job.created_at, format: job.format })
+  const trace = checkedId(options?.traceId) || (incident && checkedId(job?.trace_id))
+    || checkedId(options?.requestId) || (incident && checkedId(job?.request_id))
+  if (trace) query.trace_id = trace
+  if (incident) {
+    query.job_id = incident.id
+    if (incident.created) query.created_at = incident.created
+    if (incident.format) query.format = incident.format
+  }
   return { path: '/troubleshooting' as const, query }
 }
 
@@ -128,7 +165,9 @@ export function troubleshootingGuide(query: Record<string, unknown>, location: W
   if (!issue) return undefined
   const area = workbenchAreas[knownArea(query.area)]
   const definition = issues[issue]
-  const trace = requestId(query.request_id)
+  const exported = exportIncident(query)
+  const trace = checkedId(query.trace_id) || checkedId(query.request_id) || checkedId(query.http_request_id)
+    || (exported ? checkedId(query.submit_request_id) : '')
   const session = sessionId(query.session_id)
   const shard = issue === 'missing-shard' || issue === 'manifest-mismatch' ? normalizeShard(query.shard) : ''
   const seconds = issue === 'plugin-timeout' ? timeoutSeconds(query.seconds) : ''
@@ -141,7 +180,10 @@ export function troubleshootingGuide(query: Record<string, unknown>, location: W
     ...(shard ? [`数据库 ${shard}`] : []),
     ...(seconds ? [`配置的超时时间 ${seconds} 秒`] : []),
     ...(session ? [`群会话 ID ${session}`] : []),
-    ...(trace ? [`HTTP 请求编号 ${trace}`] : []),
+    ...(trace ? [`trace_id ${trace}`] : []),
+    ...(exported ? [`job_id ${exported.id}`] : []),
+    ...(exported?.created ? [`任务创建时间 ${exported.created}`] : []),
+    ...(exported?.format ? [`导出格式 ${exported.format.toUpperCase()}`] : []),
   ]
   const prompt = [
     '请按以下运行位置和操作信息排查。先按只读方式定位，给出证据和下一步。',
@@ -149,10 +191,15 @@ export function troubleshootingGuide(query: Record<string, unknown>, location: W
     '',
     ...metadata,
     '',
+    ...(exported ? ['请按此次导出任务的创建时间和关联编号定位 history.export 的请求、失败阶段和对应错误。'] : []),
     ...definition.checks,
     '请用文件名、状态和关联编号说明结论。保留密钥和聊天内容在本机，回复中只列排查所需的证据。',
   ].join('\n')
   const historyLink = area.page === '/history' && session ? { path: '/history', query: { session, kind: 'group' } } : undefined
-  return { ...definition, area: area.label, trace, shard, session, seconds, prompt, historyLink,
+  // Older bookmarks can point directly to a business run without carrying an HTTP trace.
+  const oldRun = exported && checkedId(query.run_id)
+  const logQuery = trace ? { trace_id: trace } : oldRun ? { source: 'business', reference: oldRun }
+    : exported ? { reference: exported.id } : {}
+  return { ...definition, area: area.label, trace, shard, session, seconds, exported, logQuery, prompt, historyLink,
     showAccount: issue === 'missing-shard' || issue === 'manifest-mismatch' || issue === 'account-changed' || area.page === '/setup' }
 }

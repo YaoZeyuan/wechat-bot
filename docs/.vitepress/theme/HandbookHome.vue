@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { withBase } from 'vitepress'
 import HomeWorkspacePreview from './HomeWorkspacePreview.vue'
-import chatScreenshot from '../../screenshots/chat-workspace.jpg'
-import senderScreenshot from '../../screenshots/sender-history.jpg'
+import chatScreenshot from '../../screenshots/workbench-chat.png'
+import senderScreenshot from '../../screenshots/workbench-tasks.png'
 
 const guides = [
   { kind: 'archive', title: '导出聊天与名单', description: '把聊天保存成离线网页，将联系人和群成员整理为 CSV。', page: '/workspace-exports.html' },
@@ -17,10 +17,10 @@ const guides = [
       <div class="cover-copy">
         <p class="edition"><span class="book-spine" aria-hidden="true"></span>使用与开发手册</p>
         <h1 id="handbook-title">微信群聊<span>工作台</span></h1>
-        <p class="cover-summary">在自己的电脑上读聊天、导出记录，<br class="wide-break">让 Agent 从群成员的发言中找到答案。</p>
+        <p class="cover-summary">在自己的 Windows 电脑上查看微信聊天，<br class="wide-break">按联系人、群成员或日期找到发言，保存聊天和名单。</p>
         <div class="cover-actions">
-          <a class="primary" :href="withBase('/first-chat.html')">试读示例群聊 <span aria-hidden="true">→</span></a>
-          <a class="secondary" :href="withBase('/getting-started.html')">连接本机微信 <span aria-hidden="true">›</span></a>
+          <a class="primary" :href="withBase('/getting-started.html')">连接本机微信 <span aria-hidden="true">→</span></a>
+          <a class="secondary" :href="withBase('/first-chat.html')">预览示例群聊 <span aria-hidden="true">›</span></a>
         </div>
       </div>
       <div class="cover-visual">
@@ -54,7 +54,7 @@ const guides = [
       <div class="shots">
         <figure>
           <a class="shot" :href="chatScreenshot" target="_blank" rel="noopener" aria-label="查看聊天记录界面大图">
-            <img :src="chatScreenshot" loading="lazy" width="1366" height="770" alt="聊天记录中选中了产品设计讨论组，时间线显示原图和成员发言">
+            <img :src="chatScreenshot" loading="lazy" width="1366" height="768" alt="聊天记录工作台的会话列表和当前群聊的消息时间线">
           </a>
           <figcaption>
             <h3>在聊天里找到触发消息</h3>
@@ -64,7 +64,7 @@ const guides = [
         </figure>
         <figure>
           <a class="shot" :href="senderScreenshot" target="_blank" rel="noopener" aria-label="查看发送记录界面大图">
-            <img :src="senderScreenshot" loading="lazy" width="1351" height="760" alt="发送记录中展示审判报告入口、执行步骤和模型调用">
+            <img :src="senderScreenshot" loading="lazy" width="1366" height="768" alt="发送记录中的任务列表和所选任务的执行详情">
           </a>
           <figcaption>
             <h3>在发送记录里核对结果</h3>

@@ -36,16 +36,26 @@ def web_main():
     parser = argparse.ArgumentParser(description="Start the Vite development server on port 8133.")
     parser.add_argument("--port", type=int, default=8133)
     args = parser.parse_args()
-    pnpm = shutil.which("pnpm.exe") if os.name == "nt" else None
-    pnpm = pnpm or shutil.which("pnpm.cmd" if os.name == "nt" else "pnpm")
-    if pnpm is None:
-        parser.exit(1, "Install Node.js and pnpm and add them to PATH.\n")
+
+    def find_launcher(name: str) -> str | None:
+        if os.name == "nt":
+            return shutil.which(f"{name}.exe") or shutil.which(f"{name}.cmd")
+        return shutil.which(name)
+
+    pnpm = find_launcher("pnpm")
+    if pnpm:
+        command = [pnpm]
+    else:
+        corepack = find_launcher("corepack")
+        if not corepack:
+            parser.exit(1, "Install pnpm or Corepack and add it to PATH.\n")
+        command = [corepack, "pnpm"]
     web = Path(__file__).resolve().parent.parent / "web"
     try:
         if not (web / "node_modules" / ".pnpm").is_dir():
-            subprocess.run([pnpm, "install", "--frozen-lockfile"], cwd=web, check=True)
+            subprocess.run([*command, "install", "--frozen-lockfile"], cwd=web, check=True)
         return subprocess.run(
-            [pnpm, "run", "dev", "--strictPort", "--port", str(args.port)], cwd=web,
+            [*command, "run", "dev", "--strictPort", "--port", str(args.port)], cwd=web,
         ).returncode
     except subprocess.CalledProcessError as exc:
         return exc.returncode

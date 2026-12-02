@@ -134,6 +134,43 @@ class RuntimeLogTest(unittest.TestCase):
             logs.event_detail(old["id"])
         self.assertEqual(gone.exception.status_code, 410)
 
+    def test_history_steps_filter_and_relate_only_the_same_request_trace(self):
+        first, second = uuid4().hex, uuid4().hex
+        self.append(logger="wechat_bot.reader", event="chat_history_step", trace_id=first,
+                    step="message_query", step_during_ms=12.5, total_during_ms=20, delivery_id=34,
+                    request_body="PRIVATE_MESSAGE")
+        self.append(logger="wechat_bot.reader", event="chat_history_step", trace_id=second,
+                    step="media", step_during_ms=5, total_during_ms=30, delivery_id=34)
+        self.append(trace_id=first, duration_ms=35, total_during_ms=35, delivery_id=34, status=200)
+        rows = logs.list_events(trace_id=first)["items"]
+        self.assertEqual([row["event"] for row in rows], ["http_request", "chat_history_step"])
+        self.assertEqual(rows[1]["step"], "message_query")
+        self.assertEqual(rows[1]["step_during_ms"], 12.5)
+        self.assertEqual(rows[1]["total_during_ms"], 20)
+        self.assertEqual(rows[0]["duration_ms"], 35)
+        self.assertEqual(rows[0]["total_during_ms"], 35)
+        self.assertEqual(logs.list_events(reference=first)["items"], rows)
+        detail = logs.event_detail(rows[0]["id"])
+        self.assertEqual([row["trace_id"] for row in detail["related"]], [first])
+        self.assertNotIn("PRIVATE_MESSAGE", json.dumps(detail))
+        self.assertNotIn(second, json.dumps(detail))
+
+    def test_step_fields_are_bounded_and_unknown_values_are_not_exposed(self):
+        secret = "PRIVATE_SENTINEL"
+        self.append(logger="wechat_bot.reader", event="chat_history_step", trace_id=secret,
+                    step=secret, step_during_ms=secret, total_during_ms=secret)
+        self.append(logger="wechat_bot.reader", event="chat_history_step", request_id=uuid4().hex,
+                    step="media", step_during_ms=True, total_during_ms=float("inf"))
+        rows = logs.list_events()["items"]
+        self.assertEqual(rows[0]["trace_id"], rows[0]["http_request_id"])
+        self.assertIsNone(rows[0]["step_during_ms"])
+        self.assertIsNone(rows[0]["total_during_ms"])
+        self.assertIsNone(rows[1]["step"])
+        self.assertNotIn(secret, json.dumps(rows))
+        with self.assertRaises(HTTPException) as failure:
+            logs.list_events(trace_id="not-a-trace")
+        self.assertEqual(failure.exception.status_code, 422)
+
     def test_actual_http_routes_and_middleware_do_not_log_diagnostic_queries(self):
         # Invoke the production ASGI app without starting its lifespan or any device services.
         from server import main

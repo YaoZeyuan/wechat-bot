@@ -27,10 +27,12 @@ class MessageImage:
 
 
 MAX_BYTES = 64 * 1024 * 1024
+EXPORT_MEDIA_BATCH_SIZE = 10_000
 MD5 = re.compile(r"[a-fA-F0-9]{32}")
 V1 = b"\x07\x08V1\x08\x07"
 V2 = b"\x07\x08V2\x08\x07"
 VARIANTS = (("_h", "original"), ("", "preview"), ("_t", "thumbnail"))
+LINK_THUMB_VARIANTS = (("_t", "thumbnail"), ("_thumb", "thumbnail"), ("", "thumbnail"))
 
 
 def load_image_keys(local_data: Path, account: str, *, allow_shared: bool) -> dict:
@@ -165,6 +167,11 @@ def _xml_digests(content, element_name="img"):
 
 def _resource_digest(source, session_id, row):
     # Some 4.x stores keep the attachment identifier in a separate database.
+    prepared = getattr(source, "prepared_resource_digest", None)
+    if prepared:
+        digest = prepared(session_id, row)
+        if digest is not NotImplemented:
+            return digest
     path = source.root.resolve() / "message" / "message_resource.db"
     if not path.is_file() or path.resolve() != path:
         return ""
@@ -188,6 +195,56 @@ def _resource_digest(source, session_id, row):
     return _packed_digest(found[0][0], 2, 1) if len(found) == 1 else ""
 
 
+def _sqlite_integer(value):
+    return type(value) is int and -(2**63) <= value < 2**63
+
+
+def _resource_values(identities):
+    for offset in range(0, len(identities), EXPORT_MEDIA_BATCH_SIZE):
+        group = identities[offset:offset + EXPORT_MEDIA_BATCH_SIZE]
+        # These literals have SQLite INTEGER or NULL storage class. No message text enters the SQL.
+        if all(value is None or _sqlite_integer(value) for identity in group for value in identity):
+            values = ",".join("(" + ",".join("NULL" if v is None else str(v) for v in identity) + ")"
+                              for identity in group)
+            yield values, []
+            continue
+        # Preserve atypical storage classes in older stores by binding those records.
+        # Three values per tuple plus the session must fit the legacy 999-variable limit.
+        for start in range(0, len(group), 250):
+            chunk = group[start:start + 250]
+            yield ",".join("(?,?,?)" for _ in chunk), [value for identity in chunk for value in identity]
+
+
+def export_resource_digests(source, session_id, rows):
+    identities = list(dict.fromkeys((row["local_id"], row["create_time"], row["server_id"]) for row in rows))
+    result = dict.fromkeys(identities, "")
+    path = source.root.resolve() / "message" / "message_resource.db"
+    if not identities or not path.is_file() or path.resolve() != path:
+        return result
+    with source.open(path) as db:
+        columns = source.table_columns(db, path, "MessageResourceInfo")
+        required = {"packed_info", "message_local_id", "message_create_time", "message_local_type", "chat_id"}
+        if not required <= columns or "user_name" not in source.table_columns(db, path, "ChatName2Id"):
+            return result
+        server_match = ""
+        if "message_svr_id" in columns:
+            server_match = "AND (w.svr IS NULL OR w.svr IN (0, '', X'') OR w.svr = r.message_svr_id)"
+        for values, args in _resource_values(identities):
+            sql = f"""
+                WITH wanted(local_id, stamp, svr) AS (VALUES {values})
+                SELECT w.local_id, w.stamp, w.svr, r.packed_info FROM wanted w
+                JOIN MessageResourceInfo r ON r.message_local_id = w.local_id AND r.message_create_time = w.stamp {server_match}
+                JOIN ChatName2Id c ON c.rowid = r.chat_id
+                WHERE c.user_name = ? AND (r.message_local_type & 4294967295) = 3
+            """
+            seen = set()
+            for local_id, stamp, svr, packed in db.execute(sql, [*args, session_id]):
+                key = (local_id, stamp, svr)
+                result[key] = "" if key in seen else _packed_digest(packed, 2, 1)
+                seen.add(key)
+    return result
+
+
 def _read_local_file(path, aes_key, xor_key, tier):
     try:
         if not path.is_file() or path.resolve() != path:
@@ -204,9 +261,9 @@ def _read_local_file(path, aes_key, xor_key, tier):
     return MessageImage("unreadable")
 
 
-def _read_variant(directory, digests, aes_key, xor_key):
+def _read_variant(directory, digests, aes_key, xor_key, variants=VARIANTS):
     failure = MessageImage("missing")
-    for suffix, tier in VARIANTS:
+    for suffix, tier in variants:
         for digest in digests:
             for ext in (".dat", ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"):
                 path = directory / (digest + suffix + ext)
@@ -257,6 +314,18 @@ def read_mini_program_cover(source, session_id, message_id, *, image_aes_key="",
     return _read_message_media(source, session_id, message_id, 49, image_aes_key, image_xor_key)
 
 
+def read_card_cover(source, session_id, message, field, *, image_aes_key="", image_xor_key=""):
+    """Resolve the local cover belonging to this exact parsed card and timestamp."""
+    return _read_message_media(source, session_id, message["messageId"], message["type_code"] & 0xFFFFFFFF,
+                               image_aes_key, image_xor_key, card_time=message["timestampMs"] // 1000,
+                               card_field=field, card_value=message[field])
+
+
+def read_link_card_cover(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
+    """Look up a webpage card's local thumbnail using its source message identity."""
+    return _read_message_media(source, session_id, message_id, 49, image_aes_key, image_xor_key, card_field="link")
+
+
 def read_location_map(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
     """Read a cached preview only when it belongs to this exact location message."""
     return _read_message_media(source, session_id, message_id, 48, image_aes_key, image_xor_key)
@@ -286,7 +355,48 @@ def _video_cover(account_root, month, row, bubble, aes_key, xor_key):
     return failure
 
 
-def _read_message_media(source, session_id, message_id, type_code, image_aes_key, image_xor_key):
+def _bubble_file(account_root, month, chat_hash, local_id, stamp):
+    return account_root / "cache" / month / "Message" / chat_hash / "Bubble" / f"{local_id}_{stamp}_b.dat"
+
+
+def _link_thumbnail(xml, directory, local_id, stamp, aes_key, xor_key, bubble):
+    if bubble.data is not None:
+        return bubble
+    image = _read_local_file(directory / f"{local_id}_{stamp}_t.dat", aes_key, xor_key, "thumbnail")
+    if image.data is not None:
+        return image
+    if bubble.status == "missing" or image.status == "key_required":
+        bubble = image
+    app = SqlCipherReader.app_element(xml)
+    if app is not None:
+        for name in ("appattach/cdnthumbmd5", "cdnthumbmd5"):
+            digest = (app.findtext(name) or "").strip()
+            if MD5.fullmatch(digest):
+                image = _read_variant(directory, [digest.lower()], aes_key, xor_key, LINK_THUMB_VARIANTS)
+                if image.data is not None:
+                    return image
+                if bubble.status == "missing" or image.status == "key_required":
+                    bubble = image
+    return bubble
+
+
+def media_rows(db, table, local_ids, columns):
+    select = ["local_id", "local_type", "create_time", "message_content"]
+    if not set(select) <= columns:
+        return ()
+    for name in ("server_id", "packed_info_data", "compress_content"):
+        select.append(name if name in columns else "NULL AS " + name)
+    if not local_ids:
+        return ()
+    if any(not _sqlite_integer(value) or value < 0 for value in local_ids):
+        raise ValueError("Invalid local message ID")
+    # Strict integer literals allow a 10,000-ID query on older SQLite builds with 999 bind slots.
+    ids = ",".join(map(str, local_ids))
+    return db.execute(f'SELECT {", ".join(select)} FROM "{table}" WHERE local_id IN ({ids})')
+
+
+def _read_message_media(source, session_id, message_id, type_code, image_aes_key, image_xor_key,
+                        *, card_time=None, card_field=None, card_value=None):
     match = re.fullmatch(r"(message_[0-9]{1,10}):([0-9]{1,19})", message_id)
     if not match or int(match[2]) > 2**63 - 1:
         return MessageImage("not_image")
@@ -295,36 +405,52 @@ def _read_message_media(source, session_id, message_id, type_code, image_aes_key
     if not path.is_file() or path.resolve() != path:
         return MessageImage("missing")
     chat_hash = hashlib.md5(session_id.encode("utf-8"), usedforsecurity=False).hexdigest()
-    table = "Msg_" + chat_hash
-    with source.open(path) as db:
-        columns = {c[1] for c in db.execute(f'PRAGMA table_info("{table}")')}
-        if not {"local_id", "local_type", "create_time", "message_content"} <= columns:
+    account_root = root.parent if root.name.lower() == "db_storage" else root
+    if card_field and card_field != "link":
+        try:
+            month = datetime.fromtimestamp(card_time).strftime("%Y-%m")
+        except (OSError, OverflowError, TypeError, ValueError):
             return MessageImage("not_image")
-        select = ["local_id", "create_time", "message_content"]
-        for column in ("server_id", "packed_info_data", "compress_content"):
-            select.append(column if column in columns else "NULL AS " + column)
-        row = db.execute(f'SELECT {", ".join(select)} FROM "{table}" '
-                         'WHERE local_id = ? AND (local_type & 4294967295) = ?', (int(match[2]), type_code)).fetchone()
-    if row is None:
+        if not _bubble_file(account_root, month, chat_hash, int(match[2]), card_time).is_file():
+            return MessageImage("missing")
+    prepared = getattr(source, "prepared_media_row", None)
+    row = prepared(session_id, message_id) if prepared else NotImplemented
+    if row is NotImplemented:
+        table = "Msg_" + chat_hash
+        with source.open(path) as db:
+            columns = {c[1] for c in db.execute(f'PRAGMA table_info("{table}")')}
+            row = next(iter(media_rows(db, table, [int(match[2])], columns)), None)
+    if row is None or row["local_type"] & 0xFFFFFFFF != type_code:
         return MessageImage("not_image")
     try:
         month = datetime.fromtimestamp(row["create_time"]).strftime("%Y-%m")
     except (OSError, OverflowError, TypeError, ValueError):
         return MessageImage("unreadable")
-    account_root = root.parent if root.name.lower() == "db_storage" else root
-    if type_code == 49:
-        content = SqlCipherReader.decode_content(row["message_content"] or row["compress_content"], None, 49)
+    if type_code == 49 or card_field:
+        content = SqlCipherReader.decode_content(row["message_content"] or row["compress_content"], None, type_code)
         if not isinstance(content, str) or "<" not in content:
             return MessageImage("not_image")
-        card = SqlCipherReader.app_card(content[content.index("<"):])
-        if not card or card.get("kind") != "mini_program":
+        xml = content[content.index("<"):]
+        card = SqlCipherReader.app_card(xml) if type_code == 49 else SqlCipherReader.native_message_summary(type_code, xml)
+        if card_field:
+            if (card_time is not None and row["create_time"] != card_time) or not card:
+                return MessageImage("not_image")
+            if card_field == "link" and (not card.get("url") or
+                                         (card_value is not None and card.get("url") != card_value.get("url"))):
+                return MessageImage("not_image")
+            if card_field != "link" and card.get(card_field) != card_value:
+                return MessageImage("not_image")
+        elif not card or card.get("kind") != "mini_program":
             return MessageImage("not_image")
-    if type_code in (43, 48, 49):
-        directory = account_root / "cache" / month / "Message" / chat_hash / "Bubble"
-        cache_file = directory / f'{int(match[2])}_{row["create_time"]}_b.dat'
+    if type_code in (43, 48, 49) or card_field:
+        cache_file = _bubble_file(account_root, month, chat_hash, int(match[2]), row["create_time"])
         if type_code == 43:
             return _video_cover(account_root, month, row, cache_file, image_aes_key, image_xor_key)
-        return _read_local_file(cache_file, image_aes_key, image_xor_key, "preview")
+        bubble = _read_local_file(cache_file, image_aes_key, image_xor_key, "preview")
+        if card_field == "link":
+            directory = account_root / "msg" / "attach" / chat_hash / month / "Img"
+            return _link_thumbnail(xml, directory, int(match[2]), row["create_time"], image_aes_key, image_xor_key, bubble)
+        return bubble
 
     directory = account_root / "msg" / "attach" / chat_hash / month / "Img"
     candidates = (

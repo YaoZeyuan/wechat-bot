@@ -32,7 +32,9 @@ pnpm install --frozen-lockfile
 pnpm run dev
 ```
 
-文档站可单独发布到 Vercel。项目根目录选 `docs`，构建命令填 `pnpm run build`，产物目录填 `.vitepress/dist`。部署后，可在工作台的 `web/.env.local` 中设置 `VITE_DOCS_URL` 指向实际站点，重启前端开发服务或重新构建后生效。
+工作台侧栏的「项目文档」默认打开[在线文档站](https://wechat-bot-hazel.vercel.app/)。要查看本地改动，在 `web/.env.local` 写入 `VITE_DOCS_URL=http://127.0.0.1:8136/`，重启前端开发服务或重新构建后生效。也可以将该变量设为自己部署的文档站地址。
+
+文档站可单独发布到 Vercel。项目根目录选 `docs`，构建命令填 `pnpm run build`，产物目录填 `.vitepress/dist`。
 
 - 在 Web 分页查看联系人、群聊和聊天记录。
 - 按群 ID 监听，最多同时启用 50 个群。首次开启从当前进度开始。
@@ -94,6 +96,8 @@ uv run dev-server
 # 终端 2：前端，默认 http://127.0.0.1:8133
 uv run dev-web
 ```
+
+启动前端需要 Node.js。`dev-web` 优先使用 PATH 中的 pnpm，也支持通过 Corepack 调用项目指定的 pnpm 版本。首次启动会安装缺少的前端依赖。
 
 前端通过 Vite 代理把 `/api` 转发到 8000。Windows 上 `5101–5200` 可能被系统保留为动态端口（Hyper-V / WSL），所以前端默认用 8133；如被占用改 `web/vite.config.ts` 的 `port`。
 

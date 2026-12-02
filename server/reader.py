@@ -6,9 +6,9 @@ import json
 import os
 import sqlite3
 import structlog
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date, datetime, timezone
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 
 from .chat_transcript import read_transcript
 from . import global_ai
@@ -19,17 +19,18 @@ from urllib.parse import quote, urlencode
 from pathlib import Path
 from typing import Literal
 from threading import Lock, RLock
+from time import perf_counter
 from tempfile import NamedTemporaryFile
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request
 from pydantic import BaseModel, Field, SecretStr, computed_field
 
 from .ciphertalk import SourceError
-from .sqlcipher_reader import SqlCipherReader
+from .sqlcipher_reader import SqlCipherReader, history_step_timer
 from .database_keys import find_key_manifest
 from .account_profile import read_contact_profile
 from .local_accounts import ReaderProfile, discover_accounts, storage_path
-from .history_images import load_image_keys, read_location_map, read_message_image, read_mini_program_cover, read_video_cover
+from .history_images import load_image_keys, read_link_card_cover, read_location_map, read_message_image, read_mini_program_cover, read_video_cover
 from .history_emojis import read_message_emoji
 from .image_keys import ensure_image_keys
 from .recent_reader import recent_messages
@@ -41,9 +42,11 @@ from .polling import incoming_text, message_id, poll_group
 from .reply import SendTask
 from .business_logs import business_operation
 from .history_query import HistoryQueryError, query_history
+from .text_emojis import text_emoji_asset, text_emoji_labels
 from .workspace_exports import mount_workspace_exports
 
 router = APIRouter(prefix="/api/reader", tags=["desktop reader"])
+WORKBENCH_MESSAGE_PAGE_SIZE = 200
 local_history_router = APIRouter()
 
 
@@ -926,7 +929,9 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
     for row in rows:
         native_type = row.get("type_code", 0) & 0xFFFFFFFF
         is_emoji = row["kind"] == "emoji" or native_type == 47
-        if is_emoji or native_type == 43 or row["kind"] == "mini_program" or row.get("location_card") is not None:
+        link = row.get("link")
+        needs_link_cover = link and (link.get("has_local_thumbnail") or not link.get("cover"))
+        if is_emoji or native_type == 43 or row["kind"] == "mini_program" or row.get("location_card") is not None or needs_link_cover:
             media_session = session_id or row.get("session_id")
             source_message_id = row.get("source_message_id") or row.get("messageId")
             if is_emoji:
@@ -942,6 +947,8 @@ def attach_message_images(source, rows, *, session_id: str | None = None, image_
                     row["video_card"]["cover_url"] = "/api/reader/recent/video-cover?" + params
                 elif row.get("location_card") is not None:
                     row["location_card"]["map_url"] = "/api/reader/recent/location-map?" + params
+                elif needs_link_cover:
+                    link["local_cover"] = "/api/reader/recent/link-cover?" + params
                 else:
                     row["mini_program"]["cover_url"] = "/api/reader/recent/mini-program-cover?" + params
             elif is_emoji:
@@ -1028,16 +1035,41 @@ def preview_video_cover(account_ref: str = Query(min_length=24, max_length=24),
     return _local_image_response(account_ref, session_id, message_id, read_video_cover)
 
 
-def _local_image_response(account_ref, session_id, message_id, read_media):
+@local_history_router.get("/recent/link-cover")
+def preview_link_cover(account_ref: str = Query(min_length=24, max_length=24),
+                       session_id: str = Query(min_length=1, max_length=256),
+                       message_id: str = Query(min_length=1, max_length=64)):
+    return _local_image_response(account_ref, session_id, message_id, read_link_card_cover, cached_keys_only=True)
+
+
+@local_history_router.get("/text-emoji")
+def text_emoji_catalog(response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return {"labels": text_emoji_labels(profile_path.parent)}
+
+
+@local_history_router.get("/text-emoji/{label}.png")
+def text_emoji_image(label: str):
+    path = text_emoji_asset(label, profile_path.parent)
+    if path is None:
+        raise HTTPException(404, "未找到内置表情")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600",
+                                                                "X-Content-Type-Options": "nosniff"})
+
+
+def _local_image_response(account_ref, session_id, message_id, read_media, *, cached_keys_only=False):
     try:
         accounts, selected = local_account_choices()
         source = open_local_account(selected, len(accounts))
         if account_ref != local_account_id(source):
             raise HTTPException(409, "读取账号已切换，请重新加载消息")
         # These posters are often plain images or absent, so defer looking up image keys.
-        image = read_media(source, session_id, message_id) if read_media in (read_location_map, read_video_cover) else None
+        image = read_media(source, session_id, message_id) if read_media in (read_link_card_cover, read_location_map, read_video_cover) else None
         if image is None or image.status == "key_required":
-            keys, _ = image_options(selected, len(accounts), source=source)
+            if cached_keys_only:
+                keys = load_image_keys(profile_path.parent, selected.account, allow_shared=False)
+            else:
+                keys, _ = image_options(selected, len(accounts), source=source)
             image = read_media(source, session_id, message_id, **keys)
         _, current = local_account_choices()
         if not same_account(selected, current):
@@ -1286,36 +1318,69 @@ def export_chat_history(
 @router.get("/history/messages")
 def browse_messages(
     session_id: str = Query(min_length=1, max_length=256),
-    offset: int = Query(0, ge=0, le=100000), limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=100000),
+    limit: int = Query(WORKBENCH_MESSAGE_PAGE_SIZE, ge=1, le=WORKBENCH_MESSAGE_PAGE_SIZE),
     response: Response = None, account_ref: str | None = None,
     member_id: str | None = Query(None, min_length=1, max_length=256),
     start_ms: int | None = Query(None, ge=0), end_ms: int | None = Query(None, ge=0),
-    cursor: str | None = Query(None, max_length=4096),
+    cursor: str | None = Query(None, max_length=4096), request: Request = None,
 ) -> dict:
     if response is not None:
         response.headers["Cache-Control"] = "no-store"
+    state = request.state if request is not None else None
+    origin = getattr(state, "trace_started_at", None) or perf_counter()
+    context = structlog.contextvars.get_contextvars()
+    trace_id = getattr(state, "trace_id", None) or context.get("trace_id") or context.get("http_request_id") or uuid4().hex
+
+    @contextmanager
+    def measure(step):
+        started = perf_counter()
+        ok = False
+        try:
+            yield
+            ok = True
+        finally:
+            now = perf_counter()
+            log.info("chat_history_step", trace_id=trace_id, step=step, ok=ok,
+                     step_during_ms=round((now - started) * 1000, 2), total_during_ms=round((now - origin) * 1000, 2))
+
+    def verify_query_account():
+        with measure("verify_query_account"):
+            return current_account_reference()
+
+    token = history_step_timer.set(measure)
     try:
-        source = history_source()
-        actual_ref = local_account_id(source)
+        with measure("account_source"):
+            source = history_source()
+            actual_ref = local_account_id(source)
+        with measure("message_query"):
+            if account_ref:
+                result = query_history(source, account_ref=account_ref, current_account_ref=actual_ref,
+                                       session_id=session_id, member_id=member_id, start_ms=start_ms, end_ms=end_ms,
+                                       limit=limit, cursor=cursor, verify_account=verify_query_account,
+                                       max_limit=WORKBENCH_MESSAGE_PAGE_SIZE)
+            else:
+                if any(value is not None for value in (member_id, start_ms, end_ms, cursor)):
+                    raise HTTPException(422, "筛选消息时必须指定账号引用")
+                result = source.history(session_id, offset=offset, limit=limit)
+                result["account_ref"] = actual_ref
+        with measure("media"):
+            result["warnings"] = attach_message_images(source, result["items"], session_id=session_id)
+        with measure("avatar_links"):
+            add_avatar_links(source, [message["sender"] for message in result["items"] if message.get("sender")])
         if account_ref:
-            result = query_history(source, account_ref=account_ref, current_account_ref=actual_ref,
-                                   session_id=session_id, member_id=member_id, start_ms=start_ms, end_ms=end_ms,
-                                   limit=limit, cursor=cursor, verify_account=current_account_reference)
-        else:
-            if any(value is not None for value in (member_id, start_ms, end_ms, cursor)):
-                raise HTTPException(422, "筛选消息时必须指定账号引用")
-            result = source.history(session_id, offset=offset, limit=limit)
-            result["account_ref"] = actual_ref
-        result["warnings"] = attach_message_images(source, result["items"], session_id=session_id)
-        add_avatar_links(source, [message["sender"] for message in result["items"] if message.get("sender")])
-        if account_ref and current_account_reference() != account_ref:
-            raise HTTPException(409, "读取账号已切换，请刷新页面")
+            with measure("verify_response_account"):
+                if current_account_reference() != account_ref:
+                    raise HTTPException(409, "读取账号已切换，请刷新页面")
     except HistoryQueryError as exc:
         raise HTTPException(exc.status, str(exc)) from None
     except SourceError as exc:
-        log.warning("chat_history_read_failed", area="messages", error=str(exc))
+        log.warning("chat_history_read_failed", area="messages", trace_id=trace_id, error_type=type(exc).__name__)
         raise HTTPException(502, str(exc)) from None
-    log.info("chat_history_read", area="messages", count=len(result["items"]))
+    finally:
+        history_step_timer.reset(token)
+    log.info("chat_history_read", area="messages", trace_id=trace_id, count=len(result["items"]),
+             total_during_ms=round((perf_counter() - origin) * 1000, 2))
     return result
 
 

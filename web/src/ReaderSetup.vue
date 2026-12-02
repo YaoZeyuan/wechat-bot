@@ -1,18 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { RouterLink } from 'vue-router'
-import { api, hasActivityCard, isLocationShareEnd, isMessageCardKind, isVideoMessage, readerImageUrl, requestIdOf, type LocalReaderAccount, type RecentReaderMessage } from './api'
+import { api, readerImageUrl, requestIdOf, type LocalReaderAccount, type RecentReaderMessage } from './api'
 import { readerIdentity, refreshReaderContext, scanLocalAccounts, selectedReaderAccount, setReaderAccount } from './readerContext'
 import { clearHistoryWorkspace } from './historyWorkspaceState'
-import MessageImage from './MessageImage.vue'
-import MessageActivityCard from './MessageActivityCard.vue'
-import MessageEmoji from './MessageEmoji.vue'
-import MessageChannelPost from './MessageChannelPost.vue'
-import MessageDetailCard from './MessageDetailCard.vue'
-import MessageRedPacket from './MessageRedPacket.vue'
-import MessageMiniProgram from './MessageMiniProgram.vue'
-import MessageProfileCard from './MessageProfileCard.vue'
-import MessageSummaryText from './MessageSummaryText.vue'
+import HistoryMessageBody from './HistoryMessageBody.vue'
+import WorkspaceAvatar from './WorkspaceAvatar.vue'
+import { isSystemMessage, withReaderDirection } from './messageTypes'
 import ConsoleIcon from './ConsoleIcon.vue'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 
@@ -23,6 +17,7 @@ const busy = ref<'accounts' | 'keys' | 'select' | 'check' | 'recent' | 'stopping
 const accountError = ref('')
 const note = ref('')
 const messages = ref<RecentReaderMessage[]>([])
+const previewRows = computed(() => messages.value.map(message => withReaderDirection(message, activeAccount.value)))
 const warnings = ref<string[]>([])
 const previewError = ref('')
 const readinessError = ref('')
@@ -48,9 +43,8 @@ const statusDescription = computed(() => busy.value ? busy.value === 'recent' ? 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'medium', hour12: false })
 function label(account: LocalReaderAccount) { return account.nickname?.trim() || account.wechat_id?.trim() || '未获取昵称' }
 function recentMessageAuthor(message: RecentReaderMessage) {
-  const systemNotice = message.is_system_notice ?? (message.kind !== 'emoji' && (message.type_code ?? 0) % 4294967296 !== 47
-    && (message.message_label === '系统消息' || message.message_label === '拍一拍'))
-  return systemNotice ? '系统消息' : message.sender || '未知发送者'
+  if (isSystemMessage(message)) return '系统消息'
+  return withReaderDirection(message, activeAccount.value).direction === 'out' ? '我' : message.sender || '未知发送者'
 }
 function begin(value: typeof busy.value) {
   if (!busy.value) startedAt.value = Date.now()
@@ -233,8 +227,8 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 <template>
   <main class="page reader-setup">
     <header class="topbar">
-      <div><span class="eyebrow">连接你的聊天数据</span><h1>账号与读取</h1><p class="sub">选择本地账号，准备数据，然后开始浏览。</p></div>
-      <a-button :loading="busy === 'accounts'" :disabled="!!busy" @click="discoverAccounts(false, false, true)">刷新账号列表</a-button>
+      <div><h1>账号与读取</h1><p class="sub">选择本机账号，检查聊天记录的读取状态。</p></div>
+      <a-button :loading="busy === 'accounts'" :disabled="!!busy" @click="discoverAccounts(false, false, true)"><template #icon><ConsoleIcon name="refresh" /></template>刷新账号列表</a-button>
     </header>
     <div class="account-reminder"><span class="reminder-mark">!</span><span>请使用微信小号，不要使用日常主号。</span><button class="text-button" @click="helpOpen = !helpOpen">{{ helpOpen ? '收起说明' : '使用说明' }}</button></div>
     <section v-if="helpOpen" class="card usage-help">
@@ -246,8 +240,8 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
     </section>
     <div class="setup-grid">
       <section class="card accounts-panel" :aria-busy="busy === 'accounts'">
-        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2><span class="section-caption">优先使用本地缓存</span></header>
-        <p class="cache-caption">账号资料与登录标记仅在主动刷新时更新。<span v-if="refreshedAt">上次刷新：{{ dateFormat.format(new Date(refreshedAt)) }}</span></p>
+        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2></header>
+        <p class="cache-caption">手动刷新可更新账号资料与登录标记。<span v-if="refreshedAt">上次刷新 {{ dateFormat.format(new Date(refreshedAt)) }}</span></p>
         <div v-if="busy === 'accounts' && !accounts.length" class="loading-accounts" role="status"><div v-for="index in 2" :key="index" class="skeleton-account"><span></span><div></div></div><p>正在加载账号…</p></div>
         <div v-else-if="!accounts.length" class="setup-empty">
           <span class="empty-symbol"><ConsoleIcon name="account" /></span>
@@ -279,7 +273,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
       </section>
 
       <section class="card preparation-panel" :aria-busy="!!busy">
-        <span class="eyebrow">读取准备</span>
+        <h2 class="preparation-heading">读取准备</h2>
         <ol class="preparation-steps" aria-label="准备进度">
           <li :class="{ done: !!accounts.length, active: busy === 'accounts' }"><span>{{ accounts.length ? '✓' : '1' }}</span>发现账号</li>
           <li :class="{ done: canBrowse, active: !!activeAccount && !canBrowse }"><span>{{ canBrowse ? '✓' : '2' }}</span>准备数据</li>
@@ -287,7 +281,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
         </ol>
         <div class="readiness" :class="{ ready: canBrowse, partial: canBrowse && warnings.length }">
           <span class="readiness-icon"><ConsoleIcon :name="canBrowse ? 'chat' : 'account'" /></span>
-          <h2>{{ statusTitle }}</h2>
+          <h3>{{ statusTitle }}</h3>
           <p>{{ statusDescription }}</p>
           <p v-if="busy" class="elapsed" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒<span v-if="busy === 'keys'">，首次准备可能需要一分钟以上</span></p>
           <div v-if="!busy || busy === 'recent'" class="readiness-actions">
@@ -317,21 +311,14 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           </div>
           <details v-if="previewChecked">
           <summary>{{ messages.length ? messages.length + ' 条最近消息已读取' : '查询成功，暂无消息' }}</summary>
-          <ol v-if="messages.length" class="message-list">
-            <li v-for="message in messages" :key="(message.session_id || message.session_hash) + '/' + message.source_message_id">
-              <div v-if="!isLocationShareEnd(message)" class="message-head"><strong>{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
-              <MessageRedPacket v-if="message.kind === 'red_packet'" class="recent-packet" :greeting="message.text" />
-              <MessageMiniProgram v-else-if="message.mini_program" class="recent-card" :program="message.mini_program" />
-              <MessageChannelPost v-else-if="message.channel_post" :post="message.channel_post" />
-              <MessageChannelPost v-else-if="isVideoMessage(message)" class="recent-card" :video="message" />
-              <MessageProfileCard v-else-if="message.profile_card" :card="message.profile_card" :label="message.message_label" />
-              <MessageActivityCard v-else-if="hasActivityCard(message)" class="recent-activity" :message="message" />
-              <MessageDetailCard v-else-if="isMessageCardKind(message.kind)" :kind="message.kind" :label="message.message_label" :text="message.text" />
-              <MessageEmoji v-else-if="message.emoji" :emoji="message.emoji" />
-              <template v-else>
-                <MessageSummaryText v-if="!message.image || message.text || message.message_label" class="message-text" :message="message" />
-                <MessageImage v-if="message.image" :image="message.image" />
-              </template>
+          <ol v-if="previewRows.length" class="message-list" aria-label="最近消息">
+            <li v-for="message in previewRows" :key="(message.session_id || message.session_hash) + '/' + message.source_message_id"
+              class="preview-row" :class="isSystemMessage(message) ? 'notice' : message.direction === 'out' ? 'outgoing' : 'incoming'">
+              <WorkspaceAvatar v-if="!isSystemMessage(message)" :name="recentMessageAuthor(message)" :url="message.direction === 'out' ? activeAccount?.avatar_url || undefined : undefined" />
+              <div class="preview-content">
+                <div class="message-head"><strong :title="message.sender">{{ recentMessageAuthor(message) }}</strong><time>{{ dateFormat.format(message.timestamp_ms) }}</time></div>
+                <HistoryMessageBody :message="message" recent />
+              </div>
             </li>
           </ol>
           </details>
@@ -352,60 +339,73 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 </template>
 
 <style scoped>
-.reader-setup { max-width: 1340px; }
-.recent-packet, .recent-card { margin-top: 7px; }
-.message-head + .recent-activity { margin-top: 7px; }
-.recent-activity.out { margin-inline: auto 6px; }
+.reader-setup { max-width: 1280px; }
 .topbar .sub { margin-top: 8px; }
-.topbar > .arco-btn { margin-top: 16px; }
-.account-reminder { display: flex; align-items: center; gap: 10px; margin: 4px 0 24px; padding: 11px 14px; border: 1px solid #efe3c8; background: #fffaf0; border-radius: 8px; color: #8b6933; font-size: 12px; }
+.topbar { align-items: center; }
+.topbar > .arco-btn { flex-shrink: 0; }
+.topbar > .arco-btn svg { width: 15px; height: 15px; }
+.account-reminder { display: flex; align-items: center; gap: 10px; margin: 0 0 18px; padding: 10px 14px; border: 1px solid #e7dcc3; background: #fffaf0; border-radius: 8px; color: #725322; font-size: 12px; }
 .reminder-mark { display: grid; place-items: center; width: 16px; height: 16px; flex-shrink: 0; border: 1px solid #c4a472; border-radius: 50%; font-weight: 700; font-size: 10px; }
 .text-button { margin-left: auto; padding: 0; background: none; border: 0; color: #8b6933; font-size: 12px; white-space: nowrap; text-decoration: underline; text-underline-offset: 3px; }
 .usage-help p { color: var(--console-muted); font-size: 13px; }
-.setup-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 24px; align-items: start; }
-.setup-grid > .card { padding: 24px; border-radius: 10px; }
-.card-head { margin-bottom: 22px; }
-.card-head h2 { margin: 0; font-size: 15px; }
-.count { margin-left: 8px; padding: 1px 7px; border-radius: 5px; background: #f1f3f6; color: var(--console-muted); font-size: 11px; font-weight: 500; }
-.section-caption { color: #929bab; font-size: 11px; }
-.cache-caption { margin: -8px 0 18px; color: var(--console-muted); font-size: 12px; line-height: 1.6; }
+.setup-grid { display: grid; grid-template-columns: minmax(0, .83fr) minmax(0, 1.17fr); gap: 18px; align-items: start; }
+.setup-grid > .card { padding: clamp(16px, 2vw, 24px); border-radius: 12px; margin-bottom: 0; }
+.card-head { margin-bottom: 12px; }
+.card-head h2,.preparation-heading { margin: 0; font-size: 17px; }
+.count { display: inline-block; vertical-align: middle; margin-left: 5px; padding: 1px 8px; border-radius: 12px; background: #eaf1e9; color: #395846; font-size: 12px; font-weight: 600; }
+.cache-caption { margin: 0 0 16px; color: var(--console-muted); font-size: 12px; line-height: 1.6; }
 .cache-caption span { display: block; }
 .recent-check h3 { margin: 0; font-size: 13px; }
 .account-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
 .account-list li { border: 1px solid var(--console-border); border-radius: 8px; padding: 16px; }
-.account-list li.selected { border-color: #adc3f6; background: #fafbff; }
+.account-list li.selected { border-color: #9fc6ae; background: #eff7ef; }
 .account-main { display: flex; align-items: center; gap: 12px; }
-.account-avatar { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px; background: #edf1f8; color: #70819d; font-size: 19px; flex-shrink: 0; overflow: hidden; }
+.account-avatar { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 10px; background: #dceade; color: #345942; font-size: 19px; flex-shrink: 0; overflow: hidden; }
 .account-avatar img { width: 100%; height: 100%; object-fit: cover; }
 .account-identity { flex: 1; min-width: 0; }
 .account-identity strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
 .wechat-id { display: block; color: var(--console-muted); font-size: 11px; margin-top: 2px; overflow-wrap: anywhere; }
 .account-badges { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
 .account-badges span { font-size: 10px; padding: 1px 6px; border-radius: 4px; }
-.login-tag { background: #edf5ef; color: #528368; }.selected-tag { background: #edf2ff; color: var(--console-accent); }
+.login-tag { background: #e7eee7; color: #465d4f; }.selected-tag { background: #d2ead7; color: #235239; }
 .selection-check { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 50%; background: var(--console-accent); color: white; font-size: 12px; }
-.account-details { margin: 12px 0 0 56px; color: #8a93a1; font-size: 11px; }
+.account-details { margin: 12px 0 0 56px; color: var(--console-muted); font-size: 12px; }
 .account-details summary { cursor: pointer; width: fit-content; }
 .account-details dl { margin: 10px 0 0; }.account-details dt { color: var(--console-muted); }.account-details dd { margin: 3px 0 9px; overflow-wrap: anywhere; }
-.preparation-steps { display: flex; justify-content: space-between; list-style: none; padding: 12px 0 22px; margin: 0; border-bottom: 1px solid #edf0f4; gap: 8px; }
-.preparation-steps li { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #9ca5b3; }
-.preparation-steps li span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid #e2e7ef; border-radius: 50%; font-size: 10px; }
-.preparation-steps .active { color: var(--console-accent); }.preparation-steps .active span { border-color: #a3bbef; background: #f1f5ff; }
-.preparation-steps .done { color: #587c68; }.preparation-steps .done span { background: #edf6f0; border-color: #dbece1; }
-.readiness { padding: 30px 0 18px; }.readiness-icon { display: grid; place-items: center; width: 42px; height: 42px; border-radius: 12px; background: #f1f3f7; color: #8391a7; margin-bottom: 18px; }
+.preparation-steps { display: flex; list-style: none; padding: 14px 0 0; margin: 0; gap: 8px; }
+.preparation-steps li { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--console-muted); }
+.preparation-steps li:not(:last-child) { flex: 1; }
+.preparation-steps li:not(:last-child)::after { content: ''; flex: 1; height: 1px; background: var(--console-border); }
+.preparation-steps li span { display: grid; place-items: center; width: 20px; height: 20px; border: 1px solid var(--console-border); border-radius: 50%; font-size: 11px; }
+.preparation-steps .active { color: var(--console-accent); }.preparation-steps .active span { border-color: #a7c6b1; background: #edf6ef; }
+.preparation-steps .done { color: #396249; }.preparation-steps .done span { background: #dceee0; border-color: #cce1cf; }
+.readiness { padding: 18px; margin: 20px 0 16px; border-radius: 9px; background: #f2f5f1; }
+.readiness.ready { background: #edf6ee; }
+.readiness.partial { background: #fbf6e9; }
+.readiness-icon { display: grid; place-items: center; width: 34px; height: 34px; border-radius: 9px; background: white; color: #53705f; margin-bottom: 12px; }
 .readiness.ready .readiness-icon { background: #eef5f0; color: #548769; }.readiness.partial .readiness-icon { background: #fff5df; color: #ac8035; }
-.readiness h2 { font-size: 20px; font-weight: 600; margin-bottom: 8px; }.readiness p { color: var(--console-muted); font-size: 12px; line-height: 1.8; margin: 0; }
+.readiness h3 { font-size: 18px; font-weight: 650; margin: 0 0 6px; }.readiness p { color: var(--console-muted); font-size: 13px; line-height: 1.7; margin: 0; }
 .readiness .elapsed { margin-top: 14px; color: var(--console-accent); }.readiness-actions { display: flex; align-items: center; gap: 12px; margin-top: 24px; flex-wrap: wrap; }
 .primary-link { display: inline-flex; gap: 20px; align-items: center; background: var(--console-accent); color: white; padding: 9px 16px; border-radius: 6px; font-size: 13px; font-weight: 500; }
-.primary-link:hover { background: #2650b8; text-decoration: none; }
+.primary-link:hover { background: #174e38; text-decoration: none; }
 .prepare-note,.partial-notice { font-size: 12px; line-height: 1.7; color: var(--console-muted); }.partial-notice { padding: 12px; border-radius: 6px; background: #fff8ec; color: #946a2b; }.partial-notice p { margin: 4px 0; }
 .recent-check { border-top: 1px solid var(--console-border); margin-top: 16px; padding-top: 16px; }
 .recent-check summary { cursor: pointer; font-size: 12px; color: var(--console-muted); }.recent-check summary span { float: right; color: #8c97a7; font-size: 11px; }
-.message-list { list-style: none; margin: 16px 0 0; padding: 0; max-height: 380px; overflow: auto; }.message-list li { padding: 12px 0; }.message-list li + li { border-top: 1px solid #edf0f4; }
-.message-head { display: flex; justify-content: space-between; gap: 12px; font-size: 11px; flex-wrap: wrap; }.message-head time { color: #8a94a3; }.message-text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin-top: 7px; }
+.message-list { display: grid; gap: 16px; list-style: none; margin: 12px 0 0; padding: 14px 10px; max-height: 380px; overflow: auto; background: #f4f6f3; border-radius: 9px; }
+.preview-row { --avatar-size: 29px; display: flex; align-items: flex-start; gap: 8px; min-width: 0; }
+.preview-row.outgoing { flex-direction: row-reverse; }
+.preview-content { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-width: 0; max-width: calc(100% - 37px); }
+.outgoing .preview-content { align-items: flex-end; }
+.preview-content :deep(.bubble) { max-width: 100%; }
+.message-head { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; color: var(--console-muted); font-size: 11px; overflow-wrap: anywhere; }
+.message-head strong { font-weight: 550; }
+.outgoing .message-head { justify-content: flex-end; }
+.preview-row.notice { justify-content: center; text-align: center; }
+.notice .preview-content,.notice .message-head { align-items: center; justify-content: center; }
+.notice :deep(.bubble) { color: var(--console-muted); border: 0; background: transparent; padding: 0; }
 .setup-empty { text-align: center; padding: 34px 8px; }.setup-empty h3 { font-size: 14px; font-weight: 500; margin: 14px 0 8px; }.setup-empty p { font-size: 12px; color: var(--console-muted); }.empty-symbol { display: inline-grid; place-items: center; width: 48px; height: 48px; border-radius: 12px; background: #f1f4f8; color: #9ca9ba; }
-.selection-hint { color: var(--console-muted); font-size: 12px; }.setup-footnote { margin: 6px 0 0; color: #8a94a4; font-size: 11px; }
+.selection-hint { color: var(--console-muted); font-size: 12px; }.setup-footnote { margin: 14px 0 0; color: var(--console-muted); font-size: 12px; }
 .loading-accounts p { color: var(--console-muted); font-size: 12px; }.skeleton-account { display: flex; align-items: center; gap: 14px; padding: 20px 10px; }.skeleton-account span { width: 44px; height: 44px; border-radius: 10px; background: #edf0f5; }.skeleton-account div { height: 30px; width: 55%; border-radius: 5px; background: #f1f3f7; }
-@media (max-width: 1100px) { .setup-grid { gap: 16px; }.setup-grid > .card { padding: 18px; }.section-caption { display: none; }.account-main { flex-wrap: wrap; }.account-details { margin-left: 0; } }
+@media (max-width: 1100px) { .setup-grid { gap: 16px; }.setup-grid > .card { padding: 18px; }.account-main { flex-wrap: wrap; }.account-details { margin-left: 0; } }
 @media (max-width: 880px) { .setup-grid { grid-template-columns: 1fr; }.topbar { flex-wrap: wrap; gap: 14px; }.account-main { flex-wrap: nowrap; } }
 </style>

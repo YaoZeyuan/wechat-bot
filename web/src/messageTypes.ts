@@ -1,4 +1,18 @@
-import type { RecentReaderMessage } from './api'
+import type { HistoryMessage, LocalReaderAccount, RecentReaderMessage } from './api'
+
+type ReaderMessage = RecentReaderMessage | HistoryMessage
+
+export function isSystemMessage(message: ReaderMessage) {
+  return message.is_system_notice ?? (message.kind !== 'emoji' && (message.type_code ?? 0) % 4294967296 !== 47
+    && (message.message_label === '系统消息' || message.message_label === '拍一拍'))
+}
+
+export function withReaderDirection<T extends ReaderMessage>(message: T, account: LocalReaderAccount | null): T {
+  if (message.direction === 'in' || message.direction === 'out') return message
+  const sender = typeof message.sender === 'string' ? message.sender : message.sender?.username
+  const own = !!sender && (sender === account?.account || sender === account?.wechat_id)
+  return { ...message, direction: own ? 'out' : 'in' }
+}
 
 const typeBase = 2 ** 32
 const nativeLabels: Record<number, string> = {

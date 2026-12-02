@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { api, type GlobalAiSettings } from './api'
 
@@ -54,7 +55,10 @@ onMounted(load)
     <header><h2 :id="trial ? 'trial-ai-heading' : 'global-ai-heading'">{{ trial ? '审判模型连接' : '默认模型连接' }}</h2>
       <p>{{ trial ? '各群的法官和书记官共用此接口。' : '群聊梳理及使用默认连接的插件共用此配置。' }}</p></header>
     <p v-if="loading" role="status">正在读取模型配置…</p>
-    <div v-if="error" class="form-error" role="alert">{{ error }} <a-button v-if="!settings" type="text" @click="load">重新读取</a-button></div>
+    <div v-if="error" class="form-error" role="alert">
+      {{ error }} <a-button v-if="!settings" type="text" @click="load">重新读取</a-button>
+      <TroubleshootingLink :area="trial ? 'trial-model-config' : 'model-config'" :detail="error" />
+    </div>
     <form v-if="settings" @submit.prevent="save">
       <fieldset :disabled="saving" class="ai-fields">
         <label>服务商

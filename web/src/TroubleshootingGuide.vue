@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { api } from './api'
 import { troubleshootingGuide } from './troubleshootingGuide'
+import ConsoleIcon from './ConsoleIcon.vue'
 
 const route = useRoute()
 const workspace = ref<Awaited<ReturnType<typeof api.workspaceLocation>>>()
@@ -63,7 +64,7 @@ async function copyPrompt() {
       </div>
     </header>
 
-    <template v-if="guide">
+    <div v-if="guide" class="issue-layout">
       <section class="console-panel issue-panel" aria-labelledby="issue-title">
         <h2 id="issue-title">{{ guide.title }}</h2>
         <p>{{ guide.explanation }}</p>
@@ -72,7 +73,12 @@ async function copyPrompt() {
           <div v-if="guide.shard"><dt>数据库</dt><dd><code>{{ guide.shard }}</code></dd></div>
           <div v-if="guide.seconds"><dt>超时配置</dt><dd>{{ guide.seconds }} 秒</dd></div>
           <div v-if="guide.session"><dt>群会话 ID</dt><dd><code>{{ guide.session }}</code></dd></div>
-          <div v-if="guide.trace"><dt>HTTP 请求编号</dt><dd><code>{{ guide.trace }}</code></dd></div>
+          <div v-if="guide.trace"><dt>trace_id</dt><dd><code>{{ guide.trace }}</code></dd></div>
+          <template v-if="guide.exported">
+            <div><dt>job_id</dt><dd><code>{{ guide.exported.id }}</code></dd></div>
+            <div v-if="guide.exported.created"><dt>任务创建时间</dt><dd><time :datetime="guide.exported.created">{{ new Date(guide.exported.created).toLocaleString('zh-CN') }}</time></dd></div>
+            <div v-if="guide.exported.format"><dt>格式</dt><dd>{{ guide.exported.format.toUpperCase() }}</dd></div>
+          </template>
         </dl>
       </section>
       <section class="console-panel prompt-panel" aria-labelledby="prompt-title">
@@ -87,18 +93,21 @@ async function copyPrompt() {
         <div class="guide-links">
           <RouterLink v-if="guide.historyLink" :to="guide.historyLink">返回聊天记录</RouterLink>
           <RouterLink v-if="guide.showAccount" to="/setup">账号与读取</RouterLink>
-          <RouterLink :to="{ path: '/runtime-logs', query: guide.trace ? { reference: guide.trace } : {} }">查看运行日志</RouterLink>
+          <RouterLink :to="{ path: '/runtime-logs', query: guide.logQuery }">查看运行日志</RouterLink>
           <RouterLink to="/troubleshooting">选择其他问题</RouterLink>
         </div>
       </section>
-    </template>
+    </div>
 
     <section v-else class="console-panel topics-panel" aria-labelledby="topics-title">
       <h2 id="topics-title">选择要排查的问题</h2>
       <p>也可以从报错旁的「排障指南」进入，自动带上本次操作的诊断信息。</p>
       <ul>
         <li v-for="{ issue, area, label } in topics" :key="issue">
-          <RouterLink :to="{ path: '/troubleshooting', query: { issue, area } }">{{ label }}</RouterLink>
+          <RouterLink :to="{ path: '/troubleshooting', query: { issue, area } }">
+            <span class="topic-icon"><ConsoleIcon :name="area === 'history-messages' ? 'chat' : area === 'reader-check' ? 'account' : area === 'plugin-preview' ? 'plugins' : 'help'" /></span>
+            <span>{{ label }}</span><ConsoleIcon class="topic-arrow" name="arrow" />
+          </RouterLink>
         </li>
       </ul>
     </section>
@@ -106,8 +115,8 @@ async function copyPrompt() {
 </template>
 
 <style scoped>
-.guide-page { max-width: 1100px; }
-.issue-panel { margin-bottom: 16px; }
+.issue-layout { display:grid; grid-template-columns:minmax(220px,.72fr) minmax(0,1.65fr); gap:16px; align-items:start; }
+.issue-panel { border-top:3px solid var(--console-accent); }
 h2 { margin: 0; font-size: 17px; }
 .issue-panel p, .topics-panel p { margin: 8px 0 0; color: var(--console-muted); }
 .incident-info { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 12px; margin: 16px 0 0; }
@@ -119,5 +128,12 @@ h2 { margin: 0; font-size: 17px; }
 textarea { display: block; width: 100%; min-height: 220px; padding: 12px; resize: vertical; border: 1px solid var(--console-border); border-radius: 7px; background: #fafbfd; color: var(--console-ink); font-family: inherit; font-size: 14px; line-height: 1.6; }
 .copy-feedback { margin: 8px 0 0; color: var(--console-muted); }
 .guide-links { display: flex; flex-wrap: wrap; gap: 10px 20px; margin-top: 14px; }
-.topics-panel ul { display: grid; gap: 8px; margin: 14px 0 0; padding-left: 20px; }
+.topics-panel ul { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 24px; margin:18px 0 0; padding:0; list-style:none; }
+.topics-panel li { border-top:1px solid var(--console-border); }
+.topics-panel li a { display:flex; align-items:center; gap:12px; min-height:64px; padding:9px 5px; color:var(--console-ink); font-weight:550; }
+.topics-panel li a:hover { text-decoration:none; color:var(--console-accent); background:var(--console-hover); }
+.topic-icon { display:grid; place-items:center; width:34px; height:34px; border-radius:9px; background:var(--console-tint); color:var(--console-accent); flex:none; }
+.topic-arrow { margin-inline-start:auto; width:14px; color:var(--console-muted); }
+@media(max-width:980px){ .issue-layout{grid-template-columns:minmax(0,1fr)} }
+@media(max-width:600px){ .topics-panel ul{grid-template-columns:minmax(0,1fr)} }
 </style>

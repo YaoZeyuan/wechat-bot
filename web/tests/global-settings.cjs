@@ -88,6 +88,7 @@ test('a new model connection can save other settings before the model and key ha
   const app = vue.createSSRApp({ setup: () => ({ ...vm, trial: false }),
     render: vue.compile(parse(source).descriptor.template.content) })
   app.component('a-button', { render: () => vue.h('button') })
+  app.component('TroubleshootingLink', { render: () => vue.h('a') })
   const inputs = (await renderToString(app)).match(/<input\b[^>]*>/g)
   assert.equal(inputs.length, 4)
   const modelInput = inputs.find(input => input.includes('maxlength="256"'))

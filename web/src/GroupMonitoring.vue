@@ -123,7 +123,7 @@ onUnmounted(() => {
 <template>
   <section id="monitoring" class="monitor-panel" aria-labelledby="monitor-heading">
     <header class="monitor-head">
-      <div><span class="eyebrow">运行状态</span><h2 id="monitor-heading">{{ controls ? '全局监听' : '运行条件' }}</h2></div>
+      <h2 id="monitor-heading">{{ controls ? '全局监听' : '运行条件' }}</h2>
       <div class="monitor-actions">
         <a-button size="small" :loading="refreshing" :disabled="busy" @click="refresh">刷新状态</a-button>
         <a-button v-if="controls" :type="status?.enabled ? 'secondary' : 'primary'" :loading="busy"
@@ -174,28 +174,34 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.monitor-panel { border: 1px solid var(--console-border); border-radius: 14px; background: #fff; overflow: hidden; scroll-margin-top: 24px; }
-.monitor-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 22px 24px 18px; }
-.eyebrow { display: block; font-size: 11px; font-weight: 600; color: var(--console-muted, #687386); letter-spacing: .08em; margin-bottom: 5px; }
+.monitor-panel { container-type: inline-size; min-width: 0; border: 1px solid var(--console-border); border-radius: 12px; background: #fff; overflow: hidden; scroll-margin-top: calc(var(--workspace-header-height, 0px) + 12px); }
+.monitor-head { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 10px; padding: 16px 20px; }
 h2 { margin: 0; font-size: 17px; }
 .monitor-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.monitor-grid { display: grid; grid-template-columns: 1.15fr 1fr 1fr; padding: 0 24px 22px; }
+.monitor-grid { display: grid; grid-template-columns: 1.15fr 1fr 1fr; padding: 0 20px 16px; }
 .monitor-cell { min-width: 0; padding: 0 20px; border-left: 1px solid var(--console-border); }
 .monitor-cell:first-child { padding-left: 0; border: 0; }
 .monitor-cell:last-child { padding-right: 0; }
 .cell-label { display: block; font-size: 12px; color: var(--console-muted, #687386); margin-bottom: 10px; }
 .state { display: inline-flex; align-items: center; gap: 7px; font-size: 14px; font-weight: 600; }
 .state i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
-.neutral { color: #64748b; }.pending { color: #3264dc; }.success { color: #12805c; }.warning { color: #ae6b13; }
+.neutral { color: var(--console-muted); }.pending,.success { color: var(--console-accent); }.warning { color: #885711; }
 .read-time { font-size: 13px; font-weight: 600; }
 .monitor-cell p { margin: 8px 0 0; color: var(--console-muted, #687386); font-size: 12px; line-height: 1.7; overflow-wrap: anywhere; }
-.monitor-foot { padding: 12px 24px; background: #fafbfc; border-top: 1px solid var(--console-border); display: flex; align-items: start; justify-content: space-between; gap: 20px; }
+.monitor-foot { padding: 12px 20px; background: var(--console-canvas); border-top: 1px solid var(--console-border); display: flex; align-items: start; justify-content: space-between; gap: 14px; }
 .monitor-foot p { font-size: 12px; color: var(--console-muted, #687386); margin: 0; max-width: 720px; }
 .interval-settings { flex-shrink: 0; font-size: 12px; }
 .interval-settings summary { cursor: pointer; color: var(--console-accent); padding: 1px 0; }
-.interval-settings form { display: flex; align-items: center; gap: 7px; margin-top: 10px; }
+.interval-settings form { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 10px; }
 .interval-settings input { width: 64px; margin: 0; padding: 4px 6px; }
 .status-error,.action-notice { margin: 0 24px 16px; font-size: 13px; overflow-wrap: anywhere; }.status-error { color: #a32d2d; }.action-notice { color: #35634d; }
-@media (max-width: 1000px) { .monitor-grid { grid-template-columns: 1fr; gap: 16px; }.monitor-cell { padding: 0; border-left: 0; }.monitor-cell + .monitor-cell { border-top: 1px solid var(--console-border); padding-top: 16px; }.monitor-foot { flex-wrap: wrap; } }
-@media (max-width: 600px) { .monitor-head { align-items: start; flex-direction: column; }.monitor-grid,.monitor-head,.monitor-foot { padding-inline: 16px; } }
+@container (max-width: 575px) {
+  .monitor-grid { grid-template-columns: 1fr; gap: 12px; }
+  .monitor-cell { display: grid; grid-template-columns: minmax(80px, auto) 1fr; align-items: baseline; gap: 4px 8px; padding: 0; border-left: 0; }
+  .monitor-cell + .monitor-cell { border-top: 1px solid var(--console-border); padding-top: 12px; }
+  .cell-label { margin: 0; }
+  .monitor-cell p, .monitor-cell > a { grid-column: 1 / -1; margin-top: 0; }
+  .monitor-foot { flex-wrap: wrap; gap: 8px; }
+  .monitor-grid, .monitor-head, .monitor-foot { padding-inline: 16px; }
+}
 </style>

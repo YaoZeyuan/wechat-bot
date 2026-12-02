@@ -4,22 +4,39 @@ import base64
 import binascii
 import hashlib
 import heapq
+import os
 import re
 import xml.etree.ElementTree as ET
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import datetime
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from itertools import islice
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .business_logs import BEIJING, execute_business_sql, iter_sql_rows
+from .business_logs import BEIJING, DEFAULT_SQL_LOG_BATCH_SIZE, execute_business_sql, iter_sql_rows
 from .ciphertalk import SourceError
 from .database_keys import DatabaseKeys
-from .wechat_media_urls import wechat_avatar_url, wechat_cover_url, wechat_music_cover_url
+from .message_connection_pool import MessageConnectionPool
+from .wechat_media_urls import COVER_HOSTS, wechat_avatar_url, wechat_cover_url, wechat_image_url, wechat_music_cover_url
 
 
 MAX_XML_SIZE = 1024 * 1024
+EXPORT_SQL_LOG_BATCH_SIZE = 2000
+EXPORT_MESSAGE_BATCH_SIZE = 10_000
+_message_connections = MessageConnectionPool()
+history_step_timer = ContextVar("history_step_timer", default=nullcontext)
+
+
+def start_message_connection_pool():
+    _message_connections.start()
+
+
+def close_message_connection_pool():
+    _message_connections.close()
+
+
 CONTACT_SERVICE_IDS = (
     "brandsessionholder", "filehelper", "floatbottle", "fmessage", "helper_entry", "medianote",
     "newsapp", "notification_messages", "qmessage", "qqmail", "weixin", "weixinreminder",
@@ -314,6 +331,16 @@ class SqlCipherReader:
         self.database_keys = database_keys
         self.account = account
 
+    @cached_property
+    def owner_username(self):
+        # A Windows account folder can use the public WeChat ID plus a suffix.
+        # Name2Id stores the contact username, which may differ from both.
+        from .account_profile import custom_folder_alias, _owner_contact
+
+        if custom_folder_alias(self.account) is None:
+            return self.account
+        return _owner_contact(self).get("username") or self.account
+
     @lru_cache(maxsize=64)
     def derive_key(self, salt: bytes) -> str:
         return hashlib.pbkdf2_hmac("sha512", self.key, salt, 256000, 32).hex()
@@ -328,18 +355,35 @@ class SqlCipherReader:
             path = path.resolve()
             if not path.is_relative_to(self.root):
                 raise SourceError("数据库文件不属于当前账号目录")
+            shard = path.parent == self.root / "message" and re.fullmatch(r"message_[0-9]+\.db", path.name)
             with path.open("rb") as stream:
                 salt = stream.read(16)
-            if self.database_keys is None:
-                key = self.derive_key(salt)
+                identity = os.fstat(stream.fileno()) if shard else None
+            stored_key = self.database_keys.key_for(path.relative_to(self.root), salt) if self.database_keys is not None else None
+
+            def connect(pooled):
+                key = stored_key if stored_key is not None else self.derive_key(salt)
+                db = dbapi2.connect(path.as_uri() + "?mode=ro", uri=True, check_same_thread=not pooled)
+                try:
+                    db.row_factory = dbapi2.Row
+                    db.execute("PRAGMA cipher_log_level=NONE")
+                    db.execute(f"""PRAGMA key = "x'{key}'" """)
+                    db.execute("PRAGMA cipher_compatibility=4")
+                    db.execute("PRAGMA query_only=ON")
+                except BaseException:
+                    db.close()
+                    raise
+                return db
+
+            if identity is not None and identity.st_ino:
+                credential = stored_key.encode("ascii") if stored_key is not None else self.key
+                version = (self.account, identity.st_dev, identity.st_ino, salt, hashlib.sha256(credential).digest())
+                manager = _message_connections.open(path, version, connect)
             else:
-                key = self.database_keys.key_for(path.relative_to(self.root), salt)
-            with closing(dbapi2.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                db.row_factory = dbapi2.Row
-                db.execute("PRAGMA cipher_log_level=NONE")
-                db.execute(f"""PRAGMA key = "x'{key}'" """)
-                db.execute("PRAGMA cipher_compatibility=4")
-                db.execute("PRAGMA query_only=ON")
+                manager = closing(connect(False))
+            with manager as db:
+                if identity is not None and identity.st_ino and not os.path.samestat(identity, path.stat()):
+                    raise SourceError("数据库文件在打开时已替换，请重新读取")
                 yield db
         except (OSError, dbapi2.Error):
             raise SourceError(f"无法只读查询 {path.name}，请检查路径、密钥和数据库版本") from None
@@ -415,12 +459,13 @@ class SqlCipherReader:
             return {}
         return names
 
-    def contact_profiles(self, ids=None, *, group_id=None):
+    def contact_profiles(self, ids=None, *, group_id=None, group_names=None):
         """Return known contact fields and preserve an explicit list of historical sender IDs."""
         ids = sorted(set(ids)) if ids is not None else None
-        group_names = self.group_nicknames(group_id) if group_id and ids != [] else {}
         if ids == []:
             return
+        if group_names is None:
+            group_names = self.group_nicknames(group_id) if group_id else {}
         with self.open(self.root / "contact" / "contact.db") as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(contact)")}
             fields = [name if name in columns else f"NULL AS {name}" for name in (
@@ -571,14 +616,16 @@ class SqlCipherReader:
 
     def history(self, session_id: str, *, offset: int = 0, limit: int = 50,
                 time_range=None, member_id=None, before=None, include_position=False):
-        with closing(self.iter_messages(
+        measure = history_step_timer.get()
+        with measure("shard_query_decode"), closing(self.iter_messages(
             session_id, limit=offset + limit + 1, time_range=time_range,
             member_id=member_id, before=before, include_position=include_position,
         )) as rows:
             items = list(islice(rows, offset, offset + limit + 1))
         has_more = len(items) > limit
         items = items[:limit]
-        self.populate_sender_names(items, group_id=session_id if session_id.endswith("@chatroom") else None)
+        with measure("sender_profiles"):
+            self.populate_sender_names(items, group_id=session_id if session_id.endswith("@chatroom") else None)
         return {"items": items, "has_more": has_more}
 
     def populate_sender_names(self, items, *, include_remarks=True, group_id=None):
@@ -587,6 +634,10 @@ class SqlCipherReader:
             profiles = {profile["id"]: profile for profile in self.contact_profiles(ids, group_id=group_id)}
         except SourceError:
             profiles = {}
+        self._apply_sender_names(items, profiles, include_remarks=include_remarks)
+
+    @staticmethod
+    def _apply_sender_names(items, profiles, *, include_remarks):
         for item in items:
             sender = item["sender"]
             profile = profiles.get(sender["username"], {})
@@ -607,19 +658,33 @@ class SqlCipherReader:
         return items
 
     def iter_messages_in_range(self, session_id: str, *, start_seconds=None, end_seconds=None, batch_size=250,
-                               on_total=None):
+                               on_total=None, open_database=None):
         """Stream oldest first and optionally report the total from the same read snapshots."""
         if batch_size < 1:
             raise ValueError("batch_size must be positive")
         group_id = session_id if session_id.endswith("@chatroom") else None
+        profiles = {}
+        group_names = None
         # Sender enrichment needs decoded messages, which are larger than the SQLite rows.
-        sender_batch_size = min(batch_size, 1000)
+        sender_batch_size = min(batch_size, EXPORT_MESSAGE_BATCH_SIZE)
         with closing(self.iter_messages(
             session_id, time_range=(start_seconds, end_seconds), oldest_first=True,
-            read_batch_size=batch_size, on_total=on_total,
+            read_batch_size=batch_size, on_total=on_total, log_batch_size=EXPORT_SQL_LOG_BATCH_SIZE,
+            open_database=open_database,
         )) as rows:
             while batch := list(islice(rows, sender_batch_size)):
-                self.populate_sender_names(batch, group_id=group_id)
+                missing = {name for item in batch if (name := item["sender"]["username"]) and name not in profiles}
+                if missing:
+                    try:
+                        if group_names is None:
+                            group_names = self.group_nicknames(group_id) if group_id else {}
+                        # contact_profiles also yields a fallback profile for an unknown historical sender.
+                        found = self.contact_profiles(missing, group_names=group_names)
+                        profiles.update({profile["id"]: profile for profile in found})
+                    except SourceError:
+                        # Keep cached profiles; unresolved senders can be retried in a later batch.
+                        pass
+                self._apply_sender_names(batch, profiles, include_remarks=True)
                 yield from batch
 
     def messages(self, session_id: str, *, offset=0, limit=1, **filters):
@@ -627,14 +692,15 @@ class SqlCipherReader:
             return {"items": list(islice(rows, offset, offset + limit))}
 
     def iter_messages(self, session_id: str, *, limit=-1, time_range=None, member_id=None,
-                      before=None, oldest_first=False, include_position=False, read_batch_size=None, on_total=None):
+                      before=None, oldest_first=False, include_position=False, read_batch_size=None, on_total=None,
+                      log_batch_size=DEFAULT_SQL_LOG_BATCH_SIZE, open_database=None):
         table = "Msg_" + hashlib.md5(session_id.encode(), usedforsecurity=False).hexdigest()
         shards = sorted((self.root / "message").glob("message_*.db"))
         shards = [path for path in shards if re.fullmatch(r"message_\d+\.db", path.name)]
         if not shards:
             raise SourceError("未找到微信消息分库")
         def tagged_rows(cursor, shard, batch_size):
-            rows = cursor if batch_size is None else iter_sql_rows(cursor, batch_size)
+            rows = cursor if batch_size is None else iter_sql_rows(cursor, batch_size, log_batch_size=log_batch_size)
             for row in rows:
                 yield row, shard
 
@@ -652,10 +718,12 @@ class SqlCipherReader:
                 if end is not None:
                     clauses.append("m.create_time < ?")
                     parameters.append(end)
+            open_shard = open_database or self.open
             for path in shards:
-                db = stack.enter_context(self.open(path))
-                if oldest_first or on_total is not None:
+                db = stack.enter_context(open_shard(path))
+                if (oldest_first or on_total is not None) and not db.in_transaction:
                     db.execute("BEGIN")
+                    stack.callback(db.rollback)
                 if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
                     continue
                 columns = {column[1] for column in db.execute(f'PRAGMA table_info("{table}")')}
@@ -794,7 +862,7 @@ class SqlCipherReader:
         message = {
             "messageId": f'{shard}:{row["local_id"]}',
             "timestampMs": row["create_time"] * 1000,
-            "direction": "out" if sender == self.account else "in",
+            "direction": "out" if sender and sender == self.owner_username else "in",
             "kind": kind,
             "type_code": raw_type,
             "sender": {"username": sender},
@@ -1131,12 +1199,17 @@ class SqlCipherReader:
             if kind == "50":
                 nickname = summary_fields(app.findtext("findernamecard/nickname"))
                 account = summary_fields(app.findtext("findernamecard/username"))
-                subtitle = (summary_fields(app.findtext("findernamecard/desc"))
-                            or summary_fields(app.findtext("findernamecard/signature")) or account)
-                name = nickname or summary_fields(app.findtext("title")) or account
+                subtitle = (summary_fields(app.findtext("findernamecard/auth_job"))
+                            or summary_fields(app.findtext("findernamecard/desc"))
+                            or summary_fields(app.findtext("findernamecard/signature")))
+                name = nickname or summary_fields(app.findtext("title"))
+                if name == account or name.lower().endswith("@finder"):
+                    name = ""
                 avatar_url = (wechat_avatar_url(app.findtext("findernamecard/avatar"))
                               or wechat_avatar_url(app.findtext("findernamecard/headUrl")))
                 profile_card = profile_card_fields(name, subtitle, avatar_url)
+                if (app.findtext("findernamecard/auth_icon") or "").strip() == "1":
+                    profile_card["verified"] = True
                 title = " · ".join(filter(None, (name, profile_card.get("subtitle"))))
                 return {"kind": "contact_card", "label": label, "title": title, "profile_card": profile_card}
             if kind == "53":
@@ -1161,14 +1234,28 @@ class SqlCipherReader:
             if not SqlCipherReader.is_web_url(url):
                 return {"label": label, "title": title}
             cover = (app.findtext(".//coverpicimageurl") or "").strip()
+            if not SqlCipherReader.is_web_url(cover):
+                cover = next((valid for tag in ("thumburl", "appattach/thumburl", "appattach/cdnthumburl", "cdnthumburl")
+                              if (valid := wechat_image_url(app.findtext(tag), COVER_HOSTS + ("xhscdn.com",)))), "")
+            source = (app.findtext("sourcedisplayname") or app.findtext("appname")
+                      or root.findtext("appinfo/appname") or "").strip()
+            thumbnail_digest = (app.findtext("appattach/cdnthumbmd5") or app.findtext("cdnthumbmd5") or "").strip()
             return {
                 "url": url, "title": title,
                 "description": (app.findtext("des") or "").strip()[:600],
-                "source": (app.findtext("sourcedisplayname") or "").strip()[:120],
-                "cover": cover if SqlCipherReader.is_web_url(cover) else "",
+                "source": SqlCipherReader.web_share_source(url, source)[:120],
+                "cover": cover,
+                "has_local_thumbnail": bool(re.fullmatch(r"[a-fA-F0-9]{32}", thumbnail_digest)),
             }
         except (ET.ParseError, ValueError):
             return None
+
+    @staticmethod
+    def web_share_source(url: str, source: str) -> str:
+        hostname = urlsplit(url).hostname or ""
+        if any(hostname == domain or hostname.endswith("." + domain) for domain in ("xiaohongshu.com", "xhslink.com")):
+            return "小红书"
+        return source or hostname
 
     @staticmethod
     def is_web_url(url: str) -> bool:

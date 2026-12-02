@@ -85,6 +85,21 @@ class MessageSummaryTests(unittest.TestCase):
         message = self.check_summary(49, invalid, ("other", "视频", "测试片段"))
         self.assertEqual(message["video_card"], {})
 
+    def test_web_share_resolves_app_source_and_optional_thumbnail(self):
+        raw = """<msg><appmsg><type>5</type><title>分享笔记</title><des>摘要</des>
+            <url>https://www.xiaohongshu.com/discovery/item/example</url>
+            <thumburl>https://sns-webpic.xhscdn.com/fixture</thumburl>
+            <appattach><cdnthumbmd5>0123456789abcdef0123456789abcdef</cdnthumbmd5></appattach>
+            </appmsg></msg>"""
+        link = self.project(49, raw)["link"]
+        self.assertEqual((link["source"], link["cover"], link["has_local_thumbnail"]),
+                         ("小红书", "https://sns-webpic.xhscdn.com/fixture", True))
+        other = raw.replace("xiaohongshu.com", "xiaohongshu.com.example.test").replace(
+            "sns-webpic.xhscdn.com", "sns-webpic.xhscdn.com.example.test",
+        ).replace("</msg>", "<appinfo><appname>示例应用</appname></appinfo></msg>")
+        link = self.project(49, other)["link"]
+        self.assertEqual((link["source"], link["cover"]), ("示例应用", ""))
+
     def test_unknown_message_label_exposes_readable_type_without_raw_content(self):
         xml = '<msg><appmsg><type>9876</type><title>原始内容</title></appmsg></msg>'
         for code, content, expected_id in (
@@ -197,7 +212,7 @@ class MessageSummaryTests(unittest.TestCase):
 
     def test_finder_profile_uses_optional_description_and_avatar(self):
         raw = """<appmsg><type>50</type><findernamecard><nickname>项目演示号</nickname>
-            <username>fixture-finder</username><desc>演示内容介绍</desc>
+            <username>fixture@finder</username><desc>演示内容介绍</desc>
             <avatar>https://wx.qlogo.cn/avatar</avatar></findernamecard></appmsg>"""
         message = self.check_summary((50 << 32) | 49, raw,
                                      ("contact_card", "视频号名片", "项目演示号 · 演示内容介绍"))
@@ -205,7 +220,24 @@ class MessageSummaryTests(unittest.TestCase):
             "name": "项目演示号", "subtitle": "演示内容介绍", "avatar_url": "https://wx.qlogo.cn/avatar",
         })
         fallback = self.project(49, raw.replace("<desc>演示内容介绍</desc>", "").replace("wx.qlogo.cn", "invalid.test"))
-        self.assertEqual(fallback["profile_card"], {"name": "项目演示号", "subtitle": "fixture-finder"})
+        self.assertEqual(fallback["profile_card"], {"name": "项目演示号"})
+        without_name = raw.replace("<nickname>项目演示号</nickname>", "")
+        without_name = without_name.replace("<type>50</type>", "<type>50</type><title>fixture@finder</title>")
+        self.assertEqual(self.project(49, without_name)["profile_card"]["name"], "")
+
+    def test_finder_profile_extracts_native_certification_and_public_job(self):
+        raw = """<msg><appmsg><title>项目演示号</title><type>50</type><findernamecard>
+            <username>fixture@finder</username><nickname>项目演示号</nickname>
+            <auth_job><![CDATA[视频创作者]]></auth_job><auth_icon>1</auth_icon>
+            <auth_icon_url>https://example.invalid/remote-icon</auth_icon_url>
+            <avatar>https://wx.qlogo.cn/avatar</avatar></findernamecard></appmsg></msg>"""
+        message = self.check_summary((50 << 32) | 49, raw,
+                                     ("contact_card", "视频号名片", "项目演示号 · 视频创作者"))
+        self.assertEqual(message["profile_card"], {
+            "name": "项目演示号", "subtitle": "视频创作者", "avatar_url": "https://wx.qlogo.cn/avatar", "verified": True,
+        })
+        self.assertNotIn("@finder", str(message))
+        self.assertNotIn("verified", self.project(49, raw.replace("<auth_icon>1", "<auth_icon>0"))["profile_card"])
 
     def test_call_only_uses_explicit_video_type_and_readable_text(self):
         self.check_summary(50, '<voipmsg><room_type>0</room_type><msg><![CDATA[通话时长 00:12]]></msg></voipmsg>',

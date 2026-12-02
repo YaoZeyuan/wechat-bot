@@ -57,10 +57,10 @@ test('second timeout deep link wins over a late first response and copies only i
   assert.equal(vm.copyStatus.value, 'copied')
   const text = clipboard()
   for (const fragment of ['D:/test-clone', 'http://127.0.0.1:18133/runtime-logs?event_id=second',
-    'http://127.0.0.1:18133/api/runtime-logs/second', 'second-model', 'second-job', 'TimeoutError', '2026-12-01T01:02:03Z']) {
+    'http://127.0.0.1:18133/api/runtime-logs/second', 'second-job', 'TimeoutError', '2026-12-01T01:02:03Z']) {
     assert.ok(text.includes(fragment), fragment)
   }
-  assert.doesNotMatch(text, /first|fixture-private/)
+  assert.doesNotMatch(text, /first|fixture-private|second-model|规则投递编号/)
 })
 
 test('expired direct link keeps its error even when the newest list shows an identical failure', async t => {
@@ -83,21 +83,25 @@ test('filters round trip through URL and pagination only appends matching pages'
   } })
   await tick()
   vm.form.value.module = 'ai_chat'
+  vm.form.value.trace_id = 'a'.repeat(32)
   vm.form.value.failures = true
   vm.form.value.start = '2026-12-01T01:02:00'
   vm.applyFilters()
   await tick()
   assert.equal(route.query.failed_only, 'true')
+  assert.equal(route.query.trace_id, 'a'.repeat(32))
   assert.equal(requests.at(-1).get('start'), new Date('2026-12-01T01:02:00').toISOString())
   await vm.loadList(true)
   assert.equal(requests.at(-1).get('module'), 'ai_chat')
   assert.equal(requests.at(-1).get('cursor'), 'page2')
+  assert.equal(requests.at(-1).get('trace_id'), 'a'.repeat(32))
   assert.deepEqual(vm.events.value.map(e => e.id), ['newest', 'older'])
 })
 
-test('business failure prompt opens the selected payload and only its run', async t => {
+test('business failure prompt opens the selected payload and only its trace', async t => {
   const first = { ...sample('b-first'), run_id: 'first-run', payload_bytes: 32 }
-  const second = { ...sample('b-second'), run_id: 'second-run', payload_bytes: 38 }
+  const second = { ...sample('b-second'), run_id: 'second-run', operation_id: 'private-operation',
+    trace_id: 'b'.repeat(32), payload_bytes: 38, step: 'message_query', step_during_ms: 12, total_during_ms: 35 }
   const { vm, route, clipboard } = mount(t, {
     runtimeLogs: async () => ({ items: [second, first], next_cursor: null }),
     runtimeLog: async id => ({ repository_path: 'D:/fixture', event: id === first.id ? first : second, related: [] }),
@@ -106,7 +110,14 @@ test('business failure prompt opens the selected payload and only its run', asyn
   await tick()
   await vm.copyPrompt()
   assert.match(clipboard(), /\/runtime-logs\/b-second\/payload/)
-  assert.match(clipboard(), /\/runtime-logs\/runs\/second-run/)
+  assert.ok(clipboard().includes('/runtime-logs?trace_id=' + 'b'.repeat(32)))
+  assert.match(clipboard(), /步骤 message_query.*单步 12 ms.*累计 35 ms/)
   assert.match(clipboard(), /next_offset/)
-  assert.doesNotMatch(clipboard(), /first|fixture-private/)
+  assert.doesNotMatch(clipboard(), /first|fixture-private|second-run|private-operation|b-second-model/)
+})
+
+test('visible references expose only trace and job with an old HTTP ID fallback', () => {
+  const refs = diagnostics.eventReferences({ ...sample('legacy'), http_request_id: 'c'.repeat(32),
+    run_id: 'hidden-run', operation_id: 'hidden-operation' })
+  assert.deepEqual(refs, [{ label: 'trace_id', value: 'c'.repeat(32) }, { label: 'job_id', value: 'legacy-job' }])
 })

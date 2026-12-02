@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 from sqlcipher3 import dbapi2
 
-from server.account_profile import MAX_AVATAR_BYTES, read_contact_profile
+from server.account_profile import MAX_AVATAR_BYTES, _owner_contact, read_contact_profile
 from server.sqlcipher_reader import SqlCipherReader
 
 
@@ -38,10 +39,17 @@ class AccountProfileTests(unittest.TestCase):
         self.keys[relative] = {"enc_key": key.hex(), "salt": salt.hex()}
         return relative
 
-    def profile(self, account=None):
+    def reader(self, account=None):
         self.manifest.write_text(json.dumps(self.keys), encoding="utf-8")
-        reader = SqlCipherReader.from_key_manifest(self.storage, account or self.owner, self.manifest)
-        return read_contact_profile(reader)
+        return SqlCipherReader.from_key_manifest(self.storage, account or self.owner, self.manifest)
+
+    def profile(self, account=None):
+        return read_contact_profile(self.reader(account))
+
+    def direction(self, reader, sender):
+        row = {"local_id": 1, "create_time": 1, "local_type": 1, "message_content": "",
+               "message_source": None, "user_name": sender}
+        return reader.message(row, "message_0")["direction"]
 
     def use_custom_account_folder(self):
         self.owner = "Happy_Alice_a0F8"
@@ -95,6 +103,9 @@ class AccountProfileTests(unittest.TestCase):
         self.assertEqual(self.profile(), {"wechat_id": "Happy_Alice", "nickname": "本人", "avatar_url": "data:image/png;base64," +
                                           base64.b64encode(self.png).decode("ascii")})
         self.assertEqual(self.profile("Happy_Alice_bfff"), {})
+        reader = self.reader()
+        self.assertEqual(self.direction(reader, "wxid_self"), "out")
+        self.assertEqual(self.direction(reader, "wxid_other"), "in")
 
     def test_custom_folder_prefers_exact_full_username(self):
         self.use_custom_account_folder()
@@ -115,3 +126,26 @@ class AccountProfileTests(unittest.TestCase):
         ])
         self.database("head_image", "username TEXT, image_buffer BLOB", [("Happy_Alice", self.png)])
         self.assertEqual(self.profile(), {})
+        reader = self.reader()
+        self.assertEqual(self.direction(reader, "Happy_Alice"), "in")
+        self.assertEqual(self.direction(reader, "wxid_two"), "in")
+
+    def test_message_direction_uses_resolved_username_and_caches_the_lookup_per_reader(self):
+        self.use_custom_account_folder()
+        self.database("contact", "username TEXT, alias TEXT, nick_name TEXT", [
+            ("account-without-wxid-prefix", "Happy_Alice", "同名"),
+            ("wxid_friend", "another-alias", "同名"),
+        ])
+        reader = self.reader()
+        with patch("server.account_profile._owner_contact", wraps=_owner_contact) as lookup:
+            self.assertEqual(self.direction(reader, "account-without-wxid-prefix"), "out")
+            self.assertEqual(self.direction(reader, "wxid_friend"), "in")
+            self.assertEqual(self.direction(reader, "Happy_Alice"), "in")
+            self.assertEqual(self.direction(reader, None), "in")
+            lookup.assert_called_once_with(reader)
+
+    def test_wxid_directory_does_not_need_an_additional_contact_lookup_for_direction(self):
+        reader = SqlCipherReader(self.storage, "0" * 64, self.owner)
+        with patch("server.account_profile._owner_contact", side_effect=AssertionError("unexpected contact query")):
+            self.assertEqual(self.direction(reader, self.owner), "out")
+            self.assertEqual(self.direction(reader, "wxid_other"), "in")

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { ExportRequestError, isChatExportPending, listChatExports, type ChatExport } from './workspaceExports'
 
-const props = defineProps<{ accountRef: string }>()
-const visible = ref(false)
+const props = defineProps<{ accountRef: string; jobId?: string }>()
+defineEmits<{ close: [] }>()
+const jobList = ref<HTMLUListElement>()
+let located = false
 const jobs = ref<ChatExport[]>()
 const loading = ref(false)
 const error = ref('')
+const requestId = ref<string>()
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
 })
@@ -28,6 +32,13 @@ async function load(scope: AbortController) {
     if (scope.signal.aborted) return
     jobs.value = result
     error.value = ''
+    requestId.value = undefined
+    if (props.jobId && !located) {
+      await nextTick()
+      if (scope.signal.aborted) return
+      const target = Array.from(jobList.value?.children ?? []).find(row => (row as HTMLElement).dataset.job === props.jobId)
+      if (target instanceof HTMLElement) { target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest' }); located = true }
+    }
     if (result.some(isChatExportPending)) poll = setTimeout(() => void load(scope), 800)
   } catch (cause) {
     if (scope.signal.aborted) return
@@ -36,6 +47,7 @@ async function load(scope: AbortController) {
       jobs.value = undefined
     }
     error.value = detail
+    requestId.value = cause instanceof ExportRequestError ? cause.requestId : undefined
     if (jobs.value?.some(isChatExportPending)) poll = setTimeout(() => void load(scope), 1600)
   } finally {
     if (!scope.signal.aborted) loading.value = false
@@ -50,34 +62,32 @@ function refresh() {
   void load(scope)
 }
 
-function open() {
-  jobs.value = undefined
-  visible.value = true
+function updateJob(updated: ChatExport) {
+  jobs.value = jobs.value?.map(job => job.id === updated.id ? { ...job, ...updated } : job)
+  // Start a fresh list read so a poll sent before cancellation cannot restore the old status.
   refresh()
 }
 
-function close() {
-  cancelRefresh()
-  visible.value = false
-}
+onMounted(refresh)
 </script>
 
 <template>
-  <a-button size="small" @click="open">导出任务</a-button>
-  <a-modal :visible="visible" title="导出任务" :footer="false" :mask-closable="false" :width="'min(640px, 94vw)'" @cancel="close">
+  <a-modal :visible="true" title="导出任务" :footer="false" :mask-closable="false" :width="'min(640px, 94vw)'" @cancel="$emit('close')">
     <div class="task-toolbar">
       <span>当前账号的聊天记录导出</span>
       <a-button size="small" :loading="loading" @click="refresh">刷新列表</a-button>
     </div>
-    <a-alert v-if="error" type="error">{{ error }}</a-alert>
-    <ul v-if="jobs?.length" class="task-list" aria-label="聊天记录导出任务">
-      <li v-for="job in jobs" :key="job.id" class="task-item">
+    <a-alert v-if="error" type="error">{{ error }}
+      <TroubleshootingLink area="history-export" :detail="error" :request-id="requestId" />
+    </a-alert>
+    <ul v-if="jobs?.length" ref="jobList" class="task-list" aria-label="聊天记录导出任务">
+      <li v-for="job in jobs" :key="job.id" class="task-item" :class="{ located: job.id === jobId }" :data-job="job.id" tabindex="-1">
         <div class="task-title">
           <strong>{{ job.session_name || job.session_id }}</strong>
-          <span>{{ job.format === 'txt' ? 'TXT' : '离线 HTML' }}</span>
+          <span>{{ job.format === 'txt' ? 'TXT' : '离线 HTML · ZIP' }}</span>
         </div>
         <p class="task-meta">{{ job.scope }} · <time :datetime="job.created_at">{{ dateFormat.format(new Date(job.created_at)) }}</time></p>
-        <WorkspaceExportStatus :job="job" :account-ref="accountRef" />
+        <WorkspaceExportStatus :job="job" :account-ref="accountRef" @updated="updateJob" />
       </li>
     </ul>
     <p v-else-if="!error" class="task-empty" role="status">{{ loading ? '正在读取导出任务' : '暂无导出任务' }}</p>
@@ -90,6 +100,7 @@ function close() {
 .task-list { display: grid; gap: 10px; margin: 12px 0 0; padding: 0; max-height: 58vh; overflow: auto; list-style: none; }
 .task-item { display: grid; gap: 8px; min-width: 0; padding: 12px; border: 1px solid var(--color-border-2); border-radius: 8px; }
 .task-title strong, .task-meta { overflow-wrap: anywhere; }
+.task-item.located { border-color:var(--console-accent); background:var(--console-tint); }
 .task-title span { flex-shrink: 0; color: var(--color-text-2); }
 .task-meta { margin: 0; color: var(--color-text-3); font-size: 12px; }
 .task-empty { margin: 20px 0; color: var(--color-text-3); text-align: center; }

@@ -21,6 +21,13 @@ def avatar_data_url(data: bytes) -> str:
     return f"data:{media_type};base64,{base64.b64encode(data).decode('ascii')}"
 
 
+def custom_folder_alias(folder: str) -> str | None:
+    if folder.startswith("wxid_"):
+        return None
+    match = re.fullmatch(r"(.+)_[0-9a-fA-F]{4}", folder)
+    return match.group(1) if match else None
+
+
 def _owner_contact(source: SqlCipherReader) -> dict:
     try:
         with source.open(source.root / "contact" / "contact.db") as db:
@@ -36,16 +43,15 @@ def _owner_contact(source: SqlCipherReader) -> dict:
 
             # Windows may name the account directory <custom WeChat ID>_<four hex digits>.
             folder = source.root.parent.name
-            if (source.root.name.casefold() != "db_storage" or folder != source.account
-                    or folder.startswith("wxid_")):
+            if source.root.name.casefold() != "db_storage" or folder != source.account:
                 return {}
-            match = re.fullmatch(r"(.+)_[0-9a-fA-F]{4}", folder)
-            if not match:
+            alias = custom_folder_alias(folder)
+            if alias is None:
                 return {}
-            params = [match.group(1)]
+            params = [alias]
             if "alias" in columns:
                 select += " OR alias COLLATE BINARY = ?"
-                params.append(match.group(1))
+                params.append(alias)
             rows = db.execute(select + " LIMIT 2", params).fetchall()
             if len(rows) == 1 and rows[0]["username"]:
                 return dict(rows[0])

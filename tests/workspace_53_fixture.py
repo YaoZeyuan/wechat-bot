@@ -156,6 +156,7 @@ def create_app(*, serve_frontend=True):
             try:
                 yield
             finally:
+                business_logs.shutdown_business_logging(timeout=None)
                 fixture_directory.cleanup()
 
     app = FastAPI(title="任务 5.3 合成群聊验收", lifespan=lifespan)

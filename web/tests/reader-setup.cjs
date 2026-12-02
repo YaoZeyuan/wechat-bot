@@ -19,7 +19,9 @@ function transpile(source) {
   return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
 }
 const loadContext = new Function('require', 'exports', transpile(fs.readFileSync(path.join(directory, 'readerContext.ts'), 'utf8')))
-const expose = '\nreturn { discoverAccounts, chooseAccount, stopAndSwitch, checkAccount, readRecent, recentMessageAuthor, activeAccount, busy, checked, canBrowse, messages, previewChecked, previewError, readinessError, accountError, switchTarget, switchError };'
+const messageTypes = {}
+new Function('exports', transpile(fs.readFileSync(path.join(directory, 'messageTypes.ts'), 'utf8')))(messageTypes)
+const expose = '\nreturn { discoverAccounts, chooseAccount, stopAndSwitch, checkAccount, readRecent, recentMessageAuthor, activeAccount, busy, checked, canBrowse, messages, previewRows, previewChecked, previewError, readinessError, accountError, switchTarget, switchError };'
 const loadSetup = new Function('require', 'exports', 'defineProps', 'window', transpile(component.descriptor.scriptSetup.content) + expose)
 const accountA = { account: 'fixture-a', database_path: 'fixture/account-a', nickname: 'Fixture A', keys_available: true, current_login: true }
 const accountB = { account: 'fixture-b', database_path: 'fixture/account-b', nickname: 'Fixture B', keys_available: true, current_login: false }
@@ -80,6 +82,7 @@ function harness(options = {}) {
     if (['vue-router', './MessageImage.vue', './MessageEmoji.vue', './MessageRedPacket.vue', './MessageChannelPost.vue', './MessageDetailCard.vue', './MessageActivityCard.vue', './MessageProfileCard.vue', './MessageSummaryText.vue', './ConsoleIcon.vue', './TroubleshootingLink.vue'].includes(name)) return {}
     if (name === './api') return { api, requestIdOf: cause => cause?.requestId }
     if (name === './readerContext') return ctx
+    if (name === './messageTypes') return messageTypes
     if (name === './historyWorkspaceState') return { clearHistoryWorkspace: () => { calls.clears++ } }
     throw new Error('Unexpected setup dependency: ' + name)
   }, {}, () => ({ standalone: !!options.standalone }), {
@@ -99,6 +102,21 @@ test('recent message preview distinguishes system notices from missing ordinary 
   assert.equal(app.vm.recentMessageAuthor({ sender: 'member', message_label: '系统消息', kind: 'emoji' }), 'member')
   assert.equal(app.vm.recentMessageAuthor({ sender: 'member', message_label: '系统消息', type_code: 47 }), 'member')
   assert.equal(app.vm.recentMessageAuthor({ sender: 'member', is_system_notice: true }), '系统消息')
+})
+
+test('the recent preview resolves ID-only senders in either reader entry without guessing nicknames', t => {
+  for (const standalone of [true, false]) {
+    const app = harness({ standalone })
+    t.after(() => app.close())
+    app.vm.activeAccount.value = { ...accountA, wechat_id: 'fixture-alias', nickname: '同名用户' }
+    app.vm.messages.value = [
+      { sender: accountA.account, kind: 'image' }, { sender: 'fixture-alias', kind: 'emoji' },
+      { sender: '同名用户', kind: 'text' }, { sender: 'other', direction: 'out' },
+      { sender: accountA.account, is_system_notice: true },
+    ]
+    assert.deepEqual(app.vm.previewRows.value.map(row => row.direction), ['out', 'out', 'in', 'out', 'out'])
+    assert.deepEqual(app.vm.previewRows.value.map(app.vm.recentMessageAuthor), ['我', '我', '同名用户', '我', '系统消息'])
+  }
 })
 
 test('opening a cached account uses cheap GET and checks only the current account', async t => {

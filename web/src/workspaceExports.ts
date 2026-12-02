@@ -9,8 +9,11 @@ export interface ChatExport {
   session_name: string
   scope: string
   created_at: string
+  request_id?: string
+  run_id?: string
   format: ExportFormat
-  status: 'queued' | 'running' | 'completed' | 'failed'
+  status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
+  can_cancel?: boolean
   count: number
   total_count: number | null
   missing_media: number
@@ -19,15 +22,21 @@ export interface ChatExport {
 }
 
 export function isChatExportPending(job: ChatExport) {
-  return job.status === 'queued' || job.status === 'running'
+  return job.status === 'queued' || job.status === 'running' || job.status === 'cancelling'
+}
+
+export function canCancelChatExport(job: ChatExport) {
+  return job.can_cancel === true && (job.status === 'queued' || job.status === 'running')
 }
 
 export class ExportRequestError extends Error {
   readonly status: number
+  readonly requestId?: string
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, requestId?: string) {
     super(message)
     this.status = status
+    this.requestId = requestId
   }
 }
 
@@ -36,7 +45,7 @@ async function exportResponse(path: string, options?: RequestInit) {
   if (!response.ok) {
     const failure = await response.json().catch(() => null)
     const detail = typeof failure?.detail === 'string' ? failure.detail : '导出失败（HTTP ' + response.status + '）'
-    throw new ExportRequestError(detail, response.status)
+    throw new ExportRequestError(detail, response.status, response.headers.get('X-Request-ID') || undefined)
   }
   return response
 }
@@ -48,7 +57,8 @@ export async function startChatExport(
   const response = await exportResponse('chat', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal,
   })
-  return response.json()
+  const job: ChatExport = await response.json()
+  return { ...job, request_id: job.request_id || response.headers.get('X-Request-ID') || undefined }
 }
 
 export async function getChatExport(id: string, account: string, signal: AbortSignal): Promise<ChatExport> {
@@ -56,14 +66,20 @@ export async function getChatExport(id: string, account: string, signal: AbortSi
   return (await exportResponse('chat/' + encodeURIComponent(id) + '?' + query, { signal })).json()
 }
 
+export async function cancelChatExport(id: string, account: string): Promise<ChatExport> {
+  const query = new URLSearchParams({ account_ref: account })
+  return (await exportResponse('chat/' + encodeURIComponent(id) + '/cancel?' + query, { method: 'POST' })).json()
+}
+
 export async function listChatExports(account: string, signal: AbortSignal): Promise<ChatExport[]> {
   const query = new URLSearchParams({ account_ref: account })
   return (await exportResponse('chat?' + query, { signal })).json()
 }
 
-export function chatDownloadUrl(id: string, account: string) {
+export function chatDownloadUrl(id: string, account: string, format: ExportFormat) {
   const query = new URLSearchParams({ account_ref: account })
-  return readerImageUrl('/api/reader/exports/chat/' + encodeURIComponent(id) + '/txt?' + query)
+  const suffix = format === 'html' ? 'zip' : 'txt'
+  return readerImageUrl('/api/reader/exports/chat/' + encodeURIComponent(id) + '/' + suffix + '?' + query)
 }
 
 function rosterFilename(response: Response, group?: string) {

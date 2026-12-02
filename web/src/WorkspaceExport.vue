@@ -1,76 +1,25 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
-import {
-  ExportRequestError, getChatExport, isChatExportPending, startChatExport,
-  type ChatExport, type ExportFormat, type ExportRange,
-} from './workspaceExports'
+import { computed, ref, shallowRef } from 'vue'
+import { submitExport } from './submittedExport'
+import { type ExportFormat, type ExportRange } from './workspaceExports'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 
 const props = defineProps<{ sessionId: string; sessionName: string; accountRef: string }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; tasks: [jobId?: string] }>()
 const range = ref<ExportRange>('day')
 const format = ref<ExportFormat>('txt')
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
 const start = ref(today)
 const end = ref(today)
-const job = ref<ChatExport>()
-const submitting = ref(false)
-const tracking = ref(false)
-const busy = computed(() => submitting.value || tracking.value)
-const error = ref('')
+const submission = shallowRef<ReturnType<typeof submitExport>>()
+const job = computed(() => submission.value?.job)
+const busy = computed(() => submission.value?.pending ?? false)
 const valid = computed(() => !!props.accountRef
   && (range.value !== 'custom' || (!!start.value && !!end.value && start.value <= end.value)))
 
-let request: AbortController | undefined
-let poll: ReturnType<typeof setTimeout> | undefined
-
-onBeforeUnmount(() => {
-  request?.abort()
-  clearTimeout(poll)
-})
-
-function watchJob(current: ChatExport, scope: AbortController, delay = 800) {
-  job.value = current
-  tracking.value = isChatExportPending(current)
-  if (!tracking.value) return
-  poll = setTimeout(async () => {
-    try {
-      const next = await getChatExport(current.id, props.accountRef, scope.signal)
-      if (scope.signal.aborted) return
-      error.value = ''
-      watchJob(next, scope)
-    } catch (cause) {
-      if (scope.signal.aborted) return
-      const detail = cause instanceof Error ? cause.message : String(cause)
-      if (cause instanceof ExportRequestError && (cause.status === 404 || cause.status === 409)) {
-        tracking.value = false
-        job.value = undefined
-        error.value = detail
-        return
-      }
-      error.value = `暂时无法更新进度，正在重试。${detail}`
-      watchJob(current, scope, 1600)
-    }
-  }, delay)
-}
-
-async function submit() {
-  if (busy.value || !valid.value) return
-  request?.abort()
-  const scope = request = new AbortController()
-  error.value = ''
-  submitting.value = true
-  job.value = undefined
-  try {
-    const result = await startChatExport(props.accountRef, props.sessionId, format.value,
-      range.value, start.value, end.value, scope.signal)
-    if (!scope.signal.aborted) watchJob(result, scope)
-  } catch (cause) {
-    if (!scope.signal.aborted) error.value = cause instanceof Error ? cause.message : String(cause)
-  } finally {
-    if (!scope.signal.aborted) submitting.value = false
-  }
+function submit() {
+  if (!busy.value && valid.value) submission.value = submitExport(props.accountRef, props.sessionId, format.value, range.value, start.value, end.value)
 }
 </script>
 
@@ -81,7 +30,7 @@ async function submit() {
       <label>格式
         <select v-model="format" :disabled="busy">
           <option value="txt">TXT 文本</option>
-          <option value="html">离线 HTML 目录</option>
+          <option value="html">离线 HTML（ZIP 压缩包）</option>
         </select>
       </label>
       <label>时间范围
@@ -98,14 +47,15 @@ async function submit() {
         <label>开始日期 <input v-model="start" type="date" :max="end" required :disabled="busy"></label>
         <label>结束日期 <input v-model="end" type="date" :min="start" required :disabled="busy"></label>
       </div>
-      <a-alert v-if="error" type="error">{{ error }}
-        <TroubleshootingLink area="history-export" :detail="error" :session-id="sessionId" />
+      <a-alert v-if="submission?.error" type="error">{{ submission.error }}
+        <TroubleshootingLink area="history-export" :detail="submission.error" :session-id="sessionId" :request-id="submission.requestId" :export-job="job" />
       </a-alert>
       <a-alert v-else-if="!accountRef" type="warning">会话账号尚未读取，请返回消息列表后重试。</a-alert>
-      <p v-if="submitting" role="status">正在提交导出任务</p>
-      <WorkspaceExportStatus v-if="job" :key="job.id" :job="job" :account-ref="accountRef" />
-      <p v-if="tracking" class="export-hint">关闭后可在「导出任务」查看进度。</p>
+      <p v-if="busy && !job" role="status">正在提交导出任务</p>
+      <WorkspaceExportStatus v-if="job && (busy || !submission?.error)" :key="job.id" :job="job" :account-ref="accountRef" @updated="submission?.updateJob($event)" />
+      <p v-if="busy && job?.status !== 'cancelling'" class="export-hint">可关闭此窗口。保持工作台打开，完成后将自动下载。</p>
       <div class="export-actions">
+        <a-button v-if="accountRef && (job || submission?.error)" html-type="button" @click="emit('tasks', job?.id)">查看导出任务</a-button>
         <a-button html-type="button" @click="emit('close')">关闭</a-button>
         <a-button html-type="submit" type="primary" :disabled="!valid" :loading="busy">{{ job?.status === 'completed' ? '重新导出' : '生成导出' }}</a-button>
       </div>
@@ -119,6 +69,6 @@ async function submit() {
 .export-fields p { margin: 0; }
 .export-fields :is(select, input) { min-height: 32px; padding: 5px 8px; border-radius: 4px; border: 1px solid #cbd3e2; }
 .date-range { display: flex; gap: 10px; flex-wrap: wrap; }
-.export-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.export-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .export-hint { color: var(--color-text-3); }
 </style>

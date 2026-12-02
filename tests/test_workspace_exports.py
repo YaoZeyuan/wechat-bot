@@ -1,24 +1,29 @@
 import asyncio
+import hashlib
 import csv
 import io
 import json
+import re
 import sqlite3
 import tempfile
 import unittest
+from base64 import b64encode
 from contextlib import closing
 from datetime import date, datetime, timezone
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from unicodedata import normalize
 from urllib.parse import unquote, urlencode
 from uuid import uuid4
+from zipfile import ZipFile
 
 from fastapi import APIRouter, FastAPI
+from structlog.contextvars import bound_contextvars
 from server.chat_transcript import BEIJING, transcript_message_lines
-from server.workspace_exports import ChatExportRequest, _roster_filename, export_range, mount_workspace_exports
+from server.workspace_exports import ChatExportRequest, _chat_filename, _render_html_row, _roster_filename, export_range, mount_workspace_exports
 
 from tests.workspace_53_fixture import ACCOUNT, CHAT_HASH, SESSION, STAMP, create_app, seed_workspace
 
@@ -79,7 +84,7 @@ class WorkspaceExportTests(unittest.TestCase):
             response = request(self.app, "GET", endpoint, params={"account_ref": ACCOUNT})
             self.assertEqual(response.status_code, 200, response.text)
             job = response.json()
-            if job["status"] in {"completed", "failed"}:
+            if job["status"] in {"completed", "failed", "cancelled"}:
                 return job
             sleep(0.01)
         self.fail("导出任务未完成")
@@ -187,16 +192,77 @@ class WorkspaceExportTests(unittest.TestCase):
 
         self.assertEqual((completed["status"], completed["count"], completed["total_count"]), ("completed", 1005, 1005))
 
+    def test_cancel_running_and_queued_exports_without_publishing_a_file(self):
+        entered, release = Event(), Event()
+        original = self.source.iter_messages_in_range
+        base = "/api/reader/exports/chat"
+        params = {"account_ref": ACCOUNT}
+
+        def wait_before_rows(session, **options):
+            entered.set()
+            if not release.wait(8):
+                raise TimeoutError("等待取消测试超时")
+            yield from original(session, **options)
+
+        with patch.object(self.source, "iter_messages_in_range", side_effect=wait_before_rows) as read:
+            current = self.submit_export("html")["id"]
+            try:
+                self.assertTrue(entered.wait(5))
+                pending = self.submit_export("txt")["id"]
+                cancelled = request(self.app, "POST", f"{base}/{pending}/cancel", params=params)
+                self.assertEqual((cancelled.status_code, cancelled.json()["status"]), (200, "cancelled"))
+                cancelling = request(self.app, "POST", f"{base}/{current}/cancel", params=params)
+                self.assertEqual((cancelling.status_code, cancelling.json()["status"]), (200, "cancelling"))
+            finally:
+                release.set()
+            self.assertEqual(self.wait_for_export(f"{base}/{current}")["status"], "cancelled")
+            self.assertEqual(self.wait_for_export(f"{base}/{pending}")["status"], "cancelled")
+            self.assertEqual(read.call_count, 1)
+
+        result = request(self.app, "POST", f"{base}/{current}/cancel", params=params)
+        self.assertEqual(result.json()["status"], "cancelled")
+        self.assertEqual(request(self.app, "GET", f"{base}/{current}/zip", params=params).status_code, 409)
+        exports = self.directory / "exports"
+        self.assertFalse(list(exports.glob(".workspace-export-*")))
+        self.assertFalse(list(exports.glob(f"*-{current}")))
+
+    def test_cancel_after_zip_starts_discards_the_partial_archive(self):
+        entered, release = Event(), Event()
+        original_open = ZipFile.open
+        params = {"account_ref": ACCOUNT}
+
+        def pause_zip(archive, name, mode="r", *args, **kwargs):
+            stream = original_open(archive, name, mode, *args, **kwargs)
+            if mode == "w" and name == "index.html":
+                entered.set()
+                if not release.wait(8):
+                    stream.close()
+                    raise TimeoutError("等待打包取消测试超时")
+            return stream
+
+        with patch.object(ZipFile, "open", pause_zip):
+            current = self.submit_export("html")["id"]
+            endpoint = f"/api/reader/exports/chat/{current}"
+            try:
+                self.assertTrue(entered.wait(5))
+                result = request(self.app, "POST", endpoint + "/cancel", params=params)
+                self.assertEqual(result.json()["status"], "cancelling")
+            finally:
+                release.set()
+            self.assertEqual(self.wait_for_export(endpoint)["status"], "cancelled")
+        exports = self.directory / "exports"
+        self.assertFalse(list(exports.glob(".workspace-export-*")))
+        self.assertFalse(list(exports.glob(f"*-{current}")))
+
     def test_empty_date_range_completes_with_a_known_zero_total(self):
         _, job = self.run_export("txt", start="2025-03-27", end="2025-03-27")
         self.assertEqual((job["count"], job["total_count"]), (0, 0))
 
-    def test_txt_and_movable_html_export_share_order_and_resolve_same_second_files(self):
+    def test_txt_and_downloaded_html_zip_keep_message_order_and_display_attachment_names(self):
         import re
-        from shutil import copytree
 
         endpoint, txt = self.run_export("txt")
-        _, html = self.run_export("html")
+        html_endpoint, html = self.run_export("html")
         self.assertEqual(txt["count"], html["count"])
         self.assertEqual(html["count"], 6)
         self.assertEqual(html["missing_media"], 1)
@@ -205,20 +271,196 @@ class WorkspaceExportTests(unittest.TestCase):
         text = text_response.text
         self.assertEqual(text.count("同一个文件名.txt"), 2)
         self.assertIn("[语音消息:7.5秒]", text)
-        index = Path(html["path"])
-        other = Path(copytree(index.parent, self.directory / "copied"))
+        path = Path(html["path"])
+        self.assertEqual(list(path.parent.iterdir()), [path])
+        response = request(self.app, "GET", html_endpoint + "/zip", params={"account_ref": ACCOUNT})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["content-type"], "application/zip")
+        self.assertIn('attachment; filename="wechat-chat.zip"', response.headers["content-disposition"])
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(response.content, path.read_bytes())
+        other = self.directory / "unpacked"
+        with ZipFile(io.BytesIO(response.content)) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn("index.html", archive.namelist())
+            self.assertTrue(all(name == "index.html" or name.startswith("resource/") for name in archive.namelist()))
+            self.assertFalse(any(name.startswith("resource/file/") for name in archive.namelist()))
+            archive.extractall(other)
         rendered = (other / "index.html").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r'<article id="([^"]+)"', rendered), [
             f"message_0:{number}" for number in range(1, 7)
         ])
-        self.assertNotIn("<script>", rendered)
+        script, = re.findall(r"<script>(.*?)</script>", rendered, re.DOTALL)
+        digest = b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+        self.assertIn(f"script-src 'sha256-{digest}'", rendered)
         self.assertIn("&lt;script&gt;", rendered)
         self.assertIn("本机媒体不可用", rendered)
-        references = re.findall(r'href="(resource/file/[^"]+)"', rendered)
-        self.assertEqual([(other / path).read_bytes() for path in references], [self.alpha, self.beta])
+        self.assertEqual(rendered.count('aria-label="文件附件">同一个文件名.txt</p>'), 2)
+        self.assertNotIn("resource/file/", rendered)
+        self.assertIn('aria-haspopup="dialog"', rendered)
+        self.assertIn('<dialog class="image-preview-dialog"', rendered)
+        self.assertEqual(rendered.count('id="day-2025-03-28"'), 1)
+        self.assertIn('type="date" id="chat-jump-date"', rendered)
         self.assertEqual(len(list((other / "resource/img").iterdir())), 1)
+        self.assertTrue(all((other / name).is_file() for name in re.findall('(?:src|href)="([^"]+)"', rendered)))
+        self.assertEqual(request(self.app, "GET", endpoint + "/zip", params={"account_ref": ACCOUNT}).status_code, 409)
+        self.assertEqual(request(self.app, "GET", html_endpoint + "/txt", params={"account_ref": ACCOUNT}).status_code, 409)
         self.ref = "0" * 24
         self.assertEqual(request(self.app, "GET", endpoint, params={"account_ref": ACCOUNT}).status_code, 409)
+        self.assertEqual(request(self.app, "GET", html_endpoint + "/zip", params={"account_ref": ACCOUNT}).status_code, 409)
+
+    def test_failed_zip_is_never_published_and_keeps_log_references(self):
+        real_write = ZipFile.write
+
+        def interrupt(archive, file, *args, **kwargs):
+            real_write(archive, file, *args, **kwargs)
+            raise OSError("合成打包失败")
+
+        request_id = uuid4().hex
+        with patch.object(ZipFile, "write", interrupt), bound_contextvars(http_request_id=request_id):
+            submitted = self.submit_export("html")
+            endpoint = "/api/reader/exports/chat/" + submitted["id"]
+            failed = self.wait_for_export(endpoint)
+        self.assertEqual(submitted["request_id"], request_id)
+        self.assertEqual(failed["request_id"], request_id)
+        self.assertRegex(failed["run_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual((failed["status"], failed["error"]), ("failed", "合成打包失败"))
+        self.assertFalse(failed.get("path"))
+        self.assertEqual(request(self.app, "GET", endpoint + "/zip", params={"account_ref": ACCOUNT}).status_code, 409)
+        output = self.directory / "exports"
+        self.assertFalse(list(output.glob(".workspace-export-*")))
+        self.assertFalse(list(output.glob("*-" + submitted["id"])))
+        self.assertFalse(list(output.rglob("*.zip")))
+
+    def test_legacy_directory_can_be_downloaded_repeatedly_without_changing_its_contents(self):
+        directory = self.directory / "exports" / "legacy-job"
+        image = directory / "resource" / "img" / ("a" * 64 + ".png")
+        image.parent.mkdir(parents=True)
+        attachment = directory / "resource" / "file" / ("b" * 64 + ".txt")
+        attachment.parent.mkdir()
+        attachment.write_bytes(b"synthetic legacy attachment")
+        image.write_bytes(b"synthetic offline media")
+        page = directory / "index.html"
+        page.write_text(f'<img src="resource/img/{image.name}"><a href="resource/file/{attachment.name}">文件</a>',
+                        encoding="utf-8")
+        job = {"status": "completed", "format": "html", "path": str(page)}
+        url = "/api/reader/exports/chat/legacy-job/zip"
+        with patch("server.workspace_exports.WorkbenchExports.job", return_value=job):
+            response = request(self.app, "GET", url, params={"account_ref": ACCOUNT})
+            self.assertEqual(response.status_code, 200, response.text)
+            with ZipFile(io.BytesIO(response.content)) as archive:
+                self.assertEqual(archive.read("index.html"), page.read_bytes())
+                self.assertEqual(archive.read("resource/img/" + image.name), image.read_bytes())
+                self.assertEqual(archive.read("resource/file/" + attachment.name), attachment.read_bytes())
+            with patch("server.workspace_exports._write_html_zip", side_effect=AssertionError("重复打包")):
+                again = request(self.app, "GET", url, params={"account_ref": ACCOUNT})
+            self.assertEqual(again.content, response.content)
+
+    def test_html_conversation_distinguishes_authors_with_same_name_and_keeps_quotes_outside_bubbles(self):
+        source = SimpleNamespace(account="self", contact_avatar=Mock(return_value=None))
+        avatars = {}
+        same_name = "同一昵称 <甲>"
+
+        def render(identifier, sender, *, group=False, previous=None, minute=0, media=(None, 0, ""), **values):
+            row = {"messageId": identifier, "kind": "text", "message_label": None, "type_code": 1,
+                   "timestampMs": (STAMP + 60 * minute) * 1000, "text": "聊天 <消息>",
+                   "sender": {"username": sender, "display_name": same_name, "avatar_url": "https://example.invalid/avatar"},
+                   **values}
+            target = io.StringIO()
+            stamp = _render_html_row(target, row, media, source=source, folder=self.directory, avatars=avatars,
+                                     group=group, previous_stamp=previous)
+            html = target.getvalue()
+            self.assertNotIn("example.invalid", html)
+            return html, stamp
+
+        incoming, stamp = render("first", "friend", direction="in")
+        self.assertIn('class="message incoming"', incoming)
+        self.assertIn('class="time-marker"', incoming)
+        self.assertNotIn('class="sender-name"', incoming)
+        outgoing, stamp = render("second", "self", previous=stamp, direction="out", kind="quote",
+                                 quotes=[{"sender": "<引用人>", "text": "同一句 & 原文"}])
+        self.assertIn('class="message outgoing"', outgoing)
+        self.assertNotIn('class="time-marker"', outgoing)
+        self.assertIn('<p class="bubble">聊天 &lt;消息&gt;</p><blockquote>&lt;引用人&gt;：同一句 &amp; 原文</blockquote>', outgoing)
+        empty_quote, _ = render("missing-quote", "self", kind="quote", text="")
+        self.assertIn("[引用内容不可用]", empty_quote)
+        group, stamp = render("group", "friend", previous=stamp, minute=6, group=True)
+        self.assertIn('<span class="sender-name">同一昵称 &lt;甲&gt;</span>', group)
+        self.assertIn('class="time-marker"', group)
+        fallback, _ = render("legacy", "self")
+        self.assertIn('class="message outgoing"', fallback)
+        system, _ = render("notice", "self", direction="out", is_system_notice=True, text="成员 <进群>")
+        self.assertIn('class="system"', system)
+        self.assertIn('成员 &lt;进群&gt;', system)
+        self.assertNotIn('class="bubble"', system)
+        self.assertNotIn('class="avatar', system)
+        for native, kind, label in [(3, "other", None), (47, "emoji", "拍一拍")]:
+            media = ("resource/img/" + "f" * 64 + ".gif", 34, "image")
+            html, _ = render(str(native), "friend", kind=kind, type_code=native, message_label=label, media=media)
+            self.assertIn('class="media-preview', html)
+            self.assertNotIn('class="bubble"', html)
+            self.assertIn('class="message incoming"', html)
+        self.assertEqual([call.args for call in source.contact_avatar.call_args_list], [("friend",), ("self",)])
+
+    def test_offline_link_card_keeps_the_full_address_only_on_the_link(self):
+        url = "https://example.test/article?from=share&context=long-value"
+        cover = "resource/img/" + "a" * 64 + ".png"
+        link = {"url": url, "title": "分享 <文档>", "description": "会议记录 & 任务分工",
+                "source": '项目 "周报"', "cover": "https://example.test/external-cover"}
+        row = {"messageId": "link", "kind": "link", "type_code": 49, "timestampMs": STAMP * 1000,
+               "sender": {"username": "friend"}, "link": link}
+        source = SimpleNamespace(account="self")
+        for media in ((cover, 32, "image"), (None, 0, "")):
+            with self.subTest(media=media[2]):
+                target = io.StringIO()
+                _render_html_row(target, row, media, source=source, folder=self.directory,
+                                 avatars={}, group=False, previous_stamp=None)
+                html = target.getvalue()
+                self.assertIn('class="bubble link-card"', html)
+                self.assertIn("分享 &lt;文档&gt;", html)
+                self.assertIn("会议记录 &amp; 任务分工", html)
+                self.assertIn("项目 &quot;周报&quot;", html)
+                self.assertIn("href=\"https://example.test/article?from=share&amp;context=long-value\"", html)
+                self.assertIn('target="_blank" rel="noopener noreferrer">点击访问</a>', html)
+                self.assertEqual(html.count("<a "), 1)
+                self.assertEqual(cover in html, media[0] is not None)
+                self.assertNotIn(link["cover"], html)
+                self.assertNotIn("[链接]", html)
+        malicious = {**row, "link": {**link, "url": "javascript:alert(1)"}}
+        target = io.StringIO()
+        _render_html_row(target, malicious, (None, 0, ""), source=source, folder=self.directory,
+                         avatars={}, group=False, previous_stamp=None)
+        self.assertNotIn("href=", target.getvalue())
+
+    def test_offline_rich_messages_keep_preview_card_content(self):
+        cover = "resource/img/" + "b" * 64 + ".png"
+        samples = (
+            ({"kind": "red_packet", "text": "一路顺风"}, "packet-card", "一路顺风"),
+            ({"mini_program": {"name": "腾讯文档", "title": "共享表格"}}, "mini-card", "共享表格"),
+            ({"profile_card": {"name": "张三", "subtitle": "简介"}, "message_label": "个人名片"}, "profile-card", "个人名片"),
+            ({"profile_card": {"name": "创作者", "subtitle": "视频创作者", "verified": True},
+              "message_label": "视频号名片"}, "profile-verified", "视频创作者"),
+            ({"kind": "call", "text": "通话结束"}, "detail-card call", "通话结束"),
+            ({"channel_post": {"title": "演示", "author": "作者"}}, "channel-post", "作者"),
+            ({"kind": "video", "message_label": "视频: 12"}, "video-fallback", "[视频: 00:12]"),
+            ({"kind": "video", "video_card": {"duration": "01:12"}}, "channel-post", "01:12"),
+            ({"message_label": "聊天记录", "forwarded": [{"sender": "李四", "depth": 2, "text": "转发原文"}]}, "forwarded-item depth-2", "转发原文"),
+        )
+        source = SimpleNamespace(account="self")
+        for payload, css, text in samples:
+            with self.subTest(card=css, text=text):
+                target = io.StringIO()
+                media = (cover, 20, "image") if "video_card" in payload else (None, 0, "")
+                row = {"messageId": "rich", "kind": "other", "type_code": 49, "timestampMs": STAMP * 1000,
+                       "sender": {"username": "self"}, "message_label": None, "text": "", **payload}
+                _render_html_row(target, row, media, source=source, folder=self.directory,
+                                 avatars={}, group=False, previous_stamp=None)
+                html = target.getvalue()
+                self.assertIn(css, html)
+                self.assertIn(text, html)
+                self.assertIn("message outgoing", html)
+                if media[0]:
+                    self.assertIn(f'src="{cover}"', html)
 
     def test_csv_roster_uses_current_members_and_quotes_formula_like_remark(self):
         def parse(endpoint, **params):
@@ -292,6 +534,55 @@ class WorkspaceExportTests(unittest.TestCase):
         self.assertTrue(filename.endswith(".csv"))
         self.assertLessEqual(len(normalize("NFD", filename).encode("utf-8")), 255)
 
+    def test_chat_downloads_keep_original_names_and_submission_time_after_contacts_change(self):
+        with closing(sqlite3.connect(self.source.root / "contact/contact.db")) as db:
+            db.execute("INSERT INTO contact VALUES (4, ?, '自己的备注', '测试：账号', NULL, 1)", (self.source.account,))
+            db.execute("UPDATE contact SET remark='群备注', nick_name='群/名称' WHERE username=?", (SESSION,))
+            db.commit()
+        for format, extension in (("txt", "txt"), ("html", "zip")):
+            with self.subTest(format=format):
+                url, job = self.run_export(format)
+                self.assertEqual(job["session_name"], "群备注")
+                created = datetime.fromisoformat(job["created_at"]).astimezone(BEIJING)
+                expected = f"测试：账号-群／名称-共6条-2025-03-28-导出时间-{created:%Y-%m-%d_%H-%M-%S-%f}.{extension}"
+                with patch.object(self.source, "conversation_details", side_effect=AssertionError("快照后重复查联系人")):
+                    for _ in range(2):
+                        response = request(self.app, "GET", url + "/" + extension, params={"account_ref": ACCOUNT})
+                        self.assertEqual(response.status_code, 200)
+                        header = response.headers["content-disposition"]
+                        self.assertEqual(unquote(header.split("filename*=UTF-8''")[1]), expected)
+
+    def test_legacy_chat_job_backfills_names_only_on_first_download(self):
+        url, job = self.run_export("txt")
+        index = self.directory / "exports/.jobs.sqlite"
+        with closing(sqlite3.connect(index)) as db, db:
+            old = dict(job)
+            old.pop("export_account_name")
+            old.pop("export_session_name")
+            old["session_name"] = SESSION
+            db.execute("UPDATE jobs SET metadata=? WHERE id=?", (json.dumps(old), job["id"]))
+        params = {"account_ref": ACCOUNT}
+        with patch.object(self.source, "conversation_details", wraps=self.source.conversation_details) as lookup:
+            self.assertEqual(request(self.app, "GET", url, params=params).status_code, 200)
+            self.assertEqual(lookup.call_count, 0)
+            first = request(self.app, "GET", url + "/txt", params=params)
+            repeat = request(self.app, "GET", url + "/txt", params=params)
+            self.assertEqual(lookup.call_count, 1)
+        name = first.headers["content-disposition"]
+        self.assertIn("合成群聊-共6条", unquote(name))
+        self.assertEqual(name, repeat.headers["content-disposition"])
+
+    def test_portable_chat_name_keeps_range_extension_and_same_second_precision(self):
+        job = {"format": "html", "count": 12, "created_at": "2026-12-02T00:00:01.000123+08:00",
+               "scope": "北京时间 2026-11-29 至 2026-12-02", "export_account_name": "CONOUT$.docs",
+               "export_session_name": '<>:"/\\|?*\x00' + "繁é😀" * 80}
+        name = _chat_filename(job)
+        self.assertTrue(name.startswith("＿CONOUT$.docs-＜＞：＂／＼｜？＊␀"))
+        self.assertTrue(name.endswith("-共12条-2026-11-29至2026-12-02-导出时间-2026-12-02_00-00-01-000123.zip"))
+        self.assertLessEqual(len(normalize("NFD", name).encode("utf-8")), 255)
+        self.assertNotEqual(_chat_filename({**job, "created_at": "2026-12-02T00:00:01.000124+08:00"}), name)
+        self.assertIn("-全部记录-", _chat_filename({**job, "scope": "本机可读的全部聊天记录"}))
+
     def test_ranges_follow_beijing_civil_dates_and_cutoff(self):
         now = datetime(2025, 3, 31, 0, 1, tzinfo=BEIJING)
         for value, expected in {"day": date(2025, 3, 31), "week": date(2025, 3, 25),
@@ -336,6 +627,14 @@ class Workspace53FlowTests(unittest.IsolatedAsyncioTestCase):
                 job = (await call("GET", "/api/reader/exports/chat/" + job["id"], params=refs)).json()
             self.assertEqual(job["status"], "completed", job)
             self.assertEqual(job["count"], 7)
+            download = await call("GET", "/api/reader/exports/chat/" + job["id"] + "/zip", params=refs)
+            with ZipFile(io.BytesIO(download.content)) as archive:
+                index = archive.read("index.html").decode()
+                avatars = re.findall(r'<img class="avatar" src="(resource/avatar/[^"]+)"', index)
+                self.assertEqual(len(avatars), 6)
+                self.assertEqual(len(set(avatars)), 1)
+                self.assertTrue(archive.read(avatars[0]).startswith(b"\x89PNG"))
+                self.assertNotIn("/api/reader/history/avatar", index)
 
             async def mcp(method, params=None):
                 response = await call("POST", "/mcp", payload={
@@ -365,9 +664,14 @@ class Workspace53FlowTests(unittest.IsolatedAsyncioTestCase):
                                        params={"group_id": SESSION},
                                        payload={**refs, "preview_id": identity, "text": "验收超时"})).json()
                 self.assertIn("插件超时", timed_out["detail"])
-            logs = (await call("GET", "/api/runtime-logs", params={
-                "source": "business", "event": "plugin.preview", "failed_only": "true",
-            })).json()["items"]
+            deadline = monotonic() + 8
+            while True:
+                logs = (await call("GET", "/api/runtime-logs", params={
+                    "source": "business", "event": "plugin.preview", "failed_only": "true",
+                })).json()["items"]
+                if len(logs) == 2 or monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.1)
             self.assertEqual(len(logs), 2)
             self.assertNotEqual(logs[0]["run_id"], logs[1]["run_id"])
             run = (await call("GET", "/api/runtime-logs/runs/" + logs[0]["run_id"])).json()

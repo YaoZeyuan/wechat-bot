@@ -18,15 +18,18 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
+import csv
 from datetime import datetime, timezone
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import StringIO
 import json
 import mimetypes
 from pathlib import Path
 import re
 import threading
 import time
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
 from message_gallery import GALLERY_PATH, gallery_sections
@@ -151,6 +154,9 @@ class Fixtures:
         self.scenario = scenario
         self.delay_ms = max(0, min(int(delay_ms), 10_000))
         self.accounts = deepcopy(ACCOUNTS) if scenario != "empty" else []
+        for account in self.accounts:
+            identity = account["account"] + "\0" + account["database_path"]
+            account["account_ref"] = hashlib.sha256(identity.encode()).hexdigest()[:24]
         if scenario == "partial":
             self.accounts[1]["keys_available"] = False
         self.selected_account = self.accounts[0]["account"] if self.accounts else None
@@ -245,7 +251,7 @@ class Fixtures:
         return items
 
     def handle(self, method, path, query, body):
-        """Return (HTTP status, JSON value or bytes, optional content type)."""
+        """Return status, JSON or bytes, media type and optional attachment filename."""
         if path == "/__test__/scenario" and method == "POST":
             self.reset(body.get("scenario", "ready"), body.get("delay_ms", 0))
             if "selected_account" in body:
@@ -262,6 +268,9 @@ class Fixtures:
         self.requests = self.requests[-200:]
         if path in self.fail_paths or (self.scenario == "error" and path.startswith("/api/reader/")):
             return 503, {"detail": "测试场景：读取服务暂时不可用，请重试。"}, None
+        if "account_ref" in query and path.startswith(("/api/reader/history/", "/api/reader/exports/")):
+            if not self.selected or query["account_ref"][0] != self.selected["account_ref"]:
+                return 409, {"detail": "当前读取账号已切换，请重新获取账号引用"}, None
         if method == "GET" and (asset := fixture_asset(path)):
             return asset
         if path == "/api/workspace/location" and method == "GET":
@@ -321,9 +330,45 @@ class Fixtures:
                 return 502, {"detail": MISSING_SHARD}, None
             if not self.selected:
                 return 409, {"detail": "请先选择读取账号"}, None
-            items = self.messages(query.get("session_id", [CONVERSATIONS[0]["id"]])[0])
-            offset = int(query.get("offset", [0])[0])
-            return 200, {"items": items[offset:offset + 18], "has_more": offset + 18 < len(items), "warnings": self.warnings(), "account_ref": self.selected_account.ljust(24, "0")}, None
+            session = query.get("session_id", [CONVERSATIONS[0]["id"]])[0]
+            member = query.get("member_id", [None])[0]
+            start = int(query.get("start_ms", [0])[0])
+            end = int(query.get("end_ms", [253402300799999])[0])
+            if not 0 <= start < end or (member and not session.endswith("@chatroom")):
+                return 422, {"detail": "无效的日期区间或发言人条件"}, None
+            items = [item for item in self.messages(session) if start <= item["timestampMs"] < end
+                     and (not member or item["sender"]["username"] == member)]
+            offset = int(query.get("cursor", query.get("offset", [0]))[0])
+            limit = int(query.get("limit", [18])[0])
+            if offset < 0 or not 1 <= limit <= 100:
+                return 422, {"detail": "无效的分页条件"}, None
+            next_offset = offset + limit
+            return 200, {"items": items[offset:next_offset], "has_more": next_offset < len(items),
+                         "next_cursor": str(next_offset) if next_offset < len(items) else None,
+                         "warnings": self.warnings(), "account_ref": self.selected["account_ref"]}, None
+        if method == "GET" and path.startswith("/api/reader/exports/"):
+            if not query.get("account_ref"):
+                return 422, {"detail": "请选择读取账号"}, None
+            if path == "/api/reader/exports/chat":
+                return 200, [], None
+            if path in ("/api/reader/exports/group-members", "/api/reader/exports/contacts"):
+                group = None
+                if path.endswith("/group-members"):
+                    group = next((item for item in CONVERSATIONS if item["kind"] == "group"
+                                  and item["id"] == query.get("group_id", [None])[0]), None)
+                    if not group:
+                        return 404, {"detail": "测试群不存在"}, None
+                people = MEMBERS if group else [person for person in MEMBERS if person["id"] != self.selected_account]
+                buffer = StringIO(newline="")
+                writer = csv.writer(buffer, quoting=csv.QUOTE_ALL)
+                writer.writerow(["内部 ID", "显示名", "联系人备注", "微信昵称", "微信号"] + (["群 ID", "群昵称"] if group else ["标签", "星标"]))
+                for person in people:
+                    writer.writerow([person["id"], person["name"], person["remark"], person["original_name"], person.get("wechat_id", "")]
+                                    + ([group["id"], person["group_nickname"]] if group else ["", ""]))
+                name = self.selected["nickname"]
+                scope = f'{group["name"]}-{group["id"]}-成员导出' if group else "联系人"
+                filename = f"{name}-{scope}-共{len(people)}人-导出时间-{datetime.now().date()}.csv"
+                return 200, buffer.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", filename
         if path == "/api/reader/history/export" and method == "GET":
             return 200, "# 合成聊天记录\n\n本文件仅来自开发回归测试内存 fixture。\n".encode(), "text/plain; charset=utf-8"
         if path == "/api/reader/status":
@@ -466,13 +511,15 @@ def make_handler(fixtures):
     sections = gallery_sections(ACCOUNTS[0]["account"], BASE_MS) if gallery else []
 
     class Handler(BaseHTTPRequestHandler):
-        def respond(self, status, data, content_type=None):
+        def respond(self, status, data, content_type=None, filename=None):
             payload = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type or "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Fixture-Only", "true")
+            if filename:
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename, safe=""))
             if status == 502 and isinstance(data, dict) and data.get("detail") == MISSING_SHARD:
                 self.send_header("X-Request-ID", "a" * 32)
             self.end_headers()

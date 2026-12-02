@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { api, type Conversation } from './api'
@@ -230,7 +231,10 @@ onMounted(() => {
             <input v-model="query" aria-label="查找会话" placeholder="按昵称、备注或账号查找" :disabled="submitting" />
             <button class="ghost" :disabled="submitting || loadingHits">查找</button>
           </form>
-          <p v-if="lookupError" class="bad" role="alert">{{ lookupError }} <button type="button" class="text-btn" @click="search()">重试</button></p>
+          <p v-if="lookupError" class="bad" role="alert">
+            {{ lookupError }} <button type="button" class="text-btn" @click="search()">重试</button>
+            <TroubleshootingLink area="sender-debug" :detail="lookupError" />
+          </p>
           <label v-if="hits.length || selected">目标会话
             <select :value="selected?.id ?? ''" :disabled="submitting || loadingHits" @change="choose(hits.find(item => item.id === ($event.target as HTMLSelectElement).value))">
               <option value="">选择{{ targetTypes[kind] }}</option>
@@ -250,7 +254,10 @@ onMounted(() => {
           <button type="button" class="text-btn" :aria-expanded="memberOpen" :disabled="submitting" @click="toggleMembers">@ 群成员<span v-if="mentionedIds.length">（{{ mentionedIds.length }}）</span></button>
           <div v-if="memberOpen" class="mentions">
             <p v-if="loadingMembers" role="status">正在读取群成员…</p>
-            <p v-else-if="memberError" class="bad">{{ memberError }} <button class="text-btn" @click="loadMembers">重试</button></p>
+            <p v-else-if="memberError" class="bad">
+              {{ memberError }} <button class="text-btn" @click="loadMembers">重试</button>
+              <TroubleshootingLink area="sender-debug" :detail="memberError" />
+            </p>
             <p v-else-if="!members.length">当前群没有可读取的成员。</p>
             <fieldset v-else class="member-list" :disabled="submitting"><legend class="sr">选择要提醒的成员，最多 10 位</legend>
               <label v-for="m in members" :key="m.id"><input v-model="mentionedIds" type="checkbox" :value="m.id" :disabled="!mentionedIds.includes(m.id) && mentionedIds.length >= 10" /> {{ m.name }}<small>{{ m.remark || m.original_name }}</small></label>
@@ -276,17 +283,23 @@ onMounted(() => {
             <label><input v-model="dryRun" type="radio" name="send-mode" :value="false" /><span>实际发送</span></label>
           </fieldset>
           <p class="muted">{{ dryRun ? '演练会操作手机上的微信，并停在发送确认之前。' : '提交后，手机会向所选会话发送上述内容。' }}</p>
-          <div class="device-line"><span role="status">{{ connected === null ? '设备状态待确认' : connected ? '发送设备已连接' : '发送设备未连接' }}</span>
+          <div class="device-line"><span role="status" :class="{ connected }">{{ connected === null ? '设备状态待确认' : connected ? '发送设备已连接' : '发送设备未连接' }}</span>
             <button type="button" class="text-btn" :disabled="checking || submitting" @click="checkDevice">{{ checking ? '检查中…' : '刷新' }}</button></div>
-          <p v-if="deviceError" class="bad">{{ deviceError }}</p>
+          <p v-if="deviceError" class="bad">
+            {{ deviceError }}
+            <TroubleshootingLink area="sender-debug" :detail="deviceError" />
+          </p>
           <RouterLink v-if="connected !== true" to="/wireless-debug">前往设备连接 →</RouterLink>
           <p v-if="count > 20 || (mentionedIds.length && !body.trim())" class="bad">{{ count > 20 ? '每个任务最多 20 条文字和附件。' : '请填写要和 @ 成员一起发送的正文。' }}</p>
           <button class="primary submit" type="button" :disabled="!canSubmit" @click="send">{{ submitting ? '任务处理中…' : dryRun ? '开始演练' : '实际发送' }}</button>
         </section>
         <section class="console-panel task-panel"><h2>任务进度</h2>
           <template v-if="status">
-            <p class="job-caption">{{ taskName }}</p><strong role="status">{{ taskLabels[status] || status }}</strong>
-            <p v-if="error" class="bad" role="alert">{{ error }}</p>
+            <div class="progress-heading"><strong class="job-caption">{{ taskName }}</strong><strong role="status" :data-state="status">{{ taskLabels[status] || status }}</strong></div>
+            <p v-if="error" class="bad" role="alert">
+              {{ error }}
+              <TroubleshootingLink area="sender-debug" :detail="error" />
+            </p>
             <p v-if="status === 'uncertain' || status === 'unknown'" class="muted">请先核对手机会话和发送记录，再决定是否重发。</p>
             <ol v-if="steps.length" class="step-list"><li v-for="(step, i) in steps" :key="i">{{ step }}</li></ol>
             <RouterLink v-if="jobId" :to="{ path: '/sender-history', query: { job: jobId } }">查看任务记录 →</RouterLink>
@@ -297,7 +310,10 @@ onMounted(() => {
           <div class="screen-actions"><span>手机画面</span>
             <button type="button" class="text-btn" :disabled="connected !== true || loadingScreen" @click="capture">{{ loadingScreen ? '读取中…' : screenOpen ? '刷新截图' : '查看截图' }}</button>
             <button v-if="screenOpen" type="button" class="text-btn" @click="closeScreen">关闭</button></div>
-          <p v-if="screenError" class="bad">{{ screenError }}</p>
+          <p v-if="screenError" class="bad">
+            {{ screenError }}
+            <TroubleshootingLink area="sender-debug" :detail="screenError" />
+          </p>
           <img v-if="screen" class="phone-shot" :src="screen" alt="发送设备当前画面" />
         </section>
       </aside>
@@ -307,16 +323,16 @@ onMounted(() => {
 </template>
 
 <style scoped>
-.sender-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(265px, .85fr); align-items: start; gap: 18px; margin-bottom: 18px; }
-.sender-side { display: grid; gap: 18px; min-width: 0; }
+.sender-grid { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(265px, .85fr); align-items: start; gap: 16px; margin-bottom: 16px; }
+.sender-side { display: grid; gap: 16px; min-width: 0; }
 .sender-page h2 { margin-bottom: 14px; }
 .editor,.check-panel,.task-panel { min-width: 0; }
 hr { border: 0; border-top: 1px solid var(--console-border); margin: 20px 0; }
 .choice-row,.member-list { min-width: 0; display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; border: 0; }
 .choice-row label { position: relative; display: inline-flex; cursor: pointer; }
 .choice-row input,.sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: 0; overflow: hidden; clip-path: inset(50%); }
-.choice-row span { display: block; padding: 6px 12px; border: 1px solid var(--console-border); border-radius: 6px; color: #505d70; font-size: 13px; }
-.choice-row input:checked + span { background: #edf2ff; border-color: #a4bceb; color: #254a9e; font-weight: 600; }
+.choice-row span { display: block; padding: 6px 12px; border: 1px solid var(--console-border); border-radius: 6px; color: var(--console-muted); font-size: 13px; }
+.choice-row input:checked + span { background: color-mix(in srgb, var(--console-accent) 8%, white); border-color: var(--console-accent); color: var(--console-accent); font-weight: 600; }
 .choice-row input:focus-visible + span { outline: 2px solid var(--console-accent); outline-offset: 2px; }
 .choice-row:disabled { opacity: .65; }
 .modes legend { margin-bottom: 8px; font-weight: 600; font-size: 13px; }
@@ -333,14 +349,19 @@ hr { border: 0; border-top: 1px solid var(--console-border); margin: 20px 0; }
 .attach-head label { font-weight: 600; }
 input[type=file] { max-width: 100%; font: inherit; font-size: 12px; }
 input::file-selector-button { cursor: pointer; padding: 6px 10px; border: 1px solid var(--console-border); border-radius: 6px; margin-right: 9px; background: white; color: var(--console-ink); }
+.editor textarea { min-height: 144px; resize: vertical; }
+.editor input[type=file] { width: 100%; padding: 12px; border: 1px dashed var(--console-border); border-radius: 8px; background: var(--console-canvas); }
 .file-list { list-style: none; padding: 0; }
 .file-list li,.device-line,.screen-actions { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .file-list li { padding: 6px 0; border-bottom: 1px solid var(--console-border); overflow-wrap: anywhere; }
-.device-line { margin-top: 12px; font-size: 13px; }
+.device-line { align-items: center; border-top: 1px solid var(--console-border); padding-top: 12px; margin-top: 12px; font-size: 13px; }
+.device-line [role=status] { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.device-line [role=status]::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--console-muted); }
+.device-line .connected::before { background: var(--console-accent); }
 .screen-actions { justify-content: flex-start; flex-wrap: wrap; }
 .screen-actions > span { margin-right: auto; font-weight: 600; }
 .text-btn { padding: 2px; border: 0; border-radius: 3px; background: transparent; color: var(--console-accent); font: inherit; font-size: 13px; justify-self: start; }
-dl { margin: 0 0 16px; }
+dl { margin: 0 0 16px; padding: 8px 12px; border-radius: 8px; background: var(--console-canvas); }
 dl > div { display: flex; gap: 12px; justify-content: space-between; align-items: baseline; margin: 5px 0; }
 dt,.muted,.job-caption { font-size: 13px; }
 dt { color: var(--console-muted); flex: none; }
@@ -348,8 +369,12 @@ dd { margin: 0; overflow-wrap: anywhere; text-align: right; }
 .muted { margin: 8px 0; }
 .bad { margin: 8px 0; color: #a32d2d; font-size: 13px; overflow-wrap: anywhere; }
 .submit { display: block; width: 100%; margin-top: 16px; }
+.progress-heading { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.progress-heading .job-caption { color: var(--console-ink); overflow-wrap: anywhere; }
+.progress-heading [role=status] { color: var(--console-accent); font-size: 13px; }
+.progress-heading [data-state=failed], .progress-heading [data-state=uncertain] { color: #8e501c; }
 .step-list { max-height: 280px; overflow: auto; padding-left: 24px; overflow-wrap: anywhere; font-size: 13px; }
 .step-list li { margin: 4px 0; }
 .phone-shot { display: block; margin: 12px auto 0; max-width: 100%; max-height: 58vh; border-radius: 8px; }
-@media(max-width: 940px) { .sender-grid { grid-template-columns: 1fr; } }
+@media(max-width: 840px) { .sender-grid { grid-template-columns: minmax(0, 1fr); } }
 </style>

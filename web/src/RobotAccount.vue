@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { Select as ASelect } from '@arco-design/web-vue'
 import { api } from './api'
@@ -73,7 +74,10 @@ onUnmounted(() => { disposed = true; searchVersion++ })
     <header><h2 id="identity-heading">机器人身份</h2>
       <p>选择负责发言的微信账号。群监听会跳过该账号的消息，避免机器人回复自己。</p></header>
     <p v-if="loading" role="status">正在读取机器人身份…</p>
-    <div v-if="error" role="alert" class="form-error">{{ error }} <a-button v-if="!ready" type="text" @click="load">重新读取</a-button></div>
+    <div v-if="error" role="alert" class="form-error">
+      {{ error }} <a-button v-if="!ready" type="text" @click="load">重新读取</a-button>
+      <TroubleshootingLink area="robot-identity" :detail="error" />
+    </div>
     <form v-if="ready" @submit.prevent="save">
       <label for="robot-contact">机器人账号</label>
       <a-select id="robot-contact" :model-value="wxid || undefined" :disabled="saving" allow-search allow-clear
@@ -83,7 +87,10 @@ onUnmounted(() => { disposed = true; searchVersion++ })
         <template #option="{ data }"><span>{{ data.label }}</span><small class="contact-id">{{ data.value }}</small></template>
       </a-select>
       <p v-if="wxid" class="identifier">微信 ID · {{ wxid }}</p>
-      <div v-if="searchError" role="alert" class="form-error">联系人列表读取失败：{{ searchError }} <a-button type="text" @click="search(lastSearch)">重试</a-button> <RouterLink to="/setup">账号与读取</RouterLink></div>
+      <div v-if="searchError" role="alert" class="form-error">
+        联系人列表读取失败：{{ searchError }} <a-button type="text" @click="search(lastSearch)">重试</a-button> <RouterLink to="/setup">账号与读取</RouterLink>
+        <TroubleshootingLink area="robot-identity" :detail="searchError" />
+      </div>
       <div class="form-actions"><a-button type="primary" html-type="submit" :loading="saving" :disabled="!dirty">保存身份</a-button>
         <span role="status">{{ dirty ? '有未保存的更改' : saved ? '身份已保存' : '' }}</span></div>
     </form>

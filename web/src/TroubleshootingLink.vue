@@ -2,11 +2,12 @@
 import { computed, inject } from 'vue'
 import { RouterLink, routerKey } from 'vue-router'
 import { troubleshootingTarget } from './troubleshootingGuide'
+import type { ChatExport } from './workspaceExports'
 
-const props = defineProps<{ area: string; detail: string; requestId?: string; sessionId?: string }>()
+const props = defineProps<{ area: string; detail: string; traceId?: string; requestId?: string; sessionId?: string; exportJob?: ChatExport }>()
 const router = inject(routerKey, null)
 const target = computed(() => troubleshootingTarget(props.area, props.detail,
-  { requestId: props.requestId, sessionId: props.sessionId }))
+  { traceId: props.traceId, requestId: props.requestId, sessionId: props.sessionId, exportJob: props.exportJob }))
 const href = computed(() => target.value.path + '?' + new URLSearchParams(target.value.query))
 </script>
 
@@ -16,7 +17,7 @@ const href = computed(() => target.value.path + '?' + new URLSearchParams(target
 </template>
 
 <style scoped>
-.guide-link { display: inline-flex; align-items: center; min-height: 26px; padding: 0 8px; border: 1px solid #c6d2eb; border-radius: 5px; color: var(--console-accent, #3264dc); background: white; font-size: 12px; white-space: nowrap; vertical-align: middle; margin-inline-start: 6px; }
-.guide-link:hover { background: #eef3ff; text-decoration: none; }
-.guide-link:focus-visible { outline: 2px solid var(--console-accent, #3264dc); outline-offset: 2px; }
+.guide-link { display: inline-flex; align-items: center; min-height: 28px; padding: 0 8px; border: 1px solid var(--console-border); border-radius: 5px; color: var(--console-accent); background: white; font-size: 12px; white-space: nowrap; vertical-align: middle; margin-inline-start: 6px; }
+.guide-link:hover { background: var(--console-tint); text-decoration: none; }
+.guide-link:focus-visible { outline: 2px solid var(--console-accent); outline-offset: 2px; }
 </style>

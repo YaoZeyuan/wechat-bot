@@ -2,6 +2,15 @@
 defineProps<{ name: string }>()
 const paths: Record<string, string> = {
   menu: 'M3 6h18M3 12h18M3 18h18',
+  close: 'm6 6 12 12M6 18 18 6',
+  search: 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6',
+  refresh: 'M20 10a8 8 0 0 0-14-4L3 9m0-6v6h6m-5 5a8 8 0 0 0 14 4l3-3m0 6v-6h-6',
+  more: 'M4 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0Zm7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0Zm7 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0Z',
+  filter: 'M3 5h18l-7 8v5l-4 2v-7L3 5Z',
+  robot: 'M12 3v3M5 8h14a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Zm3 5h1m6 0h1M2 12v3m20-3v3m-12 1h4',
+  back: 'm14 5-7 7 7 7',
+  help: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM9 9a3 3 0 1 1 5 2c-1 1-2 1.5-2 3m0 3h.01',
+  external: 'M9 6H5v14h14v-4M13 4h7v7m0-7-9 9',
   chat: 'M4 4h16v12H9l-5 4V4Zm4 5h8M8 12h5',
   groups: 'M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M16 3a4 4 0 0 1 0 8M22 21v-2a4 4 0 0 0-3-3.87M13 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0',
   account: 'M20 21v-2a6 6 0 0 0-6-6h-4a6 6 0 0 0-6 6v2M16 6a4 4 0 1 1-8 0 4 4 0 0 1 8 0',

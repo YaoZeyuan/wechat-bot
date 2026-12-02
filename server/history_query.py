@@ -52,7 +52,7 @@ def _decode_cursor(cursor, scope):
 
 
 def query_history(source, *, account_ref, current_account_ref, session_id, member_id=None,
-                  start_ms=None, end_ms=None, limit=50, cursor=None, verify_account=None):
+                  start_ms=None, end_ms=None, limit=50, cursor=None, verify_account=None, max_limit=MAX_LIMIT):
     """Return a newest-first page of visible messages; timestamps use a half-open range."""
     parameters = {
         "account_ref": account_ref, "session_id": session_id, "member_id": member_id,
@@ -65,8 +65,8 @@ def query_history(source, *, account_ref, current_account_ref, session_id, membe
             raise HistoryQueryError(422, "会话 ID 无效")
         if member_id is not None and (not session_id.endswith("@chatroom") or not 1 <= len(member_id) <= 256):
             raise HistoryQueryError(422, "成员查询需要提供群 ID 和成员 ID")
-        if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
-            raise HistoryQueryError(422, f"每页条数必须在 1 到 {MAX_LIMIT} 之间")
+        if type(limit) is not int or not 1 <= limit <= max_limit:
+            raise HistoryQueryError(422, f"每页条数必须在 1 到 {max_limit} 之间")
         for value in (start_ms, end_ms):
             if value is not None and (type(value) is not int or not 0 <= value <= MAX_TIMESTAMP_MS):
                 raise HistoryQueryError(422, "起止时间必须为有效的 Unix 毫秒整数")

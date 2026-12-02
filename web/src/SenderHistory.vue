@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, type SenderAiLog, type SenderHistoryItem } from './api'
@@ -187,14 +188,17 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
 <template>
   <main class="console-page history-page">
     <header class="console-page-heading">
-      <div><h1>发送记录</h1><p>查看最近 100 条任务的执行结果、报告和操作步骤。</p></div>
+      <div><h1>发送记录</h1><p>可查询最近 100 条任务。</p></div>
       <a-button :loading="listBusy" @click="refresh">刷新记录</a-button>
     </header>
     <a-alert v-if="alert" role="status">{{ alert }}</a-alert>
     <div class="history-columns">
       <section class="console-panel task-list" aria-label="任务列表">
         <div class="section-head"><h2>最近任务</h2><small v-if="records.length">{{ offset + 1 }}–{{ offset + records.length }}</small></div>
-        <a-alert v-if="listError" type="error" role="alert">记录读取失败 · {{ listError }} <a-button type="text" size="small" @click="refresh">重试</a-button></a-alert>
+        <a-alert v-if="listError" type="error" role="alert">
+          记录读取失败 · {{ listError }} <a-button type="text" size="small" @click="refresh">重试</a-button>
+          <TroubleshootingLink area="sender-history" :detail="listError" />
+        </a-alert>
         <p v-if="listBusy && !records.length" class="empty" role="status">正在读取任务…</p>
         <div v-else-if="!records.length && !listError" class="empty"><strong>暂无发送记录</strong><p>任务创建后会出现在这里。</p><RouterLink to="/sender">前往发送调试</RouterLink></div>
         <ul v-if="records.length" class="record-list">
@@ -216,14 +220,35 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
         <template v-if="selected">
           <div class="section-head detail-title"><h2>{{ selected.target.name }}</h2><span class="record-state" :data-state="detail?.status ?? selected.status">{{ statuses[detail?.status ?? selected.status] || selected.status }}</span></div>
           <p class="meta">{{ sources[selected.source] || selected.source }}<time v-if="selected.created_ms" :datetime="new Date(selected.created_ms).toISOString()"> · {{ date.format(selected.created_ms) }}</time></p>
+          <p class="task-id">任务 ID <code>{{ selected.id }}</code></p>
           <p v-if="detailBusy && !detail" class="empty" role="status">正在读取任务详情…</p>
-          <a-alert v-if="detailError" type="error" role="alert">任务详情读取失败 · {{ detailError }} <a-button type="text" size="small" @click="select(selected)">重试</a-button></a-alert>
+          <a-alert v-if="detailError" type="error" role="alert">
+            任务详情读取失败 · {{ detailError }} <a-button type="text" size="small" @click="select(selected)">重试</a-button>
+            <TroubleshootingLink area="sender-history" :detail="detailError" />
+          </a-alert>
           <div v-if="htmlReport || pdfReport || canRetry" class="detail-tools">
             <a v-if="htmlReport" :href="api.senderHistoryTrialHtml(selected.id)" target="_blank" rel="noopener">打开审判报告（HTML） ↗</a>
             <a v-if="pdfReport" :href="api.senderHistoryPdf(selected.id)" target="_blank" rel="noopener">打开梳理报告（PDF） ↗</a>
             <a-button v-if="canRetry" size="small" :disabled="retrying || !!detailError" @click="openRetry">{{ selected.source === 'chat_trial' ? '续跑审判' : '重试任务' }}</a-button>
           </div>
           <section v-if="detail?.trigger_text" class="detail-part"><h3>触发消息</h3><p class="trigger">{{ detail.trigger_text }}</p></section>
+          <details v-if="hasModel" :key="selected.id" class="model-details"
+            @toggle="setLogsOpen(($event.currentTarget as HTMLDetailsElement).open)">
+            <summary>模型调用<span v-if="logs.length"> · {{ logs.length }} 条</span></summary>
+            <a-alert v-if="logsError" type="error">
+              {{ logsError }} <a-button type="text" size="small" @click="loadLogs">重试</a-button>
+              <TroubleshootingLink area="sender-history" :detail="logsError" />
+            </a-alert>
+            <p v-else-if="logsBusy && !logs.length" class="meta">正在读取模型日志…</p>
+            <p v-else-if="!logs.length" class="meta">当前后端日志中没有这项任务的模型记录。</p>
+            <ol v-if="logs.length" class="model-log">
+              <li v-for="(entry, index) in logs" :key="index"><strong>{{ entry.msg }}</strong>
+                <small>{{ [entry.provider, entry.model].filter(Boolean).join(' / ') }}<template v-if="entry.timestamp && Number.isFinite(Date.parse(entry.timestamp))"> · {{ clock.format(Date.parse(entry.timestamp)) }}</template><template v-if="entry.status"> · HTTP {{ entry.status }}</template><template v-if="entry.elapsed_seconds !== undefined"> · {{ entry.elapsed_seconds.toFixed(3) }} 秒</template></small>
+                <details v-if="entry.request_body"><summary>查看请求</summary><small v-if="entry.url">{{ entry.url }}</small><pre>{{ entry.request_body }}</pre></details>
+                <details v-if="entry.response_body"><summary>查看响应</summary><pre>{{ entry.response_body }}</pre></details>
+              </li>
+            </ol>
+          </details>
           <section v-if="detail" class="detail-part">
             <div class="section-head"><h3>执行步骤</h3><small>{{ detail.steps.length }} 步</small></div>
             <p v-if="!detail.steps.length" class="meta">尚无操作步骤。</p>
@@ -235,20 +260,6 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
               </li>
             </ol>
           </section>
-          <details v-if="hasModel" :key="selected.id" class="model-details"
-            @toggle="setLogsOpen(($event.currentTarget as HTMLDetailsElement).open)">
-            <summary>模型调用<span v-if="logs.length"> · {{ logs.length }} 条</span></summary>
-            <a-alert v-if="logsError" type="error">{{ logsError }} <a-button type="text" size="small" @click="loadLogs">重试</a-button></a-alert>
-            <p v-else-if="logsBusy && !logs.length" class="meta">正在读取模型日志…</p>
-            <p v-else-if="!logs.length" class="meta">当前后端日志中没有这项任务的模型记录。</p>
-            <ol v-if="logs.length" class="model-log">
-              <li v-for="(entry, index) in logs" :key="index"><strong>{{ entry.msg }}</strong>
-                <small>{{ [entry.provider, entry.model].filter(Boolean).join(' / ') }}<template v-if="entry.timestamp && Number.isFinite(Date.parse(entry.timestamp))"> · {{ clock.format(Date.parse(entry.timestamp)) }}</template><template v-if="entry.status"> · HTTP {{ entry.status }}</template><template v-if="entry.elapsed_seconds !== undefined"> · {{ entry.elapsed_seconds.toFixed(3) }} 秒</template></small>
-                <details v-if="entry.request_body"><summary>查看请求</summary><small v-if="entry.url">{{ entry.url }}</small><pre>{{ entry.request_body }}</pre></details>
-                <details v-if="entry.response_body"><summary>查看响应</summary><pre>{{ entry.response_body }}</pre></details>
-              </li>
-            </ol>
-          </details>
         </template>
         <div v-else class="empty"><h2>任务详情</h2><p>从任务列表中选择一条记录查看步骤。</p></div>
       </article>
@@ -258,7 +269,10 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
       <summary>发送环境诊断</summary>
       <div class="section-head"><p class="meta">以下为发送服务记录的依赖状态。</p><RouterLink to="/wireless-debug">设备连接</RouterLink></div>
       <p v-if="healthBusy" class="meta" role="status">正在读取诊断…</p>
-      <a-alert v-else-if="healthError" type="error">{{ healthError }} <a-button type="text" size="small" @click="loadHealth">重试</a-button></a-alert>
+      <a-alert v-else-if="healthError" type="error">
+        {{ healthError }} <a-button type="text" size="small" @click="loadHealth">重试</a-button>
+        <TroubleshootingLink area="sender-history" :detail="healthError" />
+      </a-alert>
       <dl v-else class="health-grid"><div v-for="(label, key) in dependencies" :key="key"><dt>{{ label }}</dt><dd>{{ checks[health?.[key]?.status ?? 'unknown'] }}<small v-if="health?.[key]?.detail">{{ health[key]!.detail }}</small></dd></div></dl>
     </details>
     <a-modal :visible="!!retryTarget" :title="retryTarget?.source === 'chat_trial' ? '续跑审判' : '重试发送任务'" :ok-loading="retrying" :closable="!retrying" :mask-closable="!retrying" :esc-to-close="!retrying"
@@ -266,13 +280,18 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
       <p>目标会话：<strong>{{ retryTarget?.target.name }}</strong></p>
       <p v-if="retryTarget?.source === 'chat_trial'">复用已完成的审判步骤。发送结果待核对时，暂停该成员的后续处理。</p>
       <p v-else>新任务将沿用原发送或演练模式，从第一条消息开始执行。已发送的内容可能重复送达，请先核对手机。</p>
-      <a-alert v-if="retryError" type="error" role="alert">{{ retryError }}</a-alert>
+      <a-alert v-if="retryError" type="error" role="alert">
+        {{ retryError }}
+        <TroubleshootingLink area="sender-history" :detail="retryError" />
+      </a-alert>
     </a-modal>
   </main>
 </template>
 
 <style scoped>
-.history-columns { display: grid; align-items: start; grid-template-columns: minmax(235px, .85fr) minmax(0, 1.65fr); gap: 18px; }
+.history-columns { display: grid; align-items: start; grid-template-columns: minmax(225px, .78fr) minmax(0, 1.65fr); gap: 16px; }
+.task-list { padding: 0; overflow: hidden; }
+.task-list > .section-head { padding: 16px 18px; border-bottom: 1px solid var(--console-border); }
 .section-head, .pager, .record-head, .detail-tools { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .section-head h2, .section-head h3, .detail-part h3 { margin: 0; }
 .section-head small, .meta, .record small, .pager, .timeline small, .model-log small, .health-grid dt {
@@ -280,36 +299,42 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
   font-size: 12px;
 }
 .meta { margin: 7px 0; }
+.task-id { display: flex; align-items: baseline; gap: 8px; color: var(--console-muted); font-size: 12px; margin: 0; }
+.task-id code { min-width: 0; font-size: 11px; overflow-wrap: anywhere; }
 .empty { text-align: center; color: var(--console-muted); padding: 24px 8px; }
 .empty h2, .empty strong { color: var(--console-ink); }
 .record-list, .timeline, .model-log { list-style: none; padding: 0; margin: 12px 0; }
-.record-list { max-height: 65vh; overflow-y: auto; }
+.record-list { max-height: 65vh; overflow-y: auto; margin: 0; }
+.record-list li + li { border-top: 1px solid var(--console-border); }
 .record {
   width: 100%;
   text-align: start;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 0;
+  border-radius: 0;
   background: transparent;
-  padding: 12px 10px;
+  padding: 12px 18px;
   color: var(--console-ink);
   overflow-wrap: anywhere;
 }
-.record:hover { background: #f5f7fb; }
-.record[aria-pressed=true] { background: #edf2ff; border-color: #d8e3ff; }
+.record:hover { background: var(--console-canvas); }
+.record[aria-pressed=true] { background: color-mix(in srgb, var(--console-accent) 9%, white); box-shadow: inset 3px 0 var(--console-accent); }
+.record:focus-visible { outline-offset: -3px; }
 .record-head { align-items: flex-start; }
 .record-head strong { min-width: 0; }
 .record small { display: block; margin-top: 3px; }
-.record-state { flex: none; font-size: 11px; padding: 2px 7px; border-radius: 4px; color: #546174; background: #edf0f4; }
+.record-state { flex: none; font-size: 12px; padding: 1px 8px; border-radius: 12px; color: var(--console-muted); background: var(--console-canvas); }
 .record-state[data-state=completed] { color: #21654c; background: #e5f4ec; }
 .record-state[data-state=failed] { color: #ae3434; background: #fcecec; }
 .record-state[data-state=uncertain] { color: #86581b; background: #fff1d9; }
-.record-state[data-state=running] { color: var(--console-accent); background: #e5edff; }
+.record-state[data-state=running] { color: #1a5d77; background: #e5f2f4; }
 .pager, .detail-part, .model-details { border-top: 1px solid var(--console-border); padding-top: 15px; }
 .task-detail { min-width: 0; overflow-wrap: anywhere; }
+.pager { padding: 10px 14px; }
 .detail-part, .model-details, .detail-tools { margin-top: 17px; }
 .detail-tools { justify-content: flex-start; flex-wrap: wrap; }
-.trigger, pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f7fa; padding: 10px 12px; border-radius: 7px; }
-.timeline li { position: relative; margin-left: 5px; padding: 0 0 17px 18px; border-left: 1px solid #dce3f0; }
+.detail-tools a { padding: 6px 12px; background: var(--console-accent); color: white; font-size: 13px; font-weight: 600; border-radius: 6px; }
+.trigger, pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--console-canvas); padding: 10px 12px; border-radius: 7px; }
+.timeline li { position: relative; margin-left: 5px; padding: 0 0 17px 18px; border-left: 1px solid var(--console-border); }
 .timeline li:last-child { border-color: transparent; padding-bottom: 0; }
 .timeline li::before {
   content: '';
@@ -319,13 +344,14 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #8094ba;
+  background: var(--console-accent);
 }
 .timeline p { margin: 2px 0; white-space: pre-wrap; }
 summary { cursor: pointer; }
 .model-details > summary, .environment > summary { font-weight: 600; }
+.model-details { padding: 10px 14px; background: var(--console-canvas); border: 1px solid var(--console-border); border-radius: 8px; }
 .timeline details, .model-log details { font-size: 12px; color: var(--console-muted); margin-top: 6px; }
-.model-log li { padding: 10px 12px; background: #f7f8fa; border-radius: 8px; margin-top: 7px; }
+.model-log li { padding: 10px 12px; background: white; border-radius: 8px; margin-top: 7px; }
 .model-log small, .health-grid small { display: block; }
 pre { margin: 6px 0 0; max-height: 320px; overflow: auto; background: white; }
 img { display: block; max-width: 100%; max-height: 60vh; margin-top: 8px; }
@@ -335,9 +361,9 @@ img { display: block; max-width: 100%; max-height: 60vh; margin-top: 8px; }
 .environment > .section-head { margin-top: 10px; }
 .detail-title h2 { min-width: 0; }
 
-@media (max-width: 900px) {
+@media (max-width: 840px) {
   .history-columns { grid-template-columns: 1fr; }
-  .record-list { max-height: 38vh; }
+  .record-list { max-height: min(30vh, 220px); }
   .pager { justify-content: flex-end; }
 }
 </style>

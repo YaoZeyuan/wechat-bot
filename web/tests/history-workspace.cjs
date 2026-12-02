@@ -20,6 +20,8 @@ function transpile(source) {
 }
 
 const cache = {}
+const messageTypes = {}
+new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'messageTypes.ts'), 'utf8')))(messageTypes)
 new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'historyWorkspaceState.ts'), 'utf8')))(cache)
 const expose = '\nreturn { initialize, chooseConversation, applySearch, configureRobot, loadConversations, openConversation, retryMessages, messageAuthor, activeAccount, selected, messages, query, kind, restoredHistory, accountError, listError, messageError, errorRequests, conversations, moreMessages, moreConversations, ordered, timeline, onTimelineMediaLoad, onTimelineScroll, onTimelineWheel };'
 const createSetup = new Function('require', 'exports', transpile(component.descriptor.scriptSetup.content) + expose)
@@ -36,7 +38,13 @@ function page(items, has_more = false, account_ref = 'fixture-account-reference'
 
 function timelineFixture(scrollHeight = 1000, clientHeight = 400) {
   let top = 0
-  const element = { scrollHeight, clientHeight }
+  const element = { scrollHeight, clientHeight, clientTop: 0, rowBottoms: [],
+    getBoundingClientRect: () => ({ top: 0 }),
+    querySelector(selector) {
+      const index = Number(selector.match(/data-message-index="(\d+)"/)?.[1])
+      return this.rowBottoms[index] == null ? null : { getBoundingClientRect: () => ({ bottom: this.rowBottoms[index] - top }) }
+    },
+  }
   Object.defineProperty(element, 'scrollTop', {
     get: () => top,
     set: value => { top = Math.max(0, Math.min(value, element.scrollHeight - element.clientHeight)) },
@@ -46,7 +54,7 @@ function timelineFixture(scrollHeight = 1000, clientHeight = 400) {
 
 function harness(options = {}) {
   const route = vue.reactive({ path: '/history', query: options.query || {}, fullPath: '/history' })
-  const calls = { accounts: 0, messages: [], saves: [], pushes: [], lists: [] }
+  const calls = { accounts: 0, messages: [], messagePages: [], saves: [], pushes: [], lists: [] }
   let onUnmount
   let closed = false
   const account = options.account || accountA
@@ -54,7 +62,10 @@ function harness(options = {}) {
     localReaderAccounts: async () => { calls.accounts++; return { selected: account, items: [account] } },
     conversations: async (q, kind, offset) => { calls.lists.push({ q, kind, offset }); return options.conversations ? options.conversations(q, kind, offset) : page(groups) },
     conversationDetails: async id => ({ ...groups.find(group => group.id === id), id }),
-    conversationMessages: async (id, offset) => { calls.messages.push({ id, offset }); return options.messages ? options.messages(id, offset) : page([message(id + '-1')]) },
+    conversationMessages: async (id, offset, query, limit) => {
+      calls.messages.push({ id, offset }); calls.messagePages.push({ query, limit })
+      return options.messages ? options.messages(id, offset, query, limit) : page([message(id + '-1')])
+    },
     monitoredGroups: async () => options.configuredGroups || [],
     saveMonitoredGroup: async value => { calls.saves.push(value); return value },
   }
@@ -80,6 +91,7 @@ function harness(options = {}) {
     if (name === './api') return { api, requestIdOf: cause => cause?.requestId }
     if (name === './historyWorkspaceState') return cache
     if (name === './readerContext') return ctx
+    if (name === './messageTypes') return messageTypes
     if (['@arco-design/web-vue', './HistoryMessageBody.vue', './WorkspaceAvatar.vue', './WorkspaceExport.vue', './WorkspaceCsvExport.vue', './TroubleshootingLink.vue'].includes(name)) return {}
     throw new Error('Unexpected setup dependency: ' + name)
   }, {}))
@@ -101,15 +113,20 @@ beforeEach(() => cache.clearHistoryWorkspace())
 test('history and recent summary text identify unknown type codes once and retain known labels and body text', async () => {
   const types = {}
   new Function('exports', transpile(fs.readFileSync(path.join(sourceDirectory, 'messageTypes.ts'), 'utf8')))(types)
-  const filename = path.join(sourceDirectory, 'MessageSummaryText.vue')
-  const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8'), { filename })
-  const script = compiler.compileScript(descriptor, { id: 'summary-regression', inlineTemplate: true })
-  const compiled = {}
-  new Function('require', 'exports', transpile(script.content))(name => {
-    if (name === './messageTypes') return types
-    if (name === 'vue') return vue
-    throw new Error('Unexpected summary dependency: ' + name)
-  }, compiled)
+  function compile(name, dependencies) {
+    const filename = path.join(sourceDirectory, name + '.vue')
+    const { descriptor } = compiler.parse(fs.readFileSync(filename, 'utf8'), { filename })
+    const script = compiler.compileScript(descriptor, { id: 'summary-regression', inlineTemplate: true })
+    const compiled = {}
+    new Function('require', 'exports', transpile(script.content))(key => {
+      if (key === 'vue') return vue
+      if (Object.hasOwn(dependencies, key)) return dependencies[key]
+      throw new Error('Unexpected summary dependency: ' + key)
+    }, compiled)
+    return compiled
+  }
+  const emoji = compile('TextWithEmoji', { './api': { readerImageUrl: url => url } })
+  const compiled = compile('MessageSummaryText', { './messageTypes': types, './TextWithEmoji.vue': emoji })
   const { renderToString } = require('vue/server-renderer')
   const packed = subtype => 49 + subtype * 2 ** 32
   const cases = [
@@ -152,6 +169,18 @@ test('ordinary sender fallbacks are unchanged even when the text mentions a pat'
   assert.equal(app.vm.messageAuthor({ ...ordinary, sender: { username: 'friend', display_name: '阿青' } }), '阿青')
   app.vm.selected.value = { id: 'friend', name: '私聊联系人', kind: 'private' }
   assert.equal(app.vm.messageAuthor(ordinary), '私聊联系人')
+})
+
+test('history resolves sender identity for older rows missing a direction', t => {
+  const app = harness()
+  t.after(() => app.close())
+  app.vm.activeAccount.value = accountA
+  app.vm.messages.value = [
+    { ...message('1'), direction: undefined, sender: { username: accountA.account } },
+    { ...message('2'), direction: undefined, sender: { username: 'member-only-id' } },
+  ]
+  assert.deepEqual(app.vm.ordered.value.map(row => row.direction), ['in', 'out'])
+  assert.deepEqual(app.vm.ordered.value.map(app.vm.messageAuthor), ['member-only-id', '我'])
 })
 
 test('emoji captions cannot impersonate system notices, and explicit notice flags take precedence', t => {
@@ -339,9 +368,12 @@ test('older-message paging and restored reading positions are not pulled to the 
   const timeline = timelineFixture()
   const app = harness({ query: { session: 'group-a' }, messages: (_id, offset) => {
     if (offset === 0) return page([message('m3'), message('m2')], true)
-    timeline.scrollHeight = 1400
     return page([message('m1')])
   } })
+  const stopHeight = vue.watch(() => app.vm.messages.value.length, length => {
+    if (length === 3) timeline.scrollHeight = 1400
+  }, { flush: 'sync' })
+  t.after(stopHeight)
   t.after(() => app.close())
   app.vm.timeline.value = timeline
   await app.vm.initialize(); await settle()
@@ -364,4 +396,73 @@ test('older-message paging and restored reading positions are not pulled to the 
   restoredTimeline.scrollHeight = 2000
   await restored.vm.onTimelineMediaLoad()
   assert.equal(restoredTimeline.scrollTop, 500, 'restored history stays at the retained position')
+})
+
+test('200-row pages prefetch below 50 remaining rows and preserve scrolling during the request', async t => {
+  const account = { ...accountA, account_ref: 'a'.repeat(24) }
+  const timeline = timelineFixture(10000)
+  const rows = (newest, count) => Array.from({ length: count }, (_, index) => message(String(newest - index)))
+  let resolveOlder
+  const app = harness({ account, query: { session: 'group-a' }, messages: (_id, offset, query, limit) => {
+    assert.equal(limit, 200)
+    if (offset === 0) return { ...page(rows(450, 200), true), next_cursor: 'older-251' }
+    if (offset === 200) {
+      assert.equal(query.cursor, 'older-251')
+      return new Promise(resolve => { resolveOlder = resolve })
+    }
+    assert.equal(offset, 400)
+    assert.equal(query.cursor, 'older-51')
+    return page(rows(50, 50))
+  } })
+  t.after(() => app.close())
+  app.vm.timeline.value = timeline
+  const stopHeight = vue.watch(() => app.vm.messages.value.length, length => {
+    timeline.scrollHeight = Math.max(10000, 10000 + (length - 200) * 50)
+    // Deliberately uneven row heights: the trigger is a count, never a fixed pixel margin.
+    timeline.rowBottoms = Array.from({ length }, (_, index) => 100 + index * 20 + (index >= 25 ? 300 : 0))
+  }, { flush: 'sync' })
+  t.after(stopHeight)
+  await app.vm.initialize(); await settle()
+  assert.equal(app.calls.messages.length, 1, 'opening must not prefetch')
+  timeline.scrollTop = timeline.rowBottoms[49]
+  app.vm.onTimelineScroll()
+  assert.equal(app.calls.messages.length, 1, 'exactly 50 rows above the viewport does not prefetch')
+  timeline.scrollTop -= 2
+  app.vm.onTimelineScroll()
+  assert.equal(app.calls.messages.length, 2)
+  app.vm.onTimelineWheel({ deltaY: -100 })
+  timeline.scrollTop = 111
+  app.vm.onTimelineScroll()
+  assert.equal(app.calls.messages.length, 2, 'in-flight scrolling cannot duplicate the request')
+  resolveOlder({ ...page(rows(250, 200), true), next_cursor: 'older-51' })
+  await settle()
+  assert.equal(timeline.scrollTop, 10111, 'anchor uses the final in-flight position plus the new page height')
+  app.vm.onTimelineScroll()
+  assert.equal(app.calls.messages.length, 2, 'the programmatic anchor adjustment cannot prefetch again')
+  await app.vm.openConversation(app.vm.selected.value, true); await settle()
+  assert.equal(app.vm.messages.value.length, 450)
+  assert.equal(new Set(app.vm.messages.value.map(row => row.messageId)).size, 450)
+  assert.deepEqual(app.vm.ordered.value.map(row => Number(row.messageId)), Array.from({ length: 450 }, (_, index) => index + 1))
+  assert.equal(app.vm.moreMessages.value, false)
+  assert.deepEqual(app.calls.messagePages.map(row => row.limit), [200, 200, 200])
+})
+
+test('an old prefetch response cannot append after switching conversations', async t => {
+  const timeline = timelineFixture()
+  timeline.rowBottoms = [100, 200]
+  let resolveOlder
+  const app = harness({ query: { session: 'group-a' }, messages: (id, offset) => {
+    if (id === 'group-b') return page([message('group-b-only')])
+    if (offset === 0) return page([message('a2'), message('a1')], true)
+    return new Promise(resolve => { resolveOlder = resolve })
+  } })
+  t.after(() => app.close())
+  app.vm.timeline.value = timeline
+  await app.vm.initialize(); await settle()
+  app.vm.onTimelineWheel({ deltaY: -100 })
+  assert.equal(app.calls.messages.length, 2)
+  await app.vm.chooseConversation(groups[1]); await settle()
+  resolveOlder(page([message('old-a')]))
+  await settle()
+  assert.deepEqual(app.vm.messages.value.map(row => row.messageId), ['group-b-only'])
 })

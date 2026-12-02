@@ -59,6 +59,12 @@ EVENTS = {
     "adb_wireless_timeout": "无线调试超时", "adb_wireless_result": "无线调试操作完成",
     "adb_restart_started": "开始重启 ADB", "adb_restart_finished": "已重启 ADB",
     "adb_restart_failed": "重启 ADB 失败", "adb_stop_unconfirmed": "ADB 停止状态待确认",
+    "chat_history_step": "聊天记录读取步骤",
+    "chat_history_read": "聊天记录读取完成", "chat_history_read_failed": "聊天记录读取失败",
+}
+HISTORY_STEPS = {
+    "account_source", "message_query", "shard_query_decode", "sender_profiles",
+    "verify_query_account", "media", "avatar_links", "verify_response_account",
 }
 ERROR_TYPES = {
     "TimeoutError", "ConnectTimeout", "ReadTimeout", "HTTPError", "URLError", "OSError",
@@ -72,7 +78,7 @@ BUSINESS_STATES = {
     "queued", "pending", "ready", "running", "completed", "acknowledged", "failed",
     "uncertain", "unknown", "sending", "sent", "checked", "succeeded", "error",
 }
-REF_KEYS = ("http_request_id", "job_id", "model_request_id", "delivery_id", "run_id")
+REF_KEYS = ("trace_id", "http_request_id", "job_id", "model_request_id", "delivery_id", "run_id")
 PHASE_LABELS = {"request": "输入参数", "result": "返回结果", "rows": "SQL 结果行", "error": "处理失败"}
 
 
@@ -98,6 +104,10 @@ def _iso(value):
 
 def _valid(value, pattern):
     return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+def _milliseconds(value):
+    return value if type(value) in (float, int) and 0 <= value <= 10**11 and math.isfinite(value) else None
 
 
 def _history_ids():
@@ -147,6 +157,11 @@ def _event(raw, identifier, tasks, routes, *, include_capture_error=False):
               or event == "trial_penalties_skipped")
     old_id = data.get("request_id")
     http_id = _valid(data.get("http_request_id"), r"[a-f0-9]{32}") or _valid(old_id, r"[a-f0-9]{32}")
+    trace_id = _valid(data.get("trace_id"), r"[a-f0-9]{32}") or http_id
+    step = data.get("step")
+    step = step if event == "chat_history_step" and isinstance(step, str) and step in HISTORY_STEPS else None
+    if step:
+        summary = f"聊天记录读取 · {step}"
     model_id = (_valid(old_id, UUID_PATTERN + "(?::" + UUID_PATTERN + ")?")
                 if module == "wechat_bot.ai_chat" else None)
     job_candidate = (model_id or "").partition(":")[0] or _valid(old_id, UUID_PATTERN)
@@ -160,7 +175,7 @@ def _event(raw, identifier, tasks, routes, *, include_capture_error=False):
     if duration is None and type(data.get("elapsed_seconds")) in (float, int):
         seconds = data["elapsed_seconds"]
         duration = seconds * 1000 if 0 <= seconds <= 10**8 else None
-    duration = duration if type(duration) in (float, int) and 0 <= duration <= 10**11 and math.isfinite(duration) else None
+    duration = _milliseconds(duration)
     error = data.get("error_type")
     error = error if isinstance(error, str) and error in ERROR_TYPES else None
     model = _valid(data.get("model"), r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,95}") if module == "wechat_bot.ai_chat" else None
@@ -173,6 +188,10 @@ def _event(raw, identifier, tasks, routes, *, include_capture_error=False):
         "http_status": http_status, "business_status": business, "http_request_id": http_id,
         "job_id": job_id, "model_request_id": model_id, "delivery_id": delivery, "error_type": error,
         "duration_ms": duration, "model": model,
+        "trace_id": trace_id, "step": step,
+        "step_during_ms": _milliseconds(data.get("step_during_ms")) if step else None,
+        "total_during_ms": _milliseconds(data.get("total_during_ms"))
+        if step or event in {"http_request", "chat_history_read", "chat_history_read_failed"} else None,
         "provider": provider if provider in ("deepseek", "doubao", "compatible") else None,
     }
     run = _valid(data.get("business_run_id"), RUN_ID)
@@ -243,6 +262,7 @@ def _business_summary(row):
         "summary": f'{row["operation"]} · {PHASE_LABELS.get(row["phase"], row["phase"])}',
         "stage": "业务记录", "failed": failed, "business_status": "failed" if failed else None,
         "http_request_id": row["http_request_id"], "error_type": row["error_type"],
+        "trace_id": _valid(row["http_request_id"], r"[a-f0-9]{32}"),
         "duration_ms": row["duration_ms"], "run_id": row["run_id"], "operation_id": row["operation_id"],
         "payload_bytes": row["size"], "http_status": None, "job_id": None, "model_request_id": None,
         "delivery_id": None, "model": None, "provider": None,
@@ -310,20 +330,25 @@ def list_events(start: str | None = None, end: str | None = None, level: str = "
                 reference: Annotated[str, Query(max_length=100)] = "", failed_only: bool = False,
                 cursor: str | None = None, limit: Annotated[int, Query(ge=1, le=100)] = 50,
                 source: str = "system",
-                routes: RouteTemplates = frozenset(), request: Request = None, response: Response = None):
+                routes: RouteTemplates = frozenset(), request: Request = None, response: Response = None,
+                trace_id: Annotated[str, Query(max_length=32)] = ""):
     lower, upper = _iso(start), _iso(end)
     if (start and not lower) or (end and not upper) or (lower and upper and lower > upper):
         raise HTTPException(422, "请指定有效的带时区时间范围")
     if level and level.lower() not in LEVELS:
         raise HTTPException(422, "不支持此日志级别")
+    if trace_id and not _valid(trace_id, r"[a-f0-9]{32}"):
+        raise HTTPException(422, "链路编号应为完整的 32 位十六进制 trace_id")
     if source == "business":
+        if trace_id and reference and reference != trace_id:
+            raise HTTPException(422, "业务记录的链路编号与其他关联编号请分别查询")
         _local_business_access(request, response)
         if cursor and not EVENT_ID.fullmatch(cursor):
             raise HTTPException(422, "业务日志分页位置无效")
         store = business_log_store()
         rows, next_cursor = _business_call(
             store.events, cursor=cursor, limit=limit, start=lower, end=upper,
-            level=level.lower(), module=module, event=event, reference=reference, failed_only=failed_only,
+            level=level.lower(), module=module, event=event, reference=trace_id or reference, failed_only=failed_only,
         )
         return {"items": [_business_summary(row) for row in rows],
                 "next_cursor": next_cursor, "recording_error": store.last_error}
@@ -347,6 +372,8 @@ def list_events(start: str | None = None, end: str | None = None, level: str = "
             continue
         if reference and not any(row.get(key) is not None and str(row[key]) == reference for key in REF_KEYS):
             continue
+        if trace_id and row.get("trace_id") != trace_id:
+            continue
         if len(items) == limit:
             return {"items": items, "next_cursor": items[-1]["id"]}
         items.append(row)
@@ -361,8 +388,9 @@ def event_detail(identifier: str, routes: RouteTemplates = frozenset(), request:
         _local_business_access(request, response)
         store = business_log_store()
         row = _business_call(store.event, identifier)
-        # Same run, including records from other days or volumes.
-        related, _ = _business_call(store.events, reference=row["run_id"], limit=21)
+        # Request chains take precedence; legacy records retain their run lookup.
+        trace_id = _valid(row["http_request_id"], r"[a-f0-9]{32}")
+        related, _ = _business_call(store.events, reference=trace_id or row["run_id"], limit=21)
         return {"event": _business_summary(row), "repository_path": str(REPOSITORY),
                 "related": [_business_summary(item) for item in related if item["id"] != identifier][:20],
                 "recording_error": store.last_error if row["run_id"] == store.last_error_run else None}
@@ -372,7 +400,8 @@ def event_detail(identifier: str, routes: RouteTemplates = frozenset(), request:
                 for key, raw in _lines() if key == identifier), None)
     if row is None:
         _gone()
-    refs = {key: row[key] for key in REF_KEYS if row.get(key) is not None}
+    refs = ({"trace_id": row["trace_id"]} if row.get("trace_id")
+            else {key: row[key] for key in REF_KEYS if row.get(key) is not None})
     related = []
     if refs:
         for key, raw in _lines():

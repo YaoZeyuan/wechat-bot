@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import TroubleshootingLink from './TroubleshootingLink.vue'
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { refreshReaderContext } from './readerContext'
@@ -28,7 +29,7 @@ onMounted(enter)
       <p class="sub">{{ error ? '请确认 API 服务已经启动，然后重新连接。' : '正在确认本地账号和已有读取配置。' }}</p>
       <div v-if="busy" class="entry-loader" role="status">正在检查账号…</div>
       <template v-if="error">
-        <p class="message error" role="alert">{{ error }}</p>
+        <p class="message error" role="alert">{{ error }} <TroubleshootingLink area="general" :detail="error" /></p>
         <div class="row"><a-button type="primary" :loading="busy" @click="enter">重新连接</a-button><RouterLink to="/setup">进入账号与读取</RouterLink></div>
         <details class="diagnostic"><summary>服务启动说明</summary><p>在项目根目录运行 <code>uv run dev-server</code>，保持终端运行。前端默认连接本机 8000 端口。</p></details>
       </template>

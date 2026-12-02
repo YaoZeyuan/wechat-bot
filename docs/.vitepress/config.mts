@@ -3,30 +3,31 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   lang: 'zh-CN',
   title: '群聊机器人工作台',
-  description: '用示例群读第一段微信聊天，学习导出记录、接入 Agent 与排查回复失败。',
+  description: '在自己的 Windows 电脑上查看微信聊天、导出记录与名单，了解如何接入 Agent 和排查回复失败。',
   srcDir: 'pages',
   themeConfig: {
     siteTitle: 'wechat-bot 文档',
     nav: [
-      { text: '指南', link: '/first-chat', activeMatch: '^/(first-chat|getting-started|workspace-exports|message-flow|configuration)' },
-      { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows)' },
+      { text: '指南', link: '/getting-started', activeMatch: '^/(first-chat|getting-started|workspace-exports|message-flow|configuration)' },
+      { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows|workbench-delivery)' },
       { text: '参考', link: '/history-mcp', activeMatch: '^/(history-mcp|runtime-observability)' },
       { text: '排障', link: '/troubleshooting' },
     ],
     sidebar: [
       { text: '开始使用', items: [
-        { text: '读一段示例聊天', link: '/first-chat' },
         { text: '连接本机微信', link: '/getting-started' },
       ] },
       { text: '使用工作台', items: [
         { text: '导出聊天记录与名单', link: '/workspace-exports' },
         { text: '让测试群回复一次审判', link: '/message-flow' },
         { text: '配置与作用范围', link: '/configuration' },
+        { text: '体验示例群聊', link: '/first-chat' },
       ] },
       { text: '开发指南', items: [
         { text: '第一次调用群聊工具', link: '/agent-tools' },
         { text: '编写和预览用户插件', link: '/workspace-plugins' },
         { text: '工作台怎样处理消息', link: '/platform-flows' },
+        { text: '一次工作台改版的交付记录', link: '/workbench-delivery' },
       ] },
       { text: '参考', items: [
         { text: '群聊历史 MCP', link: '/history-mcp' },

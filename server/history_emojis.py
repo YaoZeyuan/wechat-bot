@@ -185,6 +185,12 @@ def _resource(source, session_id, message_id):
     match = re.fullmatch(r"(message_[0-9]{1,10}):([0-9]{1,19})", message_id)
     if not match or int(match[2]) > 2**63 - 1:
         return None
+    prepared = getattr(source, "prepared_media_row", None)
+    row = prepared(session_id, message_id) if prepared else NotImplemented
+    if row is not NotImplemented:
+        if row is None or row["local_type"] & 0xFFFFFFFF != 47:
+            return None
+        return SqlCipherReader.emoji_attributes(row["message_content"] or row["compress_content"])
     path = source.root.resolve() / "message" / (match[1] + ".db")
     if path.resolve() != path or not path.is_file():
         return None

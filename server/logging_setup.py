@@ -77,7 +77,7 @@ def configure_logging(log_dir: Path | None = None, *, write_file: bool = True):
         log_dir.mkdir(parents=True, exist_ok=True)
         enable_business_logging(log_dir)
         handlers["file"] = {
-            "class": "logging.handlers.RotatingFileHandler", "formatter": "json",
+            "class": "server.batched_file_handler.BatchedRotatingFileHandler", "formatter": "json",
             "filename": str(log_dir / "server.log"), "encoding": "utf-8",
             "maxBytes": 5 * 1024 * 1024, "backupCount": 3,
         }

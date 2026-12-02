@@ -140,6 +140,7 @@ export interface ReaderProfileCard {
   name: string
   subtitle?: string
   avatar_url?: string
+  verified?: boolean
 }
 
 export interface ActivityMessage {
@@ -193,7 +194,7 @@ export interface HistoryMessage extends ActivityMessage {
   kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'channel_post' | 'voice' | 'video' | 'location_share' | 'location' | 'transfer' | 'other' | MessageCardKind
   quotes?: { sender: string; text: string }[]
   forwarded?: { depth: number; sender: string; time: string; text: string; quotes: { sender: string; text: string }[] }[]
-  link?: { url: string; title: string; description: string; source: string; cover: string } | null
+  link?: { url: string; title: string; description: string; source: string; cover: string; local_cover?: string } | null
   file_name?: string | null
   type_code: number
   sender: { username: string | null; display_name: string | null; avatar_url?: string; group_nickname?: string;
@@ -206,7 +207,10 @@ export interface HistoryMessage extends ActivityMessage {
   profile_card?: ReaderProfileCard | null
 }
 
-export function isVideoMessage(message: HistoryMessage | RecentReaderMessage) {
+export type ReaderMessageContent = Omit<RecentReaderMessage, 'session_id' | 'source_message_id' | 'timestamp_ms' | 'sender'>
+  & Pick<HistoryMessage, 'quotes' | 'forwarded' | 'link' | 'file_name'>
+
+export function isVideoMessage(message: ReaderMessageContent) {
   return !!message.video_card || message.kind === 'video' || (message.type_code ?? 0) % 4294967296 === 43
     || /^视频(?:$|\s*[:：])/.test(message.message_label || '')
 }
@@ -475,8 +479,8 @@ export const api = {
     request<{ items: Conversation[]; has_more: boolean }>(
       `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset), ...(account_ref ? { account_ref } : {}) })}`,
     ),
-  conversationMessages: (session_id: string, offset: number, query?: HistoryQuery) => {
-    const params = new URLSearchParams({ session_id, offset: String(offset) })
+  conversationMessages: (session_id: string, offset: number, query?: HistoryQuery, limit = 200) => {
+    const params = new URLSearchParams({ session_id, offset: String(offset), limit: String(limit) })
     if (query) for (const [key, value] of Object.entries(query)) {
       if (value != null && value !== '') params.set(key, String(value))
     }

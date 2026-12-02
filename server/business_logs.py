@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import base64
+import atexit
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Mapping
-from contextlib import closing, contextmanager
+from collections import deque
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from threading import Condition, Lock, RLock, Thread
 from time import perf_counter
 from uuid import uuid4
 
@@ -22,6 +27,10 @@ SEGMENT_NAME = re.compile(r"\d{4}-\d{2}-\d{2}\.\d+\.log")
 EVENT_ID = re.compile(r"b-[a-f0-9]{32}")
 RUN_ID = re.compile(r"[a-f0-9]{32}")
 DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "local-data/logs/business"
+DEFAULT_SQL_LOG_BATCH_SIZE = 100
+DEFAULT_FLUSH_INTERVAL = 5.0
+DEFAULT_WRITE_BATCH_SIZE = 1000
+DEFAULT_PENDING_BYTES = 64 * 1024 * 1024
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS segments (
     name TEXT PRIMARY KEY, day TEXT NOT NULL, volume INTEGER NOT NULL, size INTEGER NOT NULL
@@ -52,6 +61,15 @@ class LogMissing(Exception):
     """An indexed payload is absent or damaged."""
 
 
+@dataclass(frozen=True)
+class _LogEntry:
+    event: dict
+    payload: bytes
+    day: date
+    queued_at: float = 0.0
+    order: int = 0
+
+
 def _json_value(value):
     if isinstance(value, (bytes, bytearray, memoryview)):
         return {"encoding": "base64", "data": base64.b64encode(value).decode("ascii")}
@@ -79,11 +97,14 @@ class BusinessLog:
         self.last_error: str | None = None
         self.last_error_run: str | None = None
         self._prepared = False
+        self._write_lock = RLock()
 
     @contextmanager
     def _write(self):
-        self.root.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(self.index, timeout=10)) as db, db:
+        with self._write_lock, ExitStack() as stack:
+            self.root.mkdir(parents=True, exist_ok=True)
+            db = stack.enter_context(closing(sqlite3.connect(self.index, timeout=10)))
+            stack.enter_context(db)
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             if not self._prepared:
@@ -119,81 +140,131 @@ class BusinessLog:
             stream.truncate()
             stream.flush()
 
-    def append(self, operation, operation_id, run_id, phase, value, *, request_id=None,
-               error_type=None, duration_ms=None):
+    def _prepare_entry(self, operation, operation_id, run_id, phase, value, *, request_id=None,
+                       error_type=None, duration_ms=None):
         now = self.now()
         day = now.astimezone(BEIJING).date()
         timestamp = now.astimezone(timezone.utc).isoformat(timespec="microseconds")
         payload = (json.dumps(value, ensure_ascii=False, default=_json_value, separators=(",", ":")) + "\n").encode("utf-8")
-        event_id = "b-" + uuid4().hex
-        with self._write() as db:
-            seq = db.execute(
-                """INSERT INTO events(id, run_id, operation_id, operation, phase, timestamp,
-                                      http_request_id, error_type, duration_ms, size)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (event_id, run_id, operation_id, operation, phase, timestamp, request_id,
-                 error_type, duration_ms, len(payload)),
-            ).lastrowid
-            last = db.execute("SELECT volume, size FROM segments WHERE day=? ORDER BY volume DESC LIMIT 1",
-                              (day.isoformat(),)).fetchone()
-            volume, used = last if last else (1, 0)
-            position = 0
-            ordinal = 0
-            while position < len(payload):
-                if used >= self.max_volume:
-                    volume, used = volume + 1, 0
-                name = f"{day.isoformat()}.{volume:04d}.log"
-                length = min(len(payload) - position, self.max_volume - used)
-                self._part(name, used, payload[position:position + length])
-                db.execute(
-                    """INSERT INTO segments(name, day, volume, size) VALUES (?, ?, ?, ?)
-                       ON CONFLICT(name) DO UPDATE SET size=excluded.size""",
-                    (name, day.isoformat(), volume, used + length),
-                )
-                db.execute(
-                    "INSERT INTO parts(event_seq, ordinal, segment, position, size) VALUES (?, ?, ?, ?, ?)",
-                    (seq, ordinal, name, used, length),
-                )
-                used += length
-                position += length
-                ordinal += 1
-            self._prune(db, day)
-        return event_id
+        return _LogEntry({
+            "id": "b-" + uuid4().hex, "run_id": run_id, "operation_id": operation_id,
+            "operation": operation, "phase": phase, "timestamp": timestamp,
+            "http_request_id": request_id, "error_type": error_type, "duration_ms": duration_ms,
+            "size": len(payload),
+        }, payload, day)
+
+    def _append_entries(self, entries):
+        """Commit one batch, opening each payload segment only once per transaction."""
+        if not entries:
+            return
+        with self._write_lock:
+            with self._write() as db:
+                days, streams = {}, {}
+                with ExitStack() as files:
+                    for entry in entries:
+                        event, payload, day = entry.event, entry.payload, entry.day.isoformat()
+                        seq = db.execute(
+                            """INSERT INTO events(id, run_id, operation_id, operation, phase, timestamp,
+                                                  http_request_id, error_type, duration_ms, size)
+                               VALUES (:id, :run_id, :operation_id, :operation, :phase, :timestamp,
+                                       :http_request_id, :error_type, :duration_ms, :size)""", event,
+                        ).lastrowid
+                        if day not in days:
+                            last = db.execute("SELECT volume, size FROM segments WHERE day=? ORDER BY volume DESC LIMIT 1", (day,)).fetchone()
+                            days[day] = tuple(last) if last else (1, 0)
+                        volume, used = days[day]
+                        position = ordinal = 0
+                        while position < len(payload):
+                            if used >= self.max_volume:
+                                volume, used = volume + 1, 0
+                            name = f"{day}.{volume:04d}.log"
+                            length = min(len(payload) - position, self.max_volume - used)
+                            if name not in streams:
+                                path = self.root / name
+                                stream = files.enter_context(path.open("r+b" if path.exists() else "w+b"))
+                                if stream.seek(0, 2) < used:
+                                    raise LogMissing("日志分卷长度小于索引")
+                                stream.seek(used)
+                                streams[name] = stream
+                            streams[name].write(memoryview(payload)[position:position + length])
+                            db.execute(
+                                """INSERT INTO segments(name, day, volume, size) VALUES (?, ?, ?, ?)
+                                   ON CONFLICT(name) DO UPDATE SET size=excluded.size""",
+                                (name, day, volume, used + length),
+                            )
+                            db.execute("INSERT INTO parts(event_seq, ordinal, segment, position, size) VALUES (?, ?, ?, ?, ?)",
+                                       (seq, ordinal, name, used, length))
+                            used += length
+                            position += length
+                            ordinal += 1
+                        days[day] = (volume, used)
+                    for stream in streams.values():
+                        stream.truncate()
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                removed = self._prune(db, max(entry.day for entry in entries))
+            try:
+                self._remove_segments(removed)
+            except Exception as exc:
+                # The batch is already committed; never retry its event UUIDs.
+                self.last_error = f"无法清理过期日志分卷：{type(exc).__name__}: {exc}"
+
+    def append(self, operation, operation_id, run_id, phase, value, *, request_id=None,
+               error_type=None, duration_ms=None):
+        entry = self._prepare_entry(operation, operation_id, run_id, phase, value,
+                                    request_id=request_id, error_type=error_type, duration_ms=duration_ms)
+        self._append_entries([entry])
+        return entry.event["id"]
 
     def maintain(self):
-        with self._write() as db:
-            self._prune(db, self.now().astimezone(BEIJING).date())
-            sizes = dict(db.execute("SELECT name, size FROM segments"))
-            for path in self.root.glob("*.log"):
-                if not SEGMENT_NAME.fullmatch(path.name):
-                    continue
-                try:
-                    if path.name not in sizes:
-                        path.unlink()
-                    elif path.stat().st_size > sizes[path.name]:
-                        with path.open("r+b") as stream:
-                            stream.truncate(sizes[path.name])
-                except OSError as exc:
-                    self.last_error = f"无法修复日志分卷 {path.name}：{type(exc).__name__}: {exc}"
+        with self._write_lock:
+            with self._write() as db:
+                removed = self._prune(db, self.now().astimezone(BEIJING).date())
+            self._remove_segments(removed)
+            with self._write() as db:
+                sizes = dict(db.execute("SELECT name, size FROM segments"))
+                for path in self.root.glob("*.log"):
+                    if not SEGMENT_NAME.fullmatch(path.name):
+                        continue
+                    try:
+                        if path.name not in sizes:
+                            path.unlink()
+                        elif path.stat().st_size > sizes[path.name]:
+                            with path.open("r+b") as stream:
+                                stream.truncate(sizes[path.name])
+                    except OSError as exc:
+                        self.last_error = f"无法修复日志分卷 {path.name}：{type(exc).__name__}: {exc}"
 
     def _prune(self, db, today):
         oldest = (today - timedelta(days=self.retention_days - 1)).isoformat()
         segments = db.execute("SELECT * FROM segments ORDER BY day, volume").fetchall()
         remaining = sum(row["size"] for row in segments)
+        removed = []
         for segment in segments:
             if segment["day"] >= oldest and remaining <= self.max_total:
                 break
             name = segment["name"]
             if not SEGMENT_NAME.fullmatch(name):
                 raise LogMissing("日志分卷名称无效")
-            try:
-                (self.root / name).unlink(missing_ok=True)
-            except OSError as exc:
-                self.last_error = f"无法清理日志分卷 {name}：{type(exc).__name__}: {exc}"
-                break
             db.execute("DELETE FROM events WHERE seq IN (SELECT event_seq FROM parts WHERE segment=?)", (name,))
             db.execute("DELETE FROM segments WHERE name=?", (name,))
             remaining -= segment["size"]
+            removed.append(name)
+        return removed
+
+    def _remove_segments(self, names):
+        # Delete only after the index commit, so rollback never loses indexed bytes.
+        if not names:
+            return
+        with self._write() as db:
+            for name in names:
+                # A second process may have reused a segment after the prune commit.
+                if db.execute("SELECT 1 FROM segments WHERE name=?", (name,)).fetchone():
+                    continue
+                try:
+                    (self.root / name).unlink(missing_ok=True)
+                except OSError as exc:
+                    self.last_error = f"无法清理日志分卷 {name}：{type(exc).__name__}: {exc}"
 
     def event(self, event_id):
         with self._read() as db:
@@ -287,6 +358,150 @@ class BusinessLog:
             return {"text": text, "next_offset": next_offset if next_offset < size else None, "total_bytes": size}
 
 
+class BufferedBusinessLog(BusinessLog):
+    """Single background writer; reads never force the 5-second/1000-event batch."""
+
+    def __init__(self, root, *, flush_interval=DEFAULT_FLUSH_INTERVAL,
+                 batch_size=DEFAULT_WRITE_BATCH_SIZE, max_pending_bytes=DEFAULT_PENDING_BYTES, **options):
+        super().__init__(root, **options)
+        if flush_interval <= 0 or batch_size < 1 or max_pending_bytes < 1:
+            raise ValueError("Buffered log limits must be positive")
+        self.flush_interval = flush_interval
+        self.batch_size = batch_size
+        self.max_pending_bytes = max_pending_bytes
+        self._condition = Condition()
+        # Only one producer may serialize while waiting for queue capacity.
+        self._append_lock = Lock()
+        self._queue = deque()
+        self._pending = {}
+        self._pending_bytes = 0
+        self._accepted = self._completed = 0
+        self._closing = False
+        self._stopped = False
+        self._failure = None
+        self._retry_at = 0.0
+        self._worker = Thread(target=self._run, name="business-log-writer", daemon=True)
+        self._worker.start()
+
+    @property
+    def closed(self):
+        with self._condition:
+            return self._closing
+
+    def append(self, operation, operation_id, run_id, phase, value, *, request_id=None,
+               error_type=None, duration_ms=None):
+        with self._append_lock:
+            with self._condition:
+                if self._closing:
+                    raise LogMissing("业务日志已经停止接收")
+            entry = self._prepare_entry(operation, operation_id, run_id, phase, value,
+                                        request_id=request_id, error_type=error_type, duration_ms=duration_ms)
+            with self._condition:
+                # An oversized legitimate event occupies the otherwise empty queue alone.
+                while self._pending and self._pending_bytes + len(entry.payload) > self.max_pending_bytes:
+                    if self._closing:
+                        raise LogMissing("业务日志已经停止接收")
+                    if self._failure:
+                        raise LogMissing("业务日志写入失败，缓存等待恢复：" + self._failure)
+                    self._condition.wait()
+                if self._closing:
+                    raise LogMissing("业务日志已经停止接收")
+                self._accepted += 1
+                entry = replace(entry, queued_at=perf_counter(), order=self._accepted)
+                self._queue.append(entry)
+                self._pending[entry.event["id"]] = entry
+                self._pending_bytes += len(entry.payload)
+                self._condition.notify_all()
+            return entry.event["id"]
+
+    def _run(self):
+        while True:
+            with self._condition:
+                while True:
+                    if not self._queue:
+                        if self._closing:
+                            self._stopped = True
+                            self._condition.notify_all()
+                            return
+                        self._condition.wait()
+                        continue
+                    now = perf_counter()
+                    due = self._queue[0].queued_at + self.flush_interval
+                    if self._closing or (now >= self._retry_at and (len(self._queue) >= self.batch_size or now >= due)):
+                        batch = [self._queue.popleft() for _ in range(min(len(self._queue), self.batch_size))]
+                        break
+                    self._condition.wait(max(0.001, max(due, self._retry_at) - now))
+            try:
+                self._append_entries(batch)
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+                with self._condition:
+                    self._queue.extendleft(reversed(batch))
+                    self._failure = self.last_error = failure
+                    self.last_error_run = batch[0].event["run_id"]
+                    self._retry_at = perf_counter() + self.flush_interval
+                    stopped = self._closing
+                    self._stopped = stopped
+                    self._condition.notify_all()
+                structlog.get_logger("wechat_bot.business").warning(
+                    "business_capture_failed", business_run_id=self.last_error_run,
+                    trace_id=batch[0].event["http_request_id"], capture_error=failure,
+                )
+                if stopped:
+                    return
+            else:
+                with self._condition:
+                    for entry in batch:
+                        self._pending.pop(entry.event["id"], None)
+                        self._pending_bytes -= len(entry.payload)
+                    self._completed = batch[-1].order
+                    self._failure = None
+                    self._condition.notify_all()
+
+    def flush(self, timeout=15.0):
+        """Wait for accepted entries without introducing an early runtime trigger."""
+        with self._condition:
+            target = self._accepted
+            self._condition.wait_for(lambda: self._completed >= target or self._failure or self._stopped, timeout)
+            return self._completed >= target
+
+    def shutdown(self, timeout=15.0):
+        """Stop accepting, then immediately persist the final batch on normal exit."""
+        with self._condition:
+            self._closing = True
+            self._condition.notify_all()
+        self._worker.join(timeout)
+        with self._condition:
+            complete = self._stopped and not self._pending
+            if not complete and not self.last_error:
+                self.last_error = "等待业务日志写入完成超时，仍有缓存未持久化"
+            return complete
+
+    def event(self, event_id):
+        with self._condition:
+            pending = self._pending.get(event_id)
+        return {"seq": None, **pending.event} if pending is not None else super().event(event_id)
+
+    def payload(self, event_id, offset, limit):
+        with self._condition:
+            pending = self._pending.get(event_id)
+        if pending is None:
+            return super().payload(event_id, offset, limit)
+        size = len(pending.payload)
+        if not 0 <= offset <= size:
+            raise ValueError("分页位置超出日志长度")
+        raw = pending.payload[offset:offset + limit]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data":
+                raise ValueError("分页位置无效，请使用上页返回的字节偏移") from exc
+            raw = raw[:exc.start]
+            text = raw.decode("utf-8")
+        next_offset = offset + len(raw)
+        return {"text": text, "next_offset": next_offset if next_offset < size else None, "total_bytes": size}
+
+
 _store: BusinessLog | None = None
 _operation: ContextVar[BusinessOperation | None] = ContextVar("business_operation", default=None)
 
@@ -297,16 +512,25 @@ def business_log_store():
 
 def enable_business_logging(log_dir=None):
     global _store
-    if log_dir is None and _store is not None:
+    if log_dir is None and _store is not None and not getattr(_store, "closed", False):
         return _store
     root = Path(log_dir) / "business" if log_dir is not None else DEFAULT_ROOT
-    if _store is None or _store.root != root:
-        _store = BusinessLog(root)
+    if _store is None or _store.root != root or getattr(_store, "closed", False):
+        if isinstance(_store, BufferedBusinessLog):
+            _store.shutdown()
+        _store = BufferedBusinessLog(root)
         try:
             _store.maintain()
         except (OSError, sqlite3.Error, LogMissing) as exc:
             _store.last_error = f"{type(exc).__name__}: {exc}"
     return _store
+
+
+def shutdown_business_logging(timeout=15.0):
+    return _store.shutdown(timeout) if isinstance(_store, BufferedBusinessLog) else True
+
+
+atexit.register(lambda: shutdown_business_logging(timeout=None))
 
 
 class BusinessOperation:
@@ -372,10 +596,10 @@ def execute_business_sql(connection, sql, params=(), *, record_columns=None):
         return wrapped
 
 
-def iter_sql_rows(cursor, batch_size):
+def iter_sql_rows(cursor, batch_size, *, log_batch_size=DEFAULT_SQL_LOG_BATCH_SIZE):
     """Use batched SQLite reads while recording rows as they are consumed."""
     if isinstance(cursor, BusinessCursor):
-        return cursor.iter_rows(batch_size)
+        return cursor.iter_rows(batch_size, log_batch_size=log_batch_size)
     return _fetch_batches(cursor, batch_size)
 
 
@@ -394,11 +618,17 @@ class BusinessCursor:
         self.indexes = [index for index, column in enumerate(columns) if column in allowed]
         self.columns = [columns[index] for index in self.indexes]
 
-    def _rows(self, rows):
-        values = [[row[column] for column in self.columns] if isinstance(row, Mapping)
-                  else [row[index] for index in self.indexes] for row in rows]
+    def _values(self, row):
+        if isinstance(row, Mapping):
+            return [row[column] for column in self.columns]
+        return [row[index] for index in self.indexes]
+
+    def _record_values(self, values):
         self.operation.record("rows", {"columns": self.columns, "rows": values},
                               duration_ms=self.operation.elapsed())
+
+    def _rows(self, rows):
+        self._record_values([self._values(row) for row in rows])
 
     def fetchone(self):
         row = self._fetch(self.cursor.fetchone)
@@ -412,8 +642,8 @@ class BusinessCursor:
 
     def fetchall(self):
         rows = self._fetch(self.cursor.fetchall)
-        for start in range(0, len(rows), 100):
-            self._rows(rows[start:start + 100])
+        for start in range(0, len(rows), DEFAULT_SQL_LOG_BATCH_SIZE):
+            self._rows(rows[start:start + DEFAULT_SQL_LOG_BATCH_SIZE])
         if not rows:
             self._rows([])
         return rows
@@ -421,16 +651,19 @@ class BusinessCursor:
     def __iter__(self):
         return self.iter_rows()
 
-    def iter_rows(self, batch_size=None):
+    def iter_rows(self, batch_size=None, *, log_batch_size=DEFAULT_SQL_LOG_BATCH_SIZE):
+        if log_batch_size < 1:
+            raise ValueError("log_batch_size must be positive")
         batch = []
         wrote = False
         rows = self.cursor if batch_size is None else _fetch_batches(self.cursor, batch_size)
         try:
             for row in rows:
-                batch.append(row)
-                if len(batch) == 100:
-                    self._rows(batch)
-                    batch.clear()
+                # Buffer only registered columns, never unlogged message bodies or media blobs.
+                batch.append(self._values(row))
+                if len(batch) == log_batch_size:
+                    self._record_values(batch)
+                    batch = []
                     wrote = True
                 yield row
         except Exception as exc:
@@ -438,7 +671,7 @@ class BusinessCursor:
             raise
         finally:
             if batch or not wrote:
-                self._rows(batch)
+                self._record_values(batch)
 
     def _fetch(self, fetch, *args):
         try:
