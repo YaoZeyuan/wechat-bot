@@ -63,7 +63,7 @@ onUnmounted(() => {
     <a class="skip-link" href="#main-content">跳到主要内容</a>
     <aside ref="sidebar" class="sidebar" @keydown.esc="closeMenu" @focusout="onMenuFocusOut">
       <RouterLink to="/" class="brand" aria-label="wechat-bot 工作台首页">
-        <span class="brand-mark"><ConsoleIcon name="chat" /></span><span>wechat-bot</span>
+        <img class="brand-mark" src="/favicon.svg?v=bookmark" width="32" height="32" alt=""><span>wechat-bot</span>
       </RouterLink>
       <button ref="menuButton" class="menu-toggle" type="button" aria-controls="workspace-navigation" :aria-expanded="menuOpen" :aria-label="menuOpen ? '收起导航' : '页面导航'" @click="menuOpen = !menuOpen">
         <ConsoleIcon :name="menuOpen ? 'close' : 'menu'" /><span>{{ menuOpen ? '收起' : '导航' }}</span>
@@ -121,8 +121,7 @@ onUnmounted(() => {
 .sidebar :is(a, button):focus-visible { outline: 2px solid #b1e3ce; outline-offset: -2px; }
 .sidebar a:hover { text-decoration: none; }
 .brand { display: flex; align-items: center; gap: 9px; padding: 23px 19px 24px; color: var(--rail-ink); font-size: 18px; font-weight: 700; line-height: 1.2; letter-spacing: -.55px; }
-.brand-mark { display: grid; flex: none; place-items: center; width: 32px; height: 32px; color: #184d39; background: #c8ecd4; border-radius: 9px; }
-.brand-mark svg { width: 20px; height: 20px; stroke-width: 1.9; }
+.brand-mark { display: block; flex: none; width: 32px; height: 32px; }
 nav { flex: 1; min-height: 0; padding: 0 12px 18px; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #48685d transparent; }
 .nav-section + .nav-section { margin-top: 22px; }
 .nav-heading { display: flex; align-items: center; margin: 0; padding: 0 11px 8px; color: var(--rail-muted); font-size: 11px; font-weight: 600; line-height: 1.5; letter-spacing: .7px; }
@@ -159,7 +158,7 @@ nav { flex: 1; min-height: 0; padding: 0 12px 18px; overflow-y: auto; scrollbar-
   .admin-layout { --workspace-header-height: 58px; display: block; }
   .sidebar { height: var(--workspace-header-height); display: grid; grid-template-columns: max-content 1fr auto; align-items: center; padding: 0 10px 0 15px; }
   .brand { padding: 0; font-size: 16px; }
-  .brand-mark { width: 29px; height: 29px; border-radius: 8px; }
+  .brand-mark { width: 29px; height: 29px; }
   .menu-toggle { justify-self: start; display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-width: 40px; height: 40px; margin-left: 8px; padding: 0 8px; color: var(--rail-ink); font-size: 12px; background: transparent; }
   .menu-toggle svg { width: 17px; height: 17px; }
   nav { display: none; position: absolute; top: 100%; inset-inline: 0; max-height: calc(100dvh - var(--workspace-header-height)); padding: 8px 14px 14px; background: var(--rail-surface); box-shadow: 0 8px 16px #152e241c; }

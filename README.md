@@ -1,4 +1,4 @@
-# wechat-bot
+# <img src="docs/pages/public/wechat-bot.svg" width="36" height="36" align="middle" alt="" /> wechat-bot
 
 **项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot-hazel.vercel.app/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
 

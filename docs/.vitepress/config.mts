@@ -1,12 +1,16 @@
 import { defineConfig } from 'vitepress'
 
+const logo = '/wechat-bot.svg'
+
 export default defineConfig({
   lang: 'zh-CN',
   title: '群聊机器人工作台',
   description: '在自己的 Windows 电脑上查看微信聊天、导出记录与名单，了解如何接入 Agent 和排查回复失败。',
   srcDir: 'pages',
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: logo }]],
   themeConfig: {
     siteTitle: 'wechat-bot 文档',
+    logo: { src: logo, alt: '' },
     nav: [
       { text: '指南', link: '/getting-started', activeMatch: '^/(first-chat|getting-started|moments|workspace-exports|message-flow|configuration)' },
       { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows|workbench-delivery)' },

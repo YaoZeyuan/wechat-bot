@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>wechat-bot</title>
+  <rect width="64" height="64" rx="15" fill="#BCEACD"/>
+  <path fill="#173D35" d="M22 15h22a10 10 0 0 1 10 10v13a10 10 0 0 1-10 10H28l-9 7a1.8 1.8 0 0 1-3-1.4v-6.7A10 10 0 0 1 10 38V27a12 12 0 0 1 12-12Z"/>
+  <path fill="#F6C96F" d="M39 11h8v15l-4-3-4 3Z"/>
+  <g fill="#F0FFF3">
+    <rect x="19" y="28" width="6" height="9" rx="3"/>
+    <rect x="30" y="28" width="6" height="9" rx="3"/>
+  </g>
+</svg>
