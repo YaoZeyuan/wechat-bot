@@ -1,0 +1,11 @@
+.media-preview { appearance: none; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.media-preview:focus-visible, .image-preview-close:focus-visible { outline: 2px solid #237055; outline-offset: 3px; }
+.image-preview-dialog { max-width: calc(100vw - 2rem); max-height: calc(100vh - 2rem); max-height: calc(100dvh - 2rem);
+  padding: 0; border: 0; overflow: visible; background: transparent; }
+.image-preview-dialog::backdrop { background: #101915d9; }
+.image-preview-dialog img { display: block; max-width: calc(100vw - 2rem);
+  max-height: calc(100vh - 2rem); max-height: calc(100dvh - 2rem); width: auto; height: auto; border-radius: 6px; }
+.image-preview-close { position: absolute; inset: 8px 8px auto auto; display: grid; place-items: center;
+  width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: #1b2725e8; color: #fff;
+  font: 24px/1 system-ui, sans-serif; cursor: pointer; }
+html:has(.image-preview-dialog[open]) { overflow: hidden; }

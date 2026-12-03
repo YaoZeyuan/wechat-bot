@@ -1,0 +1,13 @@
+packages:
+  - apps/*
+  - packages/*
+  - web
+  - docs
+  - dsh/group-chat
+  - plugins/builtin
+
+allowBuilds:
+  better-sqlite3-multiple-ciphers: false
+  electron: true
+  electron-winstaller: false
+  esbuild: true

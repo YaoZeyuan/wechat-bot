@@ -25,7 +25,7 @@ try {
   nodeTypes = resolveBuildDependency('@types/node/package.json')
 } catch (error) {
   if (error.code !== 'MODULE_NOT_FOUND') throw error
-  console.error('缺少 TypeScript 构建依赖。请在当前插件目录运行 npm install。')
+  console.error('缺少 TypeScript 构建依赖。请在仓库根目录运行 pnpm install。')
   process.exit(1)
 }
 

@@ -87,6 +87,7 @@ export interface LocalReaderAccount {
 export interface LocalReaderAccounts {
   items: LocalReaderAccount[]
   selected: LocalReaderAccount | null
+  key_import_supported?: boolean
   note?: string
   cached?: boolean
   refreshed_at?: string | null
@@ -136,7 +137,7 @@ export interface LocalKeyRefresh {
 }
 
 export interface ReaderImage {
-  status: 'original' | 'preview' | 'thumbnail' | 'missing' | 'locked' | 'unsupported'
+  status: 'original' | 'preview' | 'thumbnail' | 'local' | 'missing' | 'locked' | 'unsupported'
   url?: string
   detail?: string
   bytes?: number
@@ -536,6 +537,11 @@ export const api = {
     request<LocalKeyRefresh>(`/reader/local-keys/refresh?force=${force}`, { method: 'POST' }),
   selectLocalReaderAccount: ({ account, database_path }: LocalReaderAccount) =>
     request<LocalReaderAccount>('/reader/local-account', { method: 'PUT', body: JSON.stringify({ account, database_path }) }),
+  importLocalReaderAccount: (account: string, database_path: string, key_manifest_path: string) =>
+    request<LocalReaderAccount>('/reader/local-account', {
+      method: 'PUT',
+      body: JSON.stringify({ account, database_path, key_manifest_path }),
+    }),
   recentReaderMessages: (limit: number) =>
     request<{ account: string; database_path?: string; items: RecentReaderMessage[]; warnings?: string[] }>(`/reader/recent?limit=${limit}`),
   submitMockMessage: (group_id: string, text: string) =>

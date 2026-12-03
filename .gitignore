@@ -10,6 +10,11 @@ debug/
 
 # 本地环境与缓存
 .venv/
+node_modules/
+/apps/*/dist/
+/apps/desktop/artifacts/
+/apps/desktop/.package/
+/packages/*/dist/
 .workbuddy/
 __pycache__/
 *.pyc

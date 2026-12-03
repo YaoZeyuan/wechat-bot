@@ -28,7 +28,8 @@
   },
   "scripts": {
     "build": "node build.mjs",
-    "check": "node build.mjs --check"
+    "check": "node build.mjs --check",
+    "test": "node build.mjs && node --test feature.test.mjs test/debug.test.mjs"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

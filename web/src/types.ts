@@ -13,9 +13,12 @@ export interface DevicesResponse {
 
 export interface HealthResponse {
   ok: boolean
-  python: string
-  uiautomator2: string
-  fastapi: string
+  runtime?: 'node'
+  node?: string
+  electron?: string | null
+  python?: string
+  uiautomator2?: string
+  fastapi?: string
   database: string
   database_exists: boolean
 }

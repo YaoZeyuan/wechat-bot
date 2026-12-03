@@ -1,0 +1,18 @@
+{
+  "name": "wechat-bot-workspace",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24.14.0 <25"
+  },
+  "scripts": {
+    "dev": "pnpm setup:electron && pnpm build:desktop && pnpm --filter @wechat-bot/desktop dev",
+    "dev:server": "pnpm --filter @wechat-bot/builtin-plugins build && pnpm --filter @wechat-bot/server dev",
+    "dev:docs": "pnpm --filter wechat-bot-docs dev",
+    "build": "pnpm -r --if-present run build",
+    "build:desktop": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter @wechat-bot/desktop run build",
+    "test": "pnpm -r --if-present run test",
+    "setup:electron": "pnpm --filter @wechat-bot/desktop exec install-electron",
+    "package:win": "pnpm setup:electron && pnpm build:desktop && pnpm --filter @wechat-bot/desktop package:win"
+  }
+}

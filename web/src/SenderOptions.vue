@@ -89,7 +89,8 @@ onUnmounted(() => window.removeEventListener('beforeunload', leave))
       </table>
     </div>
     <p v-else-if="logLoaded && !logError" class="helper">暂无文本发送日志。手动调试和插件任务可在<RouterLink to="/sender-history">发送记录</RouterLink>查看。</p>
-    <p v-if="health" class="helper">Python {{ health.python }} · uiautomator2 {{ health.uiautomator2 }} · FastAPI {{ health.fastapi }}</p>
+    <p v-if="health?.runtime === 'node'" class="helper">Node.js {{ health.node }}<template v-if="health.electron"> · Electron {{ health.electron }}</template></p>
+    <p v-else-if="health?.python" class="helper">Python {{ health.python }} · uiautomator2 {{ health.uiautomator2 }} · FastAPI {{ health.fastapi }}</p>
   </details>
 </template>
 

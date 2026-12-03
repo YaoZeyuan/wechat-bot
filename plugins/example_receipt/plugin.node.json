@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "example_receipt",
+  "name": "群聊回执示例",
+  "runtime": "node",
+  "entry": "run.mts",
+  "triggers": ["生成回执", "回执无操作"],
+  "timeout_seconds": 10,
+  "settings": {"heading": "群聊回执"}
+}

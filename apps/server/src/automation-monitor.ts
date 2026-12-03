@@ -1,0 +1,442 @@
+import { Body, Controller, Get, HttpCode, Inject, Optional, Param, Post, Put, type OnApplicationShutdown } from '@nestjs/common'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import type { DatabaseSync } from 'node:sqlite'
+import {
+  ChatError, GroupOrderStore, UserPluginRunner, aiChatTrigger, completeModel, discoverUserPlugins, formatQuestion,
+  isSettings, matchesGroupOrder, matchesIntro, replyToReview, reviewCommand, summaryCommand,
+  type InstalledUserPlugin, type TextOperation, type UserPluginEvent,
+} from '@wechat-bot/builtin-plugins'
+import { aiChatConfiguration, createAutomationDatabase, inheritedSettings, storedModel } from './automation-config.js'
+import { GroupPoller, PollingScheduler } from './automation-polling.js'
+import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
+import { groupSummaryAttachment } from './report-previews.js'
+import { SenderJobsService } from './sender-jobs.js'
+import { ReaderError } from './sqlcipher-reader.js'
+
+const supportedBuiltins = new Set(['self_intro', 'group_order', 'ai_chat', 'member_review', 'chat_summary'])
+const builtinIds = ['chat_trial', 'group_order', 'member_review', 'ai_chat', 'chat_summary', 'self_intro', 'activity_stats']
+export const automaticSummary = Symbol('automaticSummary')
+
+const queueSchema = `
+CREATE TABLE IF NOT EXISTS deliveries (
+  id INTEGER PRIMARY KEY, group_id TEXT NOT NULL, message_id TEXT NOT NULL, handler TEXT NOT NULL,
+  status TEXT NOT NULL, task TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(group_id, message_id)
+);
+CREATE TABLE IF NOT EXISTS workspace_plugin_settings (
+  account_ref TEXT, group_id TEXT, plugin_id TEXT, enabled INTEGER NOT NULL, settings TEXT NOT NULL,
+  PRIMARY KEY (account_ref, group_id, plugin_id)
+);`
+
+function stableJobId(group: string, event: string, handler: string) {
+  const id = createHash('sha1').update(Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex'))
+    .update(`wechat-bot:${group}:${event}:${handler}`, 'utf8').digest().subarray(0, 16)
+  id[6] = (id[6] & 0x0f) | 0x50
+  id[8] = (id[8] & 0x3f) | 0x80
+  const hex = id.toString('hex')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
+function taskId(value: string) {
+  if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) {
+    throw new ReaderError(422, '无效的投递编号')
+  }
+  return Number(value)
+}
+
+function dryRun(dataDir: string) {
+  try {
+    const config: unknown = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))
+    return !isSettings(config) || config.dry_run !== false
+  } catch {
+    return true
+  }
+}
+
+function storedPlan(db: DatabaseSync, dataDir: string, accountRef: string, groupId: string, plugins: Map<string, InstalledUserPlugin>) {
+  const builtins = new Map(builtinIds.map(id => [id, inheritedSettings(db, groupId, id)]))
+  for (const [id, status] of builtins) {
+    if (status.global_enabled && status.enabled && !supportedBuiltins.has(id)) {
+      throw new ReaderError(409, `监听群启用了尚未迁移完整派发的插件 ${id}`)
+    }
+  }
+  if (db.prepare(`SELECT 1 FROM rules WHERE group_id=? AND json_extract(config, '$.enabled')=1`).get(groupId)) {
+    throw new ReaderError(409, '监听群启用了尚未迁移的本机浏览器触发规则')
+  }
+  const rows = db.prepare(
+    'SELECT plugin_id, settings FROM workspace_plugin_settings WHERE account_ref=? AND group_id=? AND enabled=1',
+  ).all(accountRef, groupId)
+  const user = rows.map(row => {
+    const id = String(row.plugin_id)
+    const plugin = plugins.get(id)
+    if (!plugin) throw new ReaderError(409, `启用的用户插件 ${id} 缺少有效的 Node 清单`)
+    const settings: unknown = JSON.parse(String(row.settings))
+    if (!isSettings(settings)) throw new ReaderError(409, `用户插件 ${id} 的配置无效`)
+    return { plugin, settings }
+  })
+  const triggers = new Set<string>()
+  for (const { plugin } of user) {
+    for (const trigger of new Set(plugin.manifest.triggers)) {
+      if (triggers.has(trigger)) throw new ReaderError(409, '多个已启用用户插件匹配同一个触发词')
+      triggers.add(trigger)
+    }
+  }
+  const ai = builtins.get('ai_chat')
+  const chat = ai?.enabled && ai.global_enabled ? aiChatConfiguration(db, dataDir, groupId) : undefined
+  if (chat) {
+    chat.routes = chat.routes.filter(route => [...route.prefixes, ...route.strip_prefixes].some(alias => alias.trim()))
+    if (!chat.routes.length || chat.routes.some(route => !route.api_key.trim() || !route.model.id.trim())) {
+      throw new ReaderError(409, 'AI 问答缺少可用的触发词、API Key 或模型 ID')
+    }
+  }
+  const review = builtins.get('member_review')
+  const summary = builtins.get('chat_summary')
+  const summaryEnabled = Boolean(summary?.enabled && summary.global_enabled)
+  const reviewEnabled = Boolean(review?.enabled && review.global_enabled)
+  const model = reviewEnabled || summaryEnabled ? storedModel(db, 'default') : undefined
+  const reviewModel = reviewEnabled ? model : undefined
+  if (reviewModel && (!reviewModel.api_key.trim() || !reviewModel.model.trim())) {
+    throw new ReaderError(409, '群友评价缺少默认模型的 API Key 或模型 ID')
+  }
+  if (summaryEnabled && (!model?.api_key.trim() || !model.model.trim())) {
+    throw new ReaderError(409, '聊天梳理缺少默认模型的 API Key 或模型 ID')
+  }
+  return { groupId, builtins, user, chat, reviewModel, summaryEnabled }
+}
+
+type Plan = ReturnType<typeof storedPlan>
+type ChatReader = ReturnType<ReaderState['selected']>
+
+function* reviewHistory(reader: ChatReader, group: string, endSeconds: number, active: () => boolean) {
+  let before: Parameters<ChatReader['history']>[1]['before']
+  while (active()) {
+    const page = reader.history(group, { offset: 0, limit: 200, before, endSeconds })
+    yield* page.items
+    if (!page.has_more || !page.last) return
+    before = page.last
+  }
+}
+
+@Controller('api/reader')
+export class AutomationMonitoringController implements OnApplicationShutdown {
+  readonly #db: ReturnType<typeof createAutomationDatabase>
+  readonly #scheduler: PollingScheduler
+  readonly #poller: GroupPoller
+  readonly #order: GroupOrderStore
+  readonly #plugins: UserPluginRunner
+  readonly #dataDir: string
+  #queueReady = false
+  #initialized = false
+
+  constructor(
+    @Inject(serverSettings) settings: ServerSettings,
+    @Inject(ReaderState) private readonly readerState: ReaderState,
+    @Inject(SenderJobsService) private readonly sender: SenderJobsService,
+    @Optional() @Inject(automaticSummary) private readonly buildSummary: typeof groupSummaryAttachment = groupSummaryAttachment,
+  ) {
+    this.#dataDir = settings.dataDir
+    this.#db = createAutomationDatabase(settings.dataDir)
+    this.#order = new GroupOrderStore(settings.dataDir)
+    this.#plugins = new UserPluginRunner(settings.dataDir)
+    this.#poller = new GroupPoller({
+      cursor: key => this.#db(db => {
+        const row = db.prepare('SELECT message_id FROM reader_cursors WHERE group_id=?').get(key)
+        return typeof row?.message_id === 'string' ? row.message_id : null
+      }),
+      saveCursor: (key, value) => this.#db(db => db.prepare(`
+        INSERT INTO reader_cursors VALUES (?, ?) ON CONFLICT(group_id) DO UPDATE SET message_id=excluded.message_id
+      `).run(key, value)),
+    })
+    this.#scheduler = new PollingScheduler((active, signal) => this.#runCycle(active, signal))
+  }
+
+  #withQueue<T>(action: (db: DatabaseSync) => T) {
+    return this.#db(db => {
+      if (!this.#queueReady) {
+        db.exec(queueSchema)
+        db.exec("UPDATE deliveries SET status='failed', error='Interrupted' WHERE status='processing'")
+        this.#queueReady = true
+      }
+      return action(db)
+    })
+  }
+
+  #init() {
+    if (this.#initialized) return
+    const interval = this.#db(db => Number(db.prepare('SELECT seconds FROM reader_interval WHERE id=1').get()?.seconds ?? 5))
+    this.#scheduler.configure(false, interval)
+    this.#initialized = true
+  }
+
+  #plans(account: string) {
+    const { plugins } = discoverUserPlugins(join(this.#dataDir, 'plugins'))
+    return this.#withQueue(db => {
+      const groups = db.prepare('SELECT group_id FROM monitored_groups WHERE enabled=1 ORDER BY group_id').all()
+      return { plans: groups.map(row => storedPlan(db, this.#dataDir, account, String(row.group_id), plugins)),
+        bot: String(db.prepare('SELECT wxid FROM robot_identity WHERE id=1').get()?.wxid ?? '') }
+    })
+  }
+
+  @Get('status')
+  status() {
+    this.#init()
+    return { ...this.#scheduler.status(), mock_enabled: false }
+  }
+
+  @Put('status')
+  async configure(@Body() body: unknown) {
+    this.#init()
+    if (!isSettings(body) || typeof body.enabled !== 'boolean'
+      || (body.interval_seconds != null && (typeof body.interval_seconds !== 'number' || !Number.isInteger(body.interval_seconds)
+        || body.interval_seconds < 1 || body.interval_seconds > 100))) {
+      throw new ReaderError(422, '监听间隔必须是 1 至 100 秒的整数')
+    }
+    if (body.enabled) {
+      const any = this.#db(db => db.prepare('SELECT 1 FROM monitored_groups WHERE enabled=1').get())
+      if (!any) throw new ReaderError(409, '请先启用至少一个监听群')
+      const reader = this.readerState.selected()
+      reader.check()
+      this.#plans(reader.accountRef)
+    }
+    const interval = typeof body.interval_seconds === 'number' ? body.interval_seconds : this.#scheduler.status().interval_seconds
+    this.#db(db => {
+      db.prepare('INSERT INTO reader_interval VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds').run(interval)
+    })
+    this.#scheduler.configure(body.enabled, interval)
+    if (!body.enabled) await this.#scheduler.stop()
+    return this.status()
+  }
+
+  async #runCycle(active: () => boolean, signal: AbortSignal) {
+    const credentials = this.readerState.workerCredentials()
+    const reader = this.readerState.selected()
+    const { plans, bot } = this.#plans(reader.accountRef)
+    const stillSelected = () => {
+      if (!active()) return false
+      try {
+        const current = this.readerState.workerCredentials(reader.accountRef)
+        return current.manifestPath === credentials.manifestPath
+      } catch {
+        return false
+      }
+    }
+    for (const plan of plans) {
+      if (!stillSelected()) return false
+      const suppressSend = dryRun(this.#dataDir)
+      const source = {
+        accountRef: reader.accountRef,
+        page: (groupId: string, offset: number, limit: number) => reader.history(groupId, { offset, limit }).items,
+      }
+      await this.#poller.poll(source, plan.groupId, async (event, quotes) => {
+        for (const { plugin, settings } of plan.user) {
+          if (!stillSelected()) return
+          if (plugin.manifest.triggers.includes(event.text.trim())) {
+            await this.#plugins.execute(plugin, reader.accountRef, event, settings, false)
+          }
+        }
+        if (!stillSelected()) return
+        await this.#modelReply(reader, plan, event, quotes, stillSelected, signal, suppressSend)
+        if (!stillSelected() || quotes !== undefined) return
+        if (plan.summaryEnabled) await this.#summaryReply(reader, event, stillSelected, signal, suppressSend)
+        if (!stillSelected()) return
+        const intro = plan.builtins.get('self_intro')
+        if (intro?.enabled && intro.global_enabled && typeof intro.assistant_name === 'string'
+          && typeof intro.intro_reply === 'string' && intro.intro_reply.trim()
+          && matchesIntro(event.text, intro.assistant_name.trim())) {
+          this.#queueText(reader, event, 'self_intro', intro.intro_reply, suppressSend)
+        }
+        const order = plan.builtins.get('group_order')
+        if (order?.enabled && order.global_enabled && matchesGroupOrder(event.text)) {
+          const text = await this.#order.handle({
+            groupMembers: id => new Set(reader.groupMembers(id).map(member => member.id)),
+            groupNicknames: id => reader.open('contact/contact.db', db => Object.fromEntries(reader.groupNames(db, id))),
+            conversationDetails: ids => Object.fromEntries(reader.contacts(ids)),
+          }, event, order.admin_ids.map(String), Date.now() / 1_000)
+          if (text !== null && stillSelected()) this.#queueText(reader, event, 'group_order', text, suppressSend)
+        }
+      }, { botId: bot, active: stillSelected })
+    }
+    return plans.length > 0 && stillSelected()
+  }
+
+  #hasJob(id: string) {
+    try {
+      this.sender.job(id)
+      return true
+    } catch (error) {
+      if (error instanceof ReaderError && error.status === 404) return false
+      throw error
+    }
+  }
+
+  #pluginEnabled(group: string, plugin: string) {
+    return this.#db(db => {
+      if (!db.prepare('SELECT 1 FROM monitored_groups WHERE group_id=? AND enabled=1').get(group)) return false
+      const settings = inheritedSettings(db, group, plugin)
+      return settings.enabled && settings.global_enabled
+    })
+  }
+
+  async #modelReply(reader: ChatReader, plan: Plan, event: UserPluginEvent,
+    quotes: readonly { sender: string; text: string }[] | undefined,
+    active: () => boolean, signal: AbortSignal, suppressSend: boolean,
+  ) {
+    if (plan.chat) {
+      const routes = Object.fromEntries(plan.chat.routes.map(route => [route.id, route]))
+      const matched = aiChatTrigger(event.text, routes)
+      const id = stableJobId(event.group_id, event.message_id, 'ai_chat')
+      if (matched && !this.#hasJob(id)) {
+        const [routeId, question] = matched
+        const route = routes[routeId]!
+        const name = event.author?.remark || event.author?.username || event.author?.group_nickname || ''
+        let text: string
+        try {
+          const reply = await completeModel(route, route.model, route.provider, formatQuestion(question, name, quotes ?? []),
+            plan.chat.system, { signal })
+          text = `${reply.answer}\n\n🕛模型:${reply.model}; 耗时${Math.round(reply.seconds)} 秒`
+        } catch (error) {
+          if (!(error instanceof ChatError)) throw error
+          text = `AI 问答暂不可用：${error.message}`
+        }
+        if (active() && this.#pluginEnabled(event.group_id, 'ai_chat')) {
+          this.#queueText(reader, event, 'ai_chat', text, suppressSend)
+        }
+      }
+    }
+    if (!active() || quotes !== undefined || !plan.reviewModel) return
+    const command = reviewCommand(event)
+    const id = stableJobId(event.group_id, event.message_id, 'member_review')
+    if (!command || this.#hasJob(id)) return
+    const model = plan.reviewModel
+    const thinking = model.thinking === 'enabled' || model.thinking === 'disabled' ? model.thinking : null
+    const settings = plan.builtins.get('member_review')!
+    const source = {
+      conversationDetails: (ids: string[]) => Object.fromEntries(reader.contacts(ids)),
+      groupNicknames: (group: string) => reader.open('contact/contact.db', db => Object.fromEntries(reader.groupNames(db, group))),
+      iterMessages: (group: string) => reviewHistory(reader, group, Math.floor(event.timestamp_ms / 1000) + 1, active),
+    }
+    let message: TextOperation | null
+    try {
+      message = await replyToReview(source, prompt => {
+        signal.throwIfAborted()
+        return completeModel(model, { id: model.model, thinking }, model.provider, prompt, '', { signal })
+      }, event, id, command, settings)
+    } catch (error) {
+      if (!active()) return
+      if (!(error instanceof ChatError || error instanceof ReaderError)) throw error
+      if (this.#pluginEnabled(event.group_id, 'member_review')) {
+        const reason = error instanceof ChatError ? error.message : '无法读取待评价发言'
+        this.#queueText(reader, event, 'member_review', '群友评价生成失败', suppressSend, `群友评价失败：${reason}`)
+      }
+      return
+    }
+    if (message && active() && this.#pluginEnabled(event.group_id, 'member_review')) {
+      this.#queueText(reader, event, 'member_review', message, suppressSend)
+    }
+  }
+
+  #queueText(reader: ChatReader, event: UserPluginEvent, plugin: string, reply: string | TextOperation,
+    suppressSend = false, generationFailure?: string,
+  ) {
+    const message = typeof reply === 'string' ? { type: 'text', text: reply } : reply
+    const job = this.#delivery(reader, event, plugin, [{ ...message, mentions: 'mentions' in message
+      ? message.mentions?.map(member => ({ ...member, remark: member.remark ?? undefined })) : [] }], suppressSend)
+    if (generationFailure) this.sender.recordGenerationFailure(job, plugin, generationFailure)
+    else this.sender.queue(job, plugin)
+  }
+
+  async #summaryReply(reader: ChatReader, event: UserPluginEvent, active: () => boolean, signal: AbortSignal, suppressSend: boolean) {
+    const plugin = 'chat_summary'
+    const id = stableJobId(event.group_id, event.message_id, plugin)
+    const done = () => active() && this.#pluginEnabled(event.group_id, plugin)
+    let command: ReturnType<typeof summaryCommand>
+    try {
+      command = summaryCommand(event.text, event.timestamp_ms)
+    } catch (error) {
+      if (!(error instanceof RangeError)) throw error
+      if (done() && !this.#hasJob(id)) this.#queueText(reader, event, plugin, error.message, suppressSend)
+      return
+    }
+    if (!command || this.#hasJob(id)) return
+    if (typeof command[0] === 'number' && command[0] < 50) {
+      if (done()) this.#queueText(reader, event, plugin, '最小梳理50条，请检查后重试', suppressSend)
+      return
+    }
+    try {
+      const report = await this.buildSummary(reader, this.#dataDir, event, signal)
+      if (!report || !done()) return
+      this.sender.stageGeneratedPdf(id, report.filename, report.bytes)
+    } catch (error) {
+      if (done()) {
+        const reason = error instanceof ChatError || error instanceof RangeError || error instanceof ReaderError
+          ? error.message : '无法准备 PDF'
+        this.#queueText(reader, event, plugin, '聊天梳理生成失败', suppressSend, `聊天梳理失败：${reason}`)
+      }
+      return
+    }
+    this.sender.queue(this.#delivery(reader, event, plugin, [{ type: 'file', asset_id: id }], suppressSend), plugin)
+  }
+
+  #delivery(reader: ChatReader, event: UserPluginEvent, plugin: string, messages: unknown[], suppressSend: boolean) {
+    const profile = reader.conversation(event.group_id)
+    return {
+      version: 1, request_id: stableJobId(event.group_id, event.message_id, plugin),
+      mode: suppressSend || dryRun(this.#dataDir) ? 'dry_run' : 'send',
+      target: { kind: 'group', id: event.group_id, name: profile.name || event.group_id },
+      messages,
+      trigger_text: event.text,
+    }
+  }
+
+  @Get('deliveries')
+  deliveries() {
+    return this.#withQueue(db => ({ items: db.prepare('SELECT * FROM deliveries ORDER BY id DESC LIMIT 100').all() }))
+  }
+
+  @Get('tasks')
+  pending() {
+    return this.#withQueue(db => db.prepare(
+      "SELECT id, task FROM deliveries WHERE status='pending' AND task IS NOT NULL ORDER BY id LIMIT 100",
+    ).all().map(row => ({ delivery_id: row.id, task: JSON.parse(String(row.task)) })))
+  }
+
+  @Post('tasks/:id/claim')
+  @HttpCode(200)
+  claim(@Param('id') id: string) {
+    const deliveryId = taskId(id)
+    return this.#withQueue(db => {
+      const row = db.prepare(
+        "UPDATE deliveries SET status='sending' WHERE id=? AND status='pending' AND task IS NOT NULL RETURNING task",
+      ).get(deliveryId)
+      if (!row) throw new ReaderError(409, '任务已被领取或不可领取')
+      return { delivery_id: deliveryId, task: JSON.parse(String(row.task)) }
+    })
+  }
+
+  @Put('tasks/:id/result')
+  finish(@Param('id') id: string, @Body() body: unknown) {
+    if (!isSettings(body) || (body.status !== 'sent' && body.status !== 'send_failed')) {
+      throw new ReaderError(422, '无效的执行结果')
+    }
+    const status = body.status
+    return this.#withQueue(db => {
+      if (!db.prepare("UPDATE deliveries SET status=? WHERE id=? AND status IN ('sending', ?)")
+        .run(status, taskId(id), status).changes) throw new ReaderError(409, '任务未领取或已有不同执行结果')
+      return { status }
+    })
+  }
+
+  @Post('deliveries/:id/retry')
+  @HttpCode(200)
+  retry(@Param('id') id: string) {
+    const row = this.#withQueue(db => db.prepare(
+      "SELECT handler FROM deliveries WHERE id=? AND status='failed'",
+    ).get(taskId(id)))
+    if (!row) throw new ReaderError(409, '此投递没有可重试的失败记录')
+    throw new ReaderError(501, '此旧投递处理器尚未迁移，原任务已保留')
+  }
+
+  onApplicationShutdown() { return this.#scheduler.stop() }
+}

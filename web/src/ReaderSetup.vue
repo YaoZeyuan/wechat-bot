@@ -31,6 +31,16 @@ const failedAvatars = ref(new Set<string>())
 const switchTarget = ref<LocalReaderAccount | null>(null)
 const switchError = ref('')
 const helpOpen = ref(false)
+const desktop = (window as Window & { wechatDesktop?: {
+  chooseDatabaseDirectory: () => Promise<string | null>
+  chooseKeyManifest: () => Promise<string | null>
+} }).wechatDesktop
+const supportsImport = ref(!!desktop)
+const importing = ref(false)
+const importAccount = ref('')
+const importDirectory = ref('')
+const importManifest = ref('')
+const importError = ref('')
 const startedAt = ref(Date.now())
 const now = ref(Date.now())
 let clock: number | undefined
@@ -127,6 +137,7 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
     let result = await (scan ? scanLocalAccounts() : refreshReaderContext(true))
     if (disposed) return
     accounts.value = result.items
+      supportsImport.value = !!desktop || !!result.key_import_supported
     if (previousIdentity && previousIdentity !== readerIdentity(result.selected)) clearHistoryWorkspace()
     activeAccount.value = result.selected
     note.value = result.note ?? ''
@@ -217,6 +228,54 @@ async function stopAndSwitch() {
   } finally { if (!disposed) busy.value = '' }
 }
 
+function openImport() {
+  importAccount.value = activeAccount.value?.account ?? ''
+  importDirectory.value = activeAccount.value?.database_path ?? ''
+  importManifest.value = ''
+  importError.value = ''
+  importing.value = true
+}
+
+async function chooseImportPath(kind: 'directory' | 'manifest') {
+  importError.value = ''
+  try {
+    if (kind === 'manifest') {
+      const path = await desktop?.chooseKeyManifest()
+      if (path) importManifest.value = path
+    } else {
+      const path = await desktop?.chooseDatabaseDirectory()
+      if (!path) return
+      importDirectory.value = path
+      let parts = path.split(/[\\/]/).filter(Boolean)
+      if (parts.at(-1)?.toLowerCase() === 'db_storage') parts = parts.slice(0, -1)
+      if (!importAccount.value) importAccount.value = (parts.at(-1) ?? '').replace(/^(wxid_.+)_[a-f0-9]{4}$/i, '$1')
+    }
+  } catch (error) {
+    importError.value = (error as Error).message
+  }
+}
+
+async function submitImport() {
+  if (busy.value || !importAccount.value.trim() || !importDirectory.value.trim() || !importManifest.value.trim()) return
+  begin('keys')
+  importError.value = ''
+  try {
+    const account = await api.importLocalReaderAccount(importAccount.value.trim(), importDirectory.value.trim(), importManifest.value.trim())
+    if (disposed) return
+    clearHistoryWorkspace()
+    setReaderAccount(account)
+    activeAccount.value = account
+    importing.value = false
+    importManifest.value = ''
+    busy.value = ''
+    await discoverAccounts()
+  } catch (error) {
+    if (!disposed) importError.value = (error as Error).message
+  } finally {
+    if (!disposed) busy.value = ''
+  }
+}
+
 onMounted(() => {
   clock = window.setInterval(() => { now.value = Date.now() }, 1000)
   void discoverAccounts('auto')
@@ -235,19 +294,20 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
       <h2>准备开始</h2>
       <p>查看聊天：在 Windows 微信登录测试小号，并等待本地数据准备完成。已有有效缓存时，也可浏览离线记录。</p>
       <p>机器人回复：还需要连接测试手机、配置发送服务和群插件，再到「群机器人」启动监听。读取账号、机器人身份和手机登录账号需要分别核对。</p>
-      <p>服务无法连接时，在项目根目录运行 <code>uv run dev-server</code>。完整安装步骤见项目 README。</p>
+      <p v-if="supportsImport">在桌面版选择账号的数据目录和已有的逐库密钥 JSON，即可开始只读验证。</p>
+      <p v-else>开发环境可在项目根目录运行 <code>pnpm dev:server</code>。完整安装步骤见项目 README。</p>
       <RouterLink v-if="!standalone" to="/wireless-debug">前往设备连接 →</RouterLink>
     </section>
     <div class="setup-grid">
       <section class="card accounts-panel" :aria-busy="busy === 'accounts'">
-        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2></header>
+        <header class="card-head"><h2>本地账号 <span class="count">{{ accounts.length }}</span></h2><a-button v-if="supportsImport" size="small" :disabled="!!busy" @click="openImport">导入账号</a-button></header>
         <p class="cache-caption">手动刷新可更新账号资料与登录标记。<span v-if="refreshedAt">上次刷新 {{ dateFormat.format(new Date(refreshedAt)) }}</span></p>
         <div v-if="busy === 'accounts' && !accounts.length" class="loading-accounts" role="status"><div v-for="index in 2" :key="index" class="skeleton-account"><span></span><div></div></div><p>正在加载账号…</p></div>
         <div v-else-if="!accounts.length" class="setup-empty">
           <span class="empty-symbol"><ConsoleIcon name="account" /></span>
           <h3>{{ accountError ? '暂时无法读取账号' : '还没有发现本地账号' }}</h3>
-          <p>{{ accountError ? '检查服务与数据目录后重试。' : '在电脑微信登录测试小号后，刷新账号列表。' }}</p>
-          <a-button :disabled="!!busy" @click="discoverAccounts(false, false, true)">重新查找</a-button>
+          <p>{{ accountError ? '检查服务与数据目录后重试。' : supportsImport ? '选择数据目录和已有的逐库密钥清单。' : '在电脑微信登录测试小号后，刷新账号列表。' }}</p>
+          <a-button v-if="!supportsImport" :disabled="!!busy" @click="discoverAccounts(false, false, true)">重新查找</a-button>
         </div>
         <p v-if="accounts.length > 1 && !activeAccount" class="selection-hint">找到多个账号，请选择本次要读取的账号。</p>
         <ul v-if="accounts.length" class="account-list">
@@ -269,7 +329,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
             <details class="account-details"><summary>账号详情</summary><dl><dt>内部 ID</dt><dd>{{ candidate.account }}</dd><dt>数据目录</dt><dd>{{ candidate.database_path }}</dd><dt>联系人库</dt><dd>{{ candidate.keys_available ? '已有可用密钥' : '尚未准备好' }}</dd></dl></details>
           </li>
         </ul>
-        <details class="diagnostic"><summary>没有找到想要的账号？</summary><p>点击「刷新账号列表」重新发现本地账号，并更新昵称、头像和登录标记。自定义数据目录可通过后端环境变量 <code>WECHAT_DATA_DIR</code> 指定，重启服务后刷新账号列表。</p><p>“上次检测登录”是上次刷新时根据数据文件占用判断的结果，不代表实时在线；“当前读取”表示本工作台的选择。</p></details>
+        <details v-if="!supportsImport" class="diagnostic"><summary>没有找到想要的账号？</summary><p>点击「刷新账号列表」重新发现本地账号，并更新昵称、头像和登录标记。自定义数据目录可通过后端环境变量 <code>WECHAT_DATA_DIR</code> 指定，重启服务后刷新账号列表。</p><p>“上次检测登录”是上次刷新时根据数据文件占用判断的结果，不代表实时在线；“当前读取”表示本工作台的选择。</p></details>
       </section>
 
       <section class="card preparation-panel" :aria-busy="!!busy">
@@ -286,7 +346,8 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           <p v-if="busy" class="elapsed" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒<span v-if="busy === 'keys'">，首次准备可能需要一分钟以上</span></p>
           <div v-if="!busy || busy === 'recent'" class="readiness-actions">
             <RouterLink v-if="canBrowse && !standalone" to="/history" class="primary-link">进入聊天记录 <span aria-hidden="true">→</span></RouterLink>
-            <a-button v-if="activeAccount && !canBrowse" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
+            <a-button v-if="activeAccount && !canBrowse && supportsImport" type="primary" :disabled="!!busy" @click="openImport">导入密钥清单</a-button>
+            <a-button v-if="activeAccount && !canBrowse && !supportsImport" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
             <a-button v-if="canBrowse" :disabled="!!busy" @click="checkAccount(activeAccount!)">重新验证当前账号</a-button>
           </div>
         </div>
@@ -323,10 +384,21 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           </ol>
           </details>
         </section>
-        <details class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表只更新账号资料；当前账号读取失败时，可复用已保存密钥重试准备。仍然失败时再重新获取，不会重启或操作微信界面。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
+        <details v-if="!supportsImport" class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表只更新账号资料；当前账号读取失败时，可复用已保存密钥重试准备。仍然失败时再重新获取，不会重启或操作微信界面。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
       </section>
     </div>
     <p class="setup-footnote">群与插件配置由本机共享。切换账号后，请重新核对机器人身份和运行条件。</p>
+    <a-modal :visible="importing" title="导入本地账号" ok-text="导入并验证" :ok-loading="busy === 'keys'" :ok-button-props="{ disabled: !importAccount.trim() || !importDirectory.trim() || !importManifest.trim() }" :closable="!busy" :mask-closable="!busy" :esc-to-close="!busy" :cancel-button-props="{ disabled: !!busy }" @ok="submitImport" @cancel="!busy && (importing = false)">
+      <div class="import-fields">
+        <label for="import-account">账号 ID</label>
+        <a-input id="import-account" v-model="importAccount" :disabled="!!busy" />
+        <label for="import-directory">微信数据目录</label>
+        <div class="import-path"><a-input id="import-directory" v-model="importDirectory" :disabled="!!busy" placeholder="账号目录或 db_storage 路径" /><a-button v-if="desktop" :disabled="!!busy" @click="chooseImportPath('directory')">选择目录</a-button></div>
+        <label for="import-manifest">逐库密钥清单</label>
+        <div class="import-path"><a-input id="import-manifest" v-model="importManifest" :disabled="!!busy" placeholder="已有逐库密钥 JSON 的路径" /><a-button v-if="desktop" :disabled="!!busy" @click="chooseImportPath('manifest')">选择文件</a-button></div>
+        <a-alert v-if="importError" type="error">{{ importError }}</a-alert>
+      </div>
+    </a-modal>
     <a-modal :visible="!!switchTarget" title="停止监听并切换账号" ok-text="停止监听并切换" :ok-loading="!!busy" :closable="!busy" :mask-closable="false" :esc-to-close="!busy" :cancel-button-props="{ disabled: !!busy }" @ok="stopAndSwitch" @cancel="!busy && (switchTarget = null)">
       <p>切换到「{{ switchTarget && label(switchTarget) }}」前，需要停止全局监听并等待当前读取结束。</p>
       <p>切换后不会自动恢复监听。已生成的发送任务可能继续执行。</p>
@@ -351,6 +423,10 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
 .setup-grid { display: grid; grid-template-columns: minmax(0, .83fr) minmax(0, 1.17fr); gap: 18px; align-items: start; }
 .setup-grid > .card { padding: clamp(16px, 2vw, 24px); border-radius: 12px; margin-bottom: 0; }
 .card-head { margin-bottom: 12px; }
+.accounts-panel .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.import-fields { display: grid; gap: 8px; }
+.import-fields label:not(:first-child) { margin-top: 6px; }
+.import-path { display: flex; gap: 8px; }
 .card-head h2,.preparation-heading { margin: 0; font-size: 17px; }
 .count { display: inline-block; vertical-align: middle; margin-left: 5px; padding: 1px 8px; border-radius: 12px; background: #eaf1e9; color: #395846; font-size: 12px; font-weight: 600; }
 .cache-caption { margin: 0 0 16px; color: var(--console-muted); font-size: 12px; line-height: 1.6; }

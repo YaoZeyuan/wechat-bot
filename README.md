@@ -2,6 +2,21 @@
 
 **项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot-hazel.vercel.app/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
 
+## Windows 桌面版迁移预览
+
+从仓库根目录运行以下命令。开发环境需要 Node 24.14 或更新的 24.x 和根目录锁定的 pnpm 11.25。Windows 安装包自带运行时。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm dev
+pnpm test
+pnpm package:win
+```
+
+x64 安装包生成在 `apps/desktop/artifacts/`。启动后从「账号与读取」导入已有逐库密钥清单和数据目录。本机 MCP 默认地址为 `http://127.0.0.1:8000/mcp`。旧版服务占用该端口时，先结束旧版，或在启动前用 `WECHAT_BOT_PORT` 指定其他端口。旧配置可按[演练说明](apps/desktop/README.md)用离线备份验证。
+
+桌面版正分阶段迁移。验收范围及剩余事项见[任务 7](plan/任务列表/任务7-整体迁移为ts与electron方便分发/任务7-实施与验收计划.md)。下文保留 Python 版的操作说明，用于迁移对照。
+
 > [!CAUTION]
 > **一定会被封号！**
 >

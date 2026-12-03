@@ -4,7 +4,7 @@
 
 ## 在 DSH 桌面版安装
 
-从源码构建时，在仓库根目录运行 `node dsh/group-chat/build.mjs`。构建复用工作台的 TypeScript 依赖。若尚未安装这些依赖，在 `dsh/group-chat/` 运行 `npm install` 后再构建。
+从源码构建时，在仓库根目录运行 `pnpm install`，然后运行 `pnpm --filter dsh-wechat-group-chat build`。
 
 在 DSH 桌面版打开「插件 → 添加插件」，选择或粘贴本机的 `dsh/group-chat` 目录。这个目录包含 DSH 安装清单、Cordis 配置和构建后的 `dist/`。安装包一次载入三个功能，调试启动器支持按功能单独载入。
 

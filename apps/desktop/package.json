@@ -1,0 +1,21 @@
+{
+  "name": "@wechat-bot/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "微信工作台",
+  "author": "wechat-bot contributors",
+  "main": "dist/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "dev": "electron .",
+    "test": "node --test scripts/*.test.mjs",
+    "package:win": "node scripts/package-win.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
+    "typescript": "7.0.2"
+  }
+}

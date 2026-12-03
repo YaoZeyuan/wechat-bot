@@ -6,7 +6,7 @@ const props = defineProps<{ image: ReaderImage }>()
 const failed = ref(false)
 const labels = {
   original: '原图', preview: '预览图', thumbnail: '缩略图', missing: '图片文件缺失',
-  locked: '图片需要密钥', unsupported: '暂不支持此图片格式',
+  locked: '图片需要密钥', unsupported: '暂不支持此图片格式', local: '本地图片',
 }
 watch(() => props.image, () => { failed.value = false })
 </script>

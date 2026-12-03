@@ -1,5 +1,5 @@
 ---
-description: 在工作台预览一份回执，用两个文件编写 Python 插件，再通过 HTTP 检查回复和附件。
+description: 在工作台预览一份回执，用两个文件编写 TypeScript 插件，再通过 HTTP 检查回复和附件。
 ---
 
 # 编写和预览用户插件
@@ -25,25 +25,23 @@ description: 在工作台预览一份回执，用两个文件编写 Python 插�
   "version": 1,
   "id": "hello_group",
   "name": "问候群友",
-  "runtime": "python",
-  "entry": "run.py",
+  "runtime": "node",
+  "entry": "run.mts",
   "triggers": ["向群友问好"]
 }
 ```
 
-再写 `run.py`。脚本从标准输入（stdin）读取一次触发事件，向标准输出（stdout）写一个含 `operations` 的 JSON 对象。数组的顺序就是回复的顺序。
+再写 `run.mts`。脚本从标准输入（stdin）读取一次触发事件，向标准输出（stdout）写一个含 `operations` 的 JSON 对象。数组的顺序就是回复的顺序。
 
-```python [run.py]
-import json
-import sys
+```ts [run.mts]
+import { readFileSync } from 'node:fs'
 
-request = json.load(sys.stdin)
-greeting = f"大家好！收到了「{request['event']['text']}」。"
-reply = {"operations": [{"type": "text", "text": greeting}]}
-print(json.dumps(reply, ensure_ascii=False))
+const request = JSON.parse(readFileSync(0, 'utf8')) as { event: { text: string } }
+const greeting = `大家好！收到了「${request.event.text}」。`
+console.log(JSON.stringify({ operations: [{ type: 'text', text: greeting }] }))
 ```
 
-回到工作台，点「刷新插件」，选中「问候群友」。在模拟消息里输入 `向群友问好` 并运行预览。页面应显示“大家好！收到了「向群友问好」。” 到这一步就可以修改 `run.py`，用下一次预览检验新的文案。
+回到工作台，点「刷新插件」，选中「问候群友」。在模拟消息里输入 `向群友问好` 并运行预览。页面应显示“大家好！收到了「向群友问好」。” 到这一步就可以修改 `run.mts`，用下一次预览检验新的文案。
 
 需要让群内真实消息触发时，先保存插件配置，再点「在本群启用」，并开启该群监听。启用状态按账号和群分别保存。同一群的两个已启用用户插件不能占用同一个触发词。[开启群监听](./message-flow)
 
@@ -80,7 +78,7 @@ $download = Invoke-WebRequest -UseBasicParsing -Uri "$batch/tasks.jsonl?account_
 
 | 环节 | 约定 |
 | --- | --- |
-| 清单 | `version` 为 `1`。目录名等于 `id`，首字符是小写字母，之后使用小写字母、数字或下划线，总长 2–64。`runtime` 支持 `python` 或 `node`。`entry` 是目录内入口文件 |
+| 清单 | `version` 为 `1`。目录名等于 `id`，首字符是小写字母，之后使用小写字母、数字或下划线，总长 2–64。桌面版的 `runtime` 填 `node`，`entry` 指向目录内的 TypeScript 或 JavaScript 入口文件。直接运行的 TypeScript 使用 Node 支持的可擦除类型写法 |
 | 触发与配置 | `triggers` 至少一项，去掉首尾空白后按整条消息匹配。可选 `settings` 提供默认值，工作台预览读取该群已保存的配置 |
 | 输入 | UTF-8 JSON，顶层含 `version`、`run_id`、`account_ref`、`preview`、`event`、`settings` 和 `output_directory`。`event` 提供 `group_id`、`message_id`、`sender_id`、`timestamp_ms` 与 `text` |
 | 文字操作 | `{"type":"text","text":"处理完毕"}`。文字不能为空，最多 20,000 字符 |
