@@ -147,17 +147,21 @@ def _packed_digest(blob, outer_field, inner_field):
     return ""
 
 
-def _xml_digests(content, element_name="img"):
+def _xml_media_element(content, element_name):
     if not content or len(content) > 1024 * 1024:
-        return ()
+        return None
     text = SqlCipherReader.decode_content(content, None, 49)
     if not isinstance(text, str) or "<" not in text:
-        return ()
+        return None
     try:
         root = ElementTree.fromstring(text[text.index("<"):].strip())
     except (ElementTree.ParseError, ValueError):
-        return ()
-    element = root if root.tag == element_name else root.find(element_name)
+        return None
+    return root if root.tag == element_name else root.find(element_name)
+
+
+def _xml_digests(content, element_name="img"):
+    element = _xml_media_element(content, element_name)
     if element is None:
         return ()
     alternate = (element.findtext("md5") or "").strip() if element_name == "videomsg" else element.get("originsourcemd5", "")
@@ -304,21 +308,21 @@ def _bubble_preview(directory, digests, aes_key, xor_key, result):
     return result
 
 
-def read_message_image(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
+def read_message_image(source, session_id, message_id, *, image_aes_key="", image_xor_key="", cached_image=None):
     """Resolve a source message identity to the best readable local image; never fetches media."""
-    return _read_message_media(source, session_id, message_id, 3, image_aes_key, image_xor_key)
+    return _read_message_media(source, session_id, message_id, 3, image_aes_key, image_xor_key, cached_image=cached_image)
 
 
-def read_mini_program_cover(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
+def read_mini_program_cover(source, session_id, message_id, *, image_aes_key="", image_xor_key="", cached_image=None):
     """Read the Bubble cache entry belonging to this exact mini-program share."""
-    return _read_message_media(source, session_id, message_id, 49, image_aes_key, image_xor_key)
+    return _read_message_media(source, session_id, message_id, 49, image_aes_key, image_xor_key, cached_image=cached_image)
 
 
-def read_card_cover(source, session_id, message, field, *, image_aes_key="", image_xor_key=""):
+def read_card_cover(source, session_id, message, field, *, image_aes_key="", image_xor_key="", cached_image=None):
     """Resolve the local cover belonging to this exact parsed card and timestamp."""
     return _read_message_media(source, session_id, message["messageId"], message["type_code"] & 0xFFFFFFFF,
                                image_aes_key, image_xor_key, card_time=message["timestampMs"] // 1000,
-                               card_field=field, card_value=message[field])
+                               card_field=field, card_value=message[field], cached_image=cached_image)
 
 
 def read_link_card_cover(source, session_id, message_id, *, image_aes_key="", image_xor_key=""):
@@ -396,7 +400,7 @@ def media_rows(db, table, local_ids, columns):
 
 
 def _read_message_media(source, session_id, message_id, type_code, image_aes_key, image_xor_key,
-                        *, card_time=None, card_field=None, card_value=None):
+                        *, card_time=None, card_field=None, card_value=None, cached_image=None):
     match = re.fullmatch(r"(message_[0-9]{1,10}):([0-9]{1,19})", message_id)
     if not match or int(match[2]) > 2**63 - 1:
         return MessageImage("not_image")
@@ -411,7 +415,7 @@ def _read_message_media(source, session_id, message_id, type_code, image_aes_key
             month = datetime.fromtimestamp(card_time).strftime("%Y-%m")
         except (OSError, OverflowError, TypeError, ValueError):
             return MessageImage("not_image")
-        if not _bubble_file(account_root, month, chat_hash, int(match[2]), card_time).is_file():
+        if not cached_image and not _bubble_file(account_root, month, chat_hash, int(match[2]), card_time).is_file():
             return MessageImage("missing")
     prepared = getattr(source, "prepared_media_row", None)
     row = prepared(session_id, message_id) if prepared else NotImplemented
@@ -449,7 +453,17 @@ def _read_message_media(source, session_id, message_id, type_code, image_aes_key
         bubble = _read_local_file(cache_file, image_aes_key, image_xor_key, "preview")
         if card_field == "link":
             directory = account_root / "msg" / "attach" / chat_hash / month / "Img"
-            return _link_thumbnail(xml, directory, int(match[2]), row["create_time"], image_aes_key, image_xor_key, bubble)
+            bubble = _link_thumbnail(xml, directory, int(match[2]), row["create_time"], image_aes_key, image_xor_key, bubble)
+        if cached_image and not bubble.data and (card_field or type_code == 49):
+            # Use the decoded message (not caller-supplied fields) to identify its artwork.
+            artwork = card.get(card_field, {}) if card_field not in (None, "link") else card
+            urls = [artwork.get(key) for key in ("cover", "cover_url", "thumbnail_url", "avatar_url")]
+            digests = []
+            app = SqlCipherReader.app_element(xml) if type_code == 49 else None
+            if app is not None:
+                urls.extend(app.findtext(tag) for tag in ("thumburl", "appattach/thumburl", "appattach/cdnthumburl", "cdnthumburl"))
+                digests.extend(app.findtext(tag) for tag in ("appattach/cdnthumbmd5", "cdnthumbmd5"))
+            return cached_image(digests, urls) or bubble
         return bubble
 
     directory = account_root / "msg" / "attach" / chat_hash / month / "Img"
@@ -480,4 +494,13 @@ def _read_message_media(source, session_id, message_id, type_code, image_aes_key
         elif result.data is None and fallback.status != "missing":
             result = fallback
     bubble_dir = account_root / "cache" / month / "Message" / chat_hash / "Bubble"
-    return _bubble_preview(bubble_dir, digests, image_aes_key, image_xor_key, result)
+    result = _bubble_preview(bubble_dir, digests, image_aes_key, image_xor_key, result)
+    if cached_image and not result.data:
+        urls = []
+        for body in (row["message_content"], row["compress_content"]):
+            element = _xml_media_element(body, "img")
+            if element is not None:
+                urls.extend(element.get(key) for key in ("cdnbigimgurl", "cdnmidimgurl", "cdnthumburl"))
+                digests.append(element.get("cdnthumbmd5"))
+        return cached_image(digests, urls) or result
+    return result

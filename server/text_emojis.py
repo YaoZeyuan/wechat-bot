@@ -76,18 +76,22 @@ def format_text_emoji_html(text: str, assets: Mapping[str, str]) -> str:
     return "".join(parts)
 
 
-def copy_text_emoji_assets(folder: Path, local_data: Path) -> dict[str, str]:
+def text_emoji_names(text):
+    return (match[1] for match in _TOKEN.finditer(text))
+
+
+def copy_text_emoji_assets(folder: Path, local_data: Path, *, labels=None) -> dict[str, str]:
     """Copy each local asset once per export and return safe package-relative URLs."""
     destination = Path(folder) / "resource" / "text-emoji"
-    destination.mkdir(parents=True, exist_ok=True)
     assets = {}
-    for label in text_emoji_labels(local_data):
+    for label in text_emoji_labels(local_data) if labels is None else labels:
         source = text_emoji_asset(label, local_data)
         if source is None:
             continue
+        destination.mkdir(parents=True, exist_ok=True)
         name = hashlib.sha256(label.encode("utf-8")).hexdigest() + ".png"
         shutil.copyfile(source, destination / name)
         assets[label] = f"resource/text-emoji/{name}"
-    if assets:
+    if assets and not (destination / "README.txt").exists():
         (destination / "README.txt").write_text(_ASSET_NOTICE, encoding="utf-8")
     return assets

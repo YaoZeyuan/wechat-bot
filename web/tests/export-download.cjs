@@ -13,13 +13,14 @@ function load(name, deps, globals) {
   return exports
 }
 
-function harness(format) {
+function harness(format, kind = 'chat') {
   const account = 'a'.repeat(24)
   const id = 'b'.repeat(32)
   const requestId = 'c'.repeat(32)
   const selected = vue.shallowRef({ account_ref: account })
   const requests = [], downloads = [], timers = new Set()
-  const job = { id, session_id: 'fixture', created_at: '2026-12-01T09:00:00+08:00', format, status: 'queued', can_cancel: true }
+  const session = kind === 'moments' ? null : 'fixture'
+  const job = { id, kind, session_id: session ?? '', created_at: '2026-12-01T09:00:00+08:00', format, status: 'queued', can_cancel: true }
   let get = () => Response.json({ ...job, status: 'completed' })
   let cancel = () => Response.json({ ...job, status: 'cancelling', can_cancel: false })
   const api = load('workspaceExports', { './api': { readerImageUrl: value => value } }, {
@@ -37,7 +38,7 @@ function harness(format) {
   })
   return {
     job, account, selected, requests, downloads, timers, api, requestId,
-    submit: () => tracker.submitExport(account, 'fixture', format, 'day', '', ''),
+    submit: (range = 'day', start = '', end = '') => tracker.submitExport(account, session, format, range, start, end),
     onGet: fn => { get = fn },
     onCancel: fn => { cancel = fn },
     async tick() {
@@ -45,6 +46,27 @@ function harness(format) {
       await new Promise(resolve => setImmediate(resolve))
     },
   }
+}
+
+for (const [format, range, suffix] of [
+  ['markdown', 'all', 'md'], ['html', 'all', 'zip'],
+  ['markdown', 'year', 'md'], ['markdown', 'halfyear', 'md'], ['html', 'month', 'zip'], ['html', 'custom', 'zip'],
+]) {
+  test('朋友圈 ' + format + ' ' + range + ' 使用本账号与日期范围，关闭弹窗后仅下载一次', async () => {
+    const h = harness(format, 'moments')
+    const scope = vue.effectScope()
+    scope.run(() => h.submit(range, '2026-01-01', '2026-12-01'))
+    scope.stop()
+    const [url, request] = h.requests[0]
+    assert.equal(url, '/api/reader/exports/moments')
+    assert.deepEqual(JSON.parse(request.body), { account_ref: h.account, format, range,
+      ...(range === 'custom' ? { start: '2026-01-01', end: '2026-12-01' } : {}) })
+    await h.tick()
+    await h.tick()
+    await h.tick()
+    assert.deepEqual(h.downloads, ['/api/reader/exports/chat/' + h.job.id + '/' + suffix + '?account_ref=' + h.account])
+    assert.equal(h.timers.size, 0)
+  })
 }
 
 for (const [format, suffix] of [['html', 'zip'], ['txt', 'txt']]) {
@@ -101,6 +123,66 @@ test('only a capable queued or running export exposes cancellation', () => {
   assert.equal(h.api.canCancelChatExport({ status: 'running' }), false)
   for (const status of ['queued', 'running', 'cancelling', 'cancelled', 'completed', 'failed']) {
     assert.equal(h.api.canCancelChatExport({ status, can_cancel: true }), ['queued', 'running'].includes(status))
+  }
+})
+
+test('朋友圈 HTML 的统计阶段只报告已经检查的动态', () => {
+  const { job, api } = harness('html', 'moments')
+  const scanning = { ...job, status: 'running', image_progress: { phase: 'scanning', scanned_posts: 1200, total: null } }
+  assert.deepEqual(api.momentsImageProgress(scanning), {
+    title: '正在统计需要下载的图片', detail: '已检查 1,200 条动态', meter: { max: 1 },
+  })
+  assert.equal(api.momentsImageProgress({ ...scanning, status: 'cancelled' }).meter, undefined)
+  for (const values of [{ format: 'markdown' }, { kind: 'chat' }, { status: 'queued' }, { image_progress: undefined }]) {
+    assert.equal(api.momentsImageProgress({ ...scanning, ...values }), undefined)
+  }
+})
+
+test('扫描获得图片总数后显示缓存核对进度，待下载数仍待核定', () => {
+  const { job, api } = harness('html', 'moments')
+  const status = (checked, total, state = 'running') => api.momentsImageProgress({
+    ...job, status: state, image_progress: { phase: 'scanning', scanned_posts: 100, checked, total, to_download: null },
+  })
+  assert.deepEqual(status(0, 1234), {
+    title: '正在核对图片缓存', detail: '已核对 0 / 1,234 张', meter: { value: 0, max: 1234 },
+  })
+  assert.equal(status(31, 1234).detail, '已核对 31 / 1,234 张')
+  assert.equal(status(31, 1234, 'cancelled').title, '图片缓存核对未完成')
+  assert.equal(status(0, 0).meter, undefined)
+  assert.equal(status(null, 1234).detail, '已检查 100 条动态')
+})
+
+test('下载进度的分母仅含计划下载项，完成数包括下载、失败和队列内缓存复用', () => {
+  const { job, api } = harness('html', 'moments')
+  const progress = { phase: 'downloading', scanned_posts: 12, total: 21, cached: 10,
+    unavailable: 1, to_download: 10, downloaded: 3, failed: 1, reused: 2 }
+  const running = { ...job, status: 'running', image_progress: progress }
+  const result = api.momentsImageProgress(running)
+  assert.equal(result.title, '已下载 3 / 10 张')
+  assert.equal(result.remaining, '剩余 4 张')
+  assert.equal(result.detail, '共 21 张图片 · 已缓存 10 张 · 下载时复用缓存 2 张 · 下载失败 1 张 · 缺少可用地址 1 张')
+  assert.deepEqual(result.meter, { value: 6, max: 10 })
+  const retrying = { ...running, image_progress: { ...progress, retrying: 2 } }
+  assert.match(api.momentsImageProgress(retrying).detail, /重试中 2 张 · 下载失败 1 张/)
+  assert.equal(api.momentsImageProgress(retrying).remaining, '剩余 4 张')
+  assert.doesNotMatch(api.momentsImageProgress({ ...retrying, status: 'cancelled' }).detail, /重试中/)
+  const cancelled = api.momentsImageProgress({ ...running, status: 'cancelled' })
+  assert.equal(cancelled.remaining, '未处理 4 张')
+  assert.equal(cancelled.title, result.title)
+  const done = api.momentsImageProgress({ ...running, status: 'completed', image_progress: { ...progress, phase: 'done', downloaded: 7 } })
+  assert.equal(done.remaining, '剩余 0 张')
+  assert.deepEqual(done.meter, { value: 10, max: 10 })
+})
+
+test('真实空范围、全部缓存、只有不可用地址都没有虚构的下载任务', () => {
+  const { job, api } = harness('html', 'moments')
+  for (const [cached, unavailable, title] of [
+    [0, 0, '所选范围没有图片'], [5, 0, '全部图片已缓存'], [0, 2, '没有需要下载的图片'],
+  ]) {
+    const result = api.momentsImageProgress({ ...job, status: 'running', image_progress: { phase: 'done',
+      scanned_posts: 5, total: cached + unavailable, cached, unavailable, to_download: 0, downloaded: 0, failed: 0, reused: 0 } })
+    assert.equal(result.title, title)
+    assert.equal(result.meter, undefined)
   }
 })
 

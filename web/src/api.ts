@@ -92,6 +92,36 @@ export interface LocalReaderAccounts {
   refreshed_at?: string | null
 }
 
+export interface MomentMedia {
+  kind: 'image' | 'video'
+  url?: string
+  poster_url?: string
+  load_poster_url?: string
+  load_url?: string
+}
+
+export interface MomentPost {
+  id: string
+  author_display?: string
+  created_at: number
+  text: string
+  location?: string
+  media: MomentMedia[]
+  link?: { title: string; url?: string; kind?: string; source?: string }
+  likes: string[]
+  comments: {
+    author: string; reply_to?: string; text: string; avatar_url?: string; created_at?: number
+    media?: MomentMedia[]
+  }[]
+  interaction_gaps?: { likes?: number; comments?: number }
+}
+
+export interface MomentPage {
+  items: MomentPost[]
+  next_cursor: string | null
+  warnings?: string[]
+}
+
 export interface LocalKeyRefresh {
   accounts: {
     account: string
@@ -317,12 +347,14 @@ export interface ReaderStatus {
   mock_enabled: boolean
 }
 
-class ApiRequestError extends Error {
+export class ApiRequestError extends Error {
   readonly requestId: string | undefined
+  readonly status: number
 
-  constructor(detail: string, requestId: string | undefined) {
+  constructor(detail: string, requestId: string | undefined, status: number) {
     super(detail)
     this.requestId = requestId
+    this.status = status
   }
 }
 
@@ -343,7 +375,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       detail = `${detail}（响应不是 JSON）`
     }
-    throw new ApiRequestError(detail, response.headers.get('X-Request-ID') || undefined)
+    throw new ApiRequestError(detail, response.headers.get('X-Request-ID') || undefined, response.status)
   }
   return (await response.json()) as T
 }
@@ -367,6 +399,12 @@ export interface SenderHistoryItem {
 }
 
 export const api = {
+  ownMoments: (accountRef: string, cursor: string | null, signal: AbortSignal, date?: string) => {
+    const query = new URLSearchParams({ account_ref: accountRef, limit: '200' })
+    if (cursor) query.set('cursor', cursor)
+    else if (date) query.set('date', date)
+    return request<MomentPage>(`/reader/moments?${query}`, { signal, cache: 'no-store' })
+  },
   workspaceLocation: (signal: AbortSignal) =>
     request<{ repository_path: string; server_path: string }>('/workspace/location', { signal, cache: 'no-store' }),
   runtimeLogs: (query: URLSearchParams, signal: AbortSignal) =>

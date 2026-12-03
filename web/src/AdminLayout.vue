@@ -2,13 +2,13 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { readerImageUrl } from './api'
-import { readerContextError, readerContextLoaded, refreshReaderContext, selectedReaderAccount } from './readerContext'
+import { localReaderAvatar, readerContextError, readerContextLoaded, refreshReaderContext, selectedReaderAccount } from './readerContext'
 import ConsoleIcon from './ConsoleIcon.vue'
 
 const route = useRoute()
 const docsUrl = import.meta.env.VITE_DOCS_URL || 'https://wechat-bot-hazel.vercel.app/'
 const sections = [
-  { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/group', label: '群机器人', icon: 'groups' }, { path: '/troubleshooting', label: '排障指南', icon: 'help' }] },
+  { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/moments', label: '我的朋友圈', icon: 'moments' }, { path: '/group', label: '群机器人', icon: 'groups' }, { path: '/troubleshooting', label: '排障指南', icon: 'help' }] },
   { label: '设置', items: [{ path: '/setup', label: '账号与读取', icon: 'account' }, { path: '/rules', label: '全局配置', icon: 'settings' }, { path: '/plugins', label: '插件管理', icon: 'plugins' }] },
   { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/runtime-logs', label: '运行日志', icon: 'activity' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
 ]
@@ -22,6 +22,7 @@ const isTool = computed(() => sections[2]!.items.some(item => item.path === rout
 const title = computed(() => sections.flatMap(section => section.items).find(item => item.path === route.path)?.label || '工作台')
 watch(title, value => { document.title = value + ' · wechat-bot' }, { immediate: true })
 const avatarFailed = ref(false)
+const accountAvatar = computed(() => route.path === '/moments' ? localReaderAvatar(selectedReaderAccount.value) : selectedReaderAccount.value?.avatar_url)
 const accountName = computed(() => selectedReaderAccount.value?.nickname || selectedReaderAccount.value?.wechat_id || '已选择账号')
 const accountLabel = computed(() => readerContextError.value ? '账号状态待确认' : !readerContextLoaded.value ? '正在确认账号' : selectedReaderAccount.value ? accountName.value : '准备读取账号')
 function closeMenu() {
@@ -44,7 +45,7 @@ watch(() => route.path, () => {
   if (isTool.value) toolsOpen.value = true
   refreshAccount()
 })
-watch(() => selectedReaderAccount.value?.avatar_url, () => { avatarFailed.value = false })
+watch(accountAvatar, () => { avatarFailed.value = false })
 onMounted(() => {
   toolsOpen.value = isTool.value
   refreshAccount()
@@ -81,7 +82,7 @@ onUnmounted(() => {
       <div class="sidebar-footer">
         <a class="docs-link" :href="docsUrl" target="_blank" rel="noopener noreferrer" aria-label="项目文档（新标签页）" title="项目文档"><ConsoleIcon name="book" /><span>项目文档</span><ConsoleIcon class="external-icon" name="external" /></a>
         <RouterLink class="account-control" to="/setup" :aria-label="accountLabel + '，管理读取账号'" :title="readerContextError || accountLabel + ' · 管理读取账号'">
-          <img v-if="selectedReaderAccount?.avatar_url && !avatarFailed" :src="readerImageUrl(selectedReaderAccount.avatar_url)" alt="" referrerpolicy="no-referrer" @error="avatarFailed = true">
+          <img v-if="accountAvatar && !avatarFailed" :src="readerImageUrl(accountAvatar)" alt="" referrerpolicy="no-referrer" @error="avatarFailed = true">
           <span v-else class="account-monogram">{{ selectedReaderAccount ? accountName.slice(0, 1) : '＋' }}</span>
           <span class="account-copy"><small>{{ readerContextError ? '连接状态' : '当前读取账号' }}</small><strong>{{ accountLabel }}</strong></span>
           <ConsoleIcon class="account-arrow" name="arrow" />

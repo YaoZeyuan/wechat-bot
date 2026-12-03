@@ -1,6 +1,7 @@
 const workbenchAreas = {
   general: { label: '工作台', page: '/' },
   'history-messages': { label: '读取聊天记录', page: '/history' },
+  moments: { label: '查看我的朋友圈', page: '/moments' },
   'history-conversations': { label: '读取会话列表', page: '/history' },
   'history-details': { label: '读取会话详情', page: '/history' },
   'history-members': { label: '读取群成员', page: '/history' },
@@ -9,6 +10,7 @@ const workbenchAreas = {
   'reader-preview': { label: '读取最近消息', page: '/setup' },
   'group-config': { label: '配置群机器人', page: '/group' },
   'history-export': { label: '导出聊天记录', page: '/history' },
+  'moments-export': { label: '导出朋友圈', page: '/moments' },
   'contacts-export': { label: '导出联系人', page: '/history' },
   'members-export': { label: '导出群成员', page: '/history' },
   'plugin-preview': { label: '运行插件预览', page: '/group' },
@@ -77,7 +79,7 @@ const issues = {
 type Area = keyof typeof workbenchAreas
 type Issue = keyof typeof issues
 
-const databasePattern = /^(?:message\/message_\d{1,10}\.db|contact\/contact\.db|session\/session\.db|head_image\/head_image\.db)$/i
+const databasePattern = /^(?:message\/message_\d{1,10}\.db|contact\/contact\.db|session\/session\.db|head_image\/head_image\.db|sns\/sns\.db)$/i
 
 function knownArea(value: unknown): Area {
   return typeof value === 'string' && Object.hasOwn(workbenchAreas, value) ? value as Area : 'general'
@@ -123,14 +125,14 @@ interface ExportIncident {
 }
 
 function exportIncident(query: Record<string, unknown>) {
-  const job = query.area === 'history-export' ? checkedId(query.job_id) : ''
+  const job = query.area === 'history-export' || query.area === 'moments-export' ? checkedId(query.job_id) : ''
   if (!job) return undefined
   const value = query.created_at
   const stamp = typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? Date.parse(value) : NaN
   return {
     id: job,
     created: Number.isFinite(stamp) ? new Date(stamp).toISOString() : '',
-    format: query.format === 'html' || query.format === 'txt' ? query.format : '',
+    format: query.format === 'html' || query.format === 'txt' || (query.area === 'moments-export' && query.format === 'markdown') ? query.format : '',
   }
 }
 
@@ -191,7 +193,7 @@ export function troubleshootingGuide(query: Record<string, unknown>, location: W
     '',
     ...metadata,
     '',
-    ...(exported ? ['请按此次导出任务的创建时间和关联编号定位 history.export 的请求、失败阶段和对应错误。'] : []),
+    ...(exported ? [`请按此次导出任务的创建时间和关联编号定位 ${query.area === 'moments-export' ? 'moments.export' : 'history.export'} 的请求、失败阶段和对应错误。`] : []),
     ...definition.checks,
     '请用文件名、状态和关联编号说明结论。保留密钥和聊天内容在本机，回复中只列排查所需的证据。',
   ].join('\n')

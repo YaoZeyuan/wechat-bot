@@ -8,7 +8,7 @@ export default defineConfig({
   themeConfig: {
     siteTitle: 'wechat-bot 文档',
     nav: [
-      { text: '指南', link: '/getting-started', activeMatch: '^/(first-chat|getting-started|workspace-exports|message-flow|configuration)' },
+      { text: '指南', link: '/getting-started', activeMatch: '^/(first-chat|getting-started|moments|workspace-exports|message-flow|configuration)' },
       { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows|workbench-delivery)' },
       { text: '参考', link: '/history-mcp', activeMatch: '^/(history-mcp|runtime-observability)' },
       { text: '排障', link: '/troubleshooting' },
@@ -18,6 +18,7 @@ export default defineConfig({
         { text: '连接本机微信', link: '/getting-started' },
       ] },
       { text: '使用工作台', items: [
+        { text: '查看自己的朋友圈', link: '/moments' },
         { text: '导出聊天记录与名单', link: '/workspace-exports' },
         { text: '让测试群回复一次审判', link: '/message-flow' },
         { text: '配置与作用范围', link: '/configuration' },

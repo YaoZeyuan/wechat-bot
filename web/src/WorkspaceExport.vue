@@ -5,42 +5,54 @@ import { type ExportFormat, type ExportRange } from './workspaceExports'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 
-const props = defineProps<{ sessionId: string; sessionName: string; accountRef: string }>()
+const props = defineProps<{ kind?: 'chat' | 'moments'; sessionId?: string; sessionName: string; accountRef: string }>()
 const emit = defineEmits<{ close: []; tasks: [jobId?: string] }>()
-const range = ref<ExportRange>('day')
-const format = ref<ExportFormat>('txt')
+const moments = props.kind === 'moments'
+const range = ref<ExportRange>(moments ? 'all' : 'day')
+const format = ref<ExportFormat>(moments ? 'markdown' : 'txt')
 const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
 const start = ref(today)
 const end = ref(today)
 const submission = shallowRef<ReturnType<typeof submitExport>>()
 const job = computed(() => submission.value?.job)
 const busy = computed(() => submission.value?.pending ?? false)
-const valid = computed(() => !!props.accountRef
+const valid = computed(() => !!props.accountRef && (moments || !!props.sessionId)
   && (range.value !== 'custom' || (!!start.value && !!end.value && start.value <= end.value)))
 
 function submit() {
-  if (!busy.value && valid.value) submission.value = submitExport(props.accountRef, props.sessionId, format.value, range.value, start.value, end.value)
+  if (!busy.value && valid.value) submission.value = submitExport(props.accountRef, moments ? null : (props.sessionId ?? ''), format.value, range.value, start.value, end.value)
 }
 </script>
 
 <template>
-  <a-modal :visible="true" title="导出聊天记录" :footer="false" :mask-closable="false" :esc-to-close="false" @cancel="emit('close')">
+  <a-modal :visible="true" :title="moments ? '导出朋友圈' : '导出聊天记录'" :footer="false" :mask-closable="false" :esc-to-close="false" :width="'min(520px, 94vw)'" @cancel="emit('close')">
     <form class="export-fields" @submit.prevent="submit">
       <p>{{ sessionName }} · 北京时间</p>
       <label>格式
         <select v-model="format" :disabled="busy">
-          <option value="txt">TXT 文本</option>
-          <option value="html">离线 HTML（ZIP 压缩包）</option>
+          <option v-if="moments" value="markdown">Markdown 纯文本</option>
+          <option v-else value="txt">TXT 文本</option>
+          <option value="html">{{ moments ? 'HTML 网页（ZIP，含图片）' : '离线 HTML（ZIP 压缩包）' }}</option>
         </select>
       </label>
+      <p v-if="moments && format === 'html' && !job" class="export-hint">优先使用本机缓存，缺少的图片会在导出时尝试下载。</p>
       <label>时间范围
         <select v-model="range" :disabled="busy">
-          <option value="day">最近 1 天（今天）</option>
-          <option value="week">最近 7 天</option>
-          <option value="month">最近 1 个月</option>
-          <option value="quarter">最近 3 个月</option>
-          <option value="all">全部</option>
-          <option value="custom">自选日期</option>
+          <template v-if="moments">
+            <option value="all">全部记录</option>
+            <option value="year">最近 12 个月</option>
+            <option value="halfyear">最近 6 个月</option>
+            <option value="month">最近 1 个月</option>
+            <option value="custom">自定义</option>
+          </template>
+          <template v-else>
+            <option value="day">最近 1 天（今天）</option>
+            <option value="week">最近 7 天</option>
+            <option value="month">最近 1 个月</option>
+            <option value="quarter">最近 3 个月</option>
+            <option value="all">全部</option>
+            <option value="custom">自选日期</option>
+          </template>
         </select>
       </label>
       <div v-if="range === 'custom'" class="date-range">
@@ -48,9 +60,9 @@ function submit() {
         <label>结束日期 <input v-model="end" type="date" :min="start" required :disabled="busy"></label>
       </div>
       <a-alert v-if="submission?.error" type="error">{{ submission.error }}
-        <TroubleshootingLink area="history-export" :detail="submission.error" :session-id="sessionId" :request-id="submission.requestId" :export-job="job" />
+        <TroubleshootingLink :area="moments ? 'moments-export' : 'history-export'" :detail="submission.error" :session-id="sessionId" :request-id="submission.requestId" :export-job="job" />
       </a-alert>
-      <a-alert v-else-if="!accountRef" type="warning">会话账号尚未读取，请返回消息列表后重试。</a-alert>
+      <a-alert v-else-if="!accountRef" type="warning">尚未选择读取账号。</a-alert>
       <p v-if="busy && !job" role="status">正在提交导出任务</p>
       <WorkspaceExportStatus v-if="job && (busy || !submission?.error)" :key="job.id" :job="job" :account-ref="accountRef" @updated="submission?.updateJob($event)" />
       <p v-if="busy && job?.status !== 'cancelling'" class="export-hint">可关闭此窗口。保持工作台打开，完成后将自动下载。</p>

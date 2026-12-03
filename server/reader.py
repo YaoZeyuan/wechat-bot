@@ -17,7 +17,7 @@ from .plugin import chat_summary
 from uuid import UUID, uuid4
 from urllib.parse import quote, urlencode
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from threading import Lock, RLock
 from time import perf_counter
 from tempfile import NamedTemporaryFile
@@ -29,7 +29,7 @@ from .ciphertalk import SourceError
 from .sqlcipher_reader import SqlCipherReader, history_step_timer
 from .database_keys import find_key_manifest
 from .account_profile import read_contact_profile
-from .local_accounts import ReaderProfile, discover_accounts, storage_path
+from .local_accounts import ReaderProfile, account_reference, discover_accounts, storage_path
 from .history_images import load_image_keys, read_link_card_cover, read_location_map, read_message_image, read_mini_program_cover, read_video_cover
 from .history_emojis import read_message_emoji
 from .image_keys import ensure_image_keys
@@ -44,6 +44,10 @@ from .business_logs import business_operation
 from .history_query import HistoryQueryError, query_history
 from .text_emojis import text_emoji_asset, text_emoji_labels
 from .workspace_exports import mount_workspace_exports
+from .workspace_moments_contacts import moment_avatar_urls, moment_contacts
+from .workspace_moments_content import MomentContactNames, parse_moment_with_media
+from .workspace_moments_store import MOMENTS_PAGE_SIZE, get_own_moment, list_own_moments, local_moment_media, moment_media_roots
+from .wechat_cdn_cache import CdnImageError, cached_cdn_image, cdn_image_available, fetch_cdn_image
 
 router = APIRouter(prefix="/api/reader", tags=["desktop reader"])
 WORKBENCH_MESSAGE_PAGE_SIZE = 200
@@ -583,10 +587,6 @@ def open_local_account(selected: ReaderProfile | None, count: int) -> SqlCipherR
 
 def local_account_id(source):
     return account_reference(source.account, source.root)
-
-
-def account_reference(account, root):
-    return hashlib.sha256(f"{account}\0{root}".encode()).hexdigest()[:24]
 
 
 def current_account_reference():
@@ -1403,6 +1403,145 @@ def add_avatar_links(source, people):
             person["avatar_url"] = "/api/reader/history/avatar?" + urlencode({"account_ref": account_ref, "member_id": user_id})
 
 
+def moments_selection(account_ref: str):
+    selected = configured_selection()
+    if not selected:
+        raise HTTPException(409, "请先在「账号与读取」选择要查看朋友圈的账号")
+    if account_reference(selected.account, selected.database_path) != account_ref:
+        raise HTTPException(409, "读取账号已切换，请刷新朋友圈")
+    return selected
+
+
+def moment_media_variant(source, account_ref, kind, hint, thumbnail, roots=None):
+    digest = hint["thumb_md5" if thumbnail else "md5"]
+    remote = hint.get("remote_thumb" if thumbnail else "remote")
+    asset = local_moment_media(source, "image" if thumbnail else kind, digest, cache_roots=roots) if digest else None
+    if not asset and remote:
+        asset = cached_cdn_image(profile_path.parent / "wechat-cdn-images", account_ref, remote, thumbnail=thumbnail)
+    return asset, remote
+
+
+def moment_image_ref(hint):
+    identity = (hint.get("md5"), hint.get("thumb_md5"), (hint.get("remote") or {}).get("url"),
+                (hint.get("remote_thumb") or {}).get("url"))
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def attach_moment_media(source, account_ref, item, hints, roots, comment_hints=None):
+    params = {"account_ref": account_ref, "post_id": item["id"]}
+    for index, (media, hint) in enumerate(zip(item["media"], hints, strict=True)):
+        attach_moment_asset(source, media, hint, {**params, "index": index}, roots)
+    for (comment, index), hint in (comment_hints or {}).items():
+        media = item["comments"][comment]["media"][index]
+        attach_moment_asset(source, media, hint, {**params, "comment": comment, "index": index,
+                                                  "media_ref": moment_image_ref(hint)}, roots)
+
+
+def attach_moment_asset(source, media, hint, params, roots):
+    route = "/api/reader/moments/media?" + urlencode(params)
+    for thumbnail in (False, True):
+        asset, remote = moment_media_variant(source, params["account_ref"], media["kind"], hint, thumbnail, roots)
+        url = route + ("&thumbnail=1" if thumbnail else "")
+        is_poster = thumbnail and media["kind"] == "video"
+        if asset:
+            media.setdefault("poster_url" if is_poster else "url", url)
+            if not thumbnail and media["kind"] == "image":
+                break
+        elif (is_poster or media["kind"] == "image") and cdn_image_available(remote):
+            media.setdefault("load_poster_url" if is_poster else "load_url", url + "&download=1")
+
+
+@router.get("/moments")
+def browse_own_moments(
+    response: Response, account_ref: str = Query(min_length=24, max_length=24),
+    limit: int = Query(MOMENTS_PAGE_SIZE, ge=1, le=MOMENTS_PAGE_SIZE), cursor: str | None = Query(None, min_length=1, max_length=128),
+    target_date: Annotated[date | None, Query(alias="date")] = None,
+) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    started = perf_counter()
+    try:
+        source = open_local_account(moments_selection(account_ref), 1)
+        rows, next_cursor = list_own_moments(source, limit=limit, cursor=cursor, target_date=target_date)
+        read_at = perf_counter()
+        log.info("moments_read_step", step="query", step_during_ms=round((read_at - started) * 1000, 2),
+                 total_during_ms=round((read_at - started) * 1000, 2), count=len(rows))
+        items = []
+        skipped = 0
+        names = MomentContactNames()
+        roots = moment_media_roots(source)
+        for row in rows:
+            comment_hints = {}
+            try:
+                item, hints = parse_moment_with_media(str(row["tid"]), row["content"], author=source.owner_username,
+                                                      names=names, comment_media_hints=comment_hints)
+            except ValueError:
+                skipped += 1
+                continue
+            attach_moment_media(source, account_ref, item, hints, roots, comment_hints)
+            items.append(item)
+        if names.usernames:
+            avatars = moment_avatar_urls(source, account_ref, names.comment_usernames)
+            names.apply(moment_contacts(source, names.usernames), avatar_url_for=avatars.get)
+        moments_selection(account_ref)
+        finished = perf_counter()
+        log.info("moments_read_step", step="render", step_during_ms=round((finished - read_at) * 1000, 2),
+                 total_during_ms=round((finished - started) * 1000, 2), count=len(items), skipped=skipped)
+    except SourceError as exc:
+        raise HTTPException(502, str(exc)) from None
+    except ValueError:
+        raise HTTPException(422, "朋友圈分页位置无效，请刷新后重试") from None
+    warnings = [f"本页有 {skipped} 条动态的本地记录无法解析。"] if skipped else []
+    return {"items": items, "next_cursor": next_cursor, "warnings": warnings}
+
+
+@router.get("/moments/media")
+def read_own_moment_media(
+    account_ref: str = Query(min_length=24, max_length=24),
+    post_id: str = Query(pattern=r"^-?[0-9]{1,20}$"), index: int = Query(ge=0), thumbnail: bool = False,
+    download: bool = False, comment: int | None = None, media_ref: str | None = None,
+):
+    try:
+        source = open_local_account(moments_selection(account_ref), 1)
+        row = get_own_moment(source, post_id)
+        if not row:
+            raise HTTPException(404, "当前账号没有这条动态")
+        comment_hints = {}
+        item, hints = parse_moment_with_media(str(row["tid"]), row["content"], author=source.owner_username,
+                                              comment_media_hints=comment_hints)
+        if comment is None:
+            if not 0 <= index < len(hints):
+                raise HTTPException(404, "动态中没有这项媒体")
+            kind, hint = item["media"][index]["kind"], hints[index]
+        else:
+            hint = comment_hints.get((comment, index))
+            if hint is None or media_ref != moment_image_ref(hint):
+                raise HTTPException(409, "评论中的图片已更新，请刷新动态")
+            kind = "image"
+        asset, remote = moment_media_variant(source, account_ref, kind, hint, thumbnail)
+        if not asset and download and (kind == "image" or thumbnail) and cdn_image_available(remote):
+            moments_selection(account_ref)
+            directory = profile_path.parent / "wechat-cdn-images"
+            try:
+                asset = fetch_cdn_image(directory, account_ref, remote, thumbnail=thumbnail)
+            except CdnImageError:
+                if thumbnail or not cdn_image_available(hint.get("remote_thumb")):
+                    raise
+                moments_selection(account_ref)
+                asset = fetch_cdn_image(directory, account_ref, hint["remote_thumb"], thumbnail=True)
+        moments_selection(account_ref)
+        if not asset:
+            raise HTTPException(404, "本机没有可预览的这项媒体")
+        path, media_type = asset
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": "private, no-store",
+                                                                 "X-Content-Type-Options": "nosniff"})
+    except SourceError as exc:
+        raise HTTPException(502, str(exc)) from None
+    except CdnImageError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from None
+    except ValueError:
+        raise HTTPException(404, "无法读取这项朋友圈媒体") from None
+
+
 @router.get("/history/avatar")
 def workspace_contact_avatar(account_ref: str = Query(min_length=24, max_length=24),
                              member_id: str = Query(min_length=1, max_length=256)):
@@ -1437,7 +1576,9 @@ def export_image_keys(source):
 
 mount_workspace_exports(router, history_source=lambda: history_source(), local_account_id=local_account_id,
                         list_group_members=workspace_group_members, export_root=profile_path.parent / "exports",
-                        local_data=profile_path.parent, image_keys=export_image_keys)
+                        local_data=profile_path.parent, image_keys=export_image_keys,
+                        moments_source=lambda ref: open_local_account(moments_selection(ref), 1),
+                        check_moments_account=lambda ref: moments_selection(ref))
 
 
 def get_profile():

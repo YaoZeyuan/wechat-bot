@@ -27,6 +27,7 @@ if (window.location.pathname === '/history-check') {
       { path: '/wireless-debug', component: WirelessDebug },
       { path: '/setup', component: ReaderSetup },
       { path: '/history', component: ChatHistory },
+      { path: '/moments', component: () => import('./MyMoments.vue') },
       { path: '/troubleshooting', component: () => import('./TroubleshootingGuide.vue') },
       { path: '/rules', component: ReaderRules, beforeEnter: to =>
         typeof to.query.group === 'string' ? { path: '/group', query: { group: to.query.group } } : true },

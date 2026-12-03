@@ -143,7 +143,10 @@ class ExportJobStore:
                 self._save(db, job)
                 continue
             folder = self.root / (datetime.fromisoformat(job["created_at"]).strftime("%Y%m%d") + "-" + job["id"])
-            names = ("chat.txt",) if job["format"] == "txt" else ("wechat-chat.zip", "index.html")
+            if job.get("kind") == "moments":
+                names = ("moments.md",) if job["format"] == "markdown" else ("wechat-moments.zip",)
+            else:
+                names = ("chat.txt",) if job["format"] == "txt" else ("wechat-chat.zip", "index.html")
             artifact = next((folder / name for name in names if (folder / name).is_file()
                              and (folder / name).resolve() == folder / name), None)
             if artifact:
@@ -180,7 +183,9 @@ class ExportJobStore:
                 raise KeyError(job_id)
             job = json.loads(row[0])
             state, target = job["status"], fields.get("status")
-            if state in {"cancelling", "cancelled"}:
+            # A worker may have verified more images just before seeing the
+            # cancellation. Keep its final counters while it unwinds.
+            if state == "cancelled" or (state == "cancelling" and fields.keys() != {"image_progress"}):
                 return False
             if target and target != state:
                 allowed = {"queued": {"running", "failed"}, "running": {"completed", "failed"}}

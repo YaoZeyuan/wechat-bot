@@ -14,6 +14,14 @@ export function readerIdentity(account: LocalReaderAccount | null | undefined) {
   return account ? `${account.account}\0${account.database_path}` : ''
 }
 
+export function localReaderAvatar(account: LocalReaderAccount | null) {
+  if (!account) return undefined
+  const source = account.avatar_url
+  if (source && (source.startsWith('/api/reader/') || /^data:image\/(?:png|jpeg|webp|gif);base64,/i.test(source))) return source
+  if (account.account_ref) return '/api/reader/history/avatar?' + new URLSearchParams({ account_ref: account.account_ref, member_id: account.account })
+  return undefined
+}
+
 export function setReaderAccount(account: LocalReaderAccount | null) {
   revision++
   pending = undefined

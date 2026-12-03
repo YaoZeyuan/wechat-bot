@@ -1,4 +1,5 @@
 """Find local WeChat account directories without opening a client process."""
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -11,6 +12,10 @@ from .ciphertalk import SourceError
 class ReaderProfile(BaseModel):
     database_path: str
     account: str
+
+
+def account_reference(account, root):
+    return hashlib.sha256(f"{account}\0{root}".encode()).hexdigest()[:24]
 
 
 def storage_path(path: Path) -> Path:

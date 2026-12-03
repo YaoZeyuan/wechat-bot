@@ -109,7 +109,7 @@ $byMember.structuredContent.items[0].text
 2. **模型提出查询。** 例如，模型希望用 `query_group_member_history` 查看某位成员先前的发言。应用填入已绑定的账号和群，执行 `tools/call`。
 3. **应用带着结果再问模型。** 将 `structuredContent` 作为工具结果传回。模型据此撰写回复，或者请求下一页。引用发言时，一并保留账号、群和 `messageId`。
 
-这三个步骤是拟接入 Kotlin 审判 Agent 的位置。当前已经可以在本机验证的是两个只读历史工具。连接自己的账号、查询时间范围或配置 DeepSeek Harness 时，可查阅 [群聊历史 MCP 参考](./history-mcp)。
+任务 6 计划通过 DeepSeek Harness 插件接入这两个只读历史工具。当前可先在本机用合成群验证 MCP 查询，并在 DSH Web 查看工具调用。配置步骤见 [群聊历史 MCP 参考](./history-mcp)。
 
 ## 如何验证回复内容 {#用-http-预览插件输出}
 

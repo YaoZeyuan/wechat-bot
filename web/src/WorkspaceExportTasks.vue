@@ -4,7 +4,7 @@ import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 import { ExportRequestError, isChatExportPending, listChatExports, type ChatExport } from './workspaceExports'
 
-const props = defineProps<{ accountRef: string; jobId?: string }>()
+const props = defineProps<{ accountRef: string; jobId?: string; area?: 'history-export' | 'moments-export' }>()
 defineEmits<{ close: [] }>()
 const jobList = ref<HTMLUListElement>()
 let located = false
@@ -74,17 +74,17 @@ onMounted(refresh)
 <template>
   <a-modal :visible="true" title="导出任务" :footer="false" :mask-closable="false" :width="'min(640px, 94vw)'" @cancel="$emit('close')">
     <div class="task-toolbar">
-      <span>当前账号的聊天记录导出</span>
+      <span>当前账号的导出任务</span>
       <a-button size="small" :loading="loading" @click="refresh">刷新列表</a-button>
     </div>
     <a-alert v-if="error" type="error">{{ error }}
-      <TroubleshootingLink area="history-export" :detail="error" :request-id="requestId" />
+      <TroubleshootingLink :area="area || 'history-export'" :detail="error" :request-id="requestId" />
     </a-alert>
-    <ul v-if="jobs?.length" ref="jobList" class="task-list" aria-label="聊天记录导出任务">
+    <ul v-if="jobs?.length" ref="jobList" class="task-list" aria-label="当前账号的导出任务">
       <li v-for="job in jobs" :key="job.id" class="task-item" :class="{ located: job.id === jobId }" :data-job="job.id" tabindex="-1">
         <div class="task-title">
           <strong>{{ job.session_name || job.session_id }}</strong>
-          <span>{{ job.format === 'txt' ? 'TXT' : '离线 HTML · ZIP' }}</span>
+          <span>{{ job.format === 'html' ? (job.kind === 'moments' ? 'HTML · ZIP' : '离线 HTML · ZIP') : (job.format === 'markdown' ? 'Markdown' : 'TXT') }}</span>
         </div>
         <p class="task-meta">{{ job.scope }} · <time :datetime="job.created_at">{{ dateFormat.format(new Date(job.created_at)) }}</time></p>
         <WorkspaceExportStatus :job="job" :account-ref="accountRef" @updated="updateJob" />

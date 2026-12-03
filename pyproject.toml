@@ -29,6 +29,7 @@ build-backend = "setuptools.build_meta"
 include = ["server", "server.*", "sender", "sender.*"]
 
 [tool.setuptools.package-data]
+"server" = ["moments.css", "moments_export_resources/*.css", "moments_export_resources/*.js", "moments_export_resources/*.svg"]
 "server.plugin.chat_summary" = ["default_prompt.md"]
 
 [tool.setuptools]

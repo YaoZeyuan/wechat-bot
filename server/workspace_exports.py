@@ -14,12 +14,12 @@ from html import escape
 from itertools import groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 from typing import Literal
 from unicodedata import normalize
 from urllib.parse import quote
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 from fastapi import HTTPException, Query, Response
 from fastapi.responses import FileResponse
@@ -42,6 +42,8 @@ from .workspace_export_pages import PAGE_NAME_RE, OfflineHtmlPages, inert_json
 from .workspace_export_preview import IMAGE_PREVIEW_HTML, IMAGE_PREVIEW_SCRIPT, IMAGE_PREVIEW_STYLES
 from .workspace_export_store import ExportJobStore, ExportQueueFull
 from .workspace_export_virtual import OFFLINE_VIRTUAL_SCRIPT, OFFLINE_VIRTUAL_STYLES
+from .workspace_moments_export_format import MOMENTS_PAGE_NAME_RE, write_moments_export
+from .workspace_moments_assets import iter_moments_resources
 
 SQLITE_EXPORT_BATCH_SIZE = 100_000
 EXPORT_WRITE_BATCH_SIZE = EXPORT_MESSAGE_BATCH_SIZE
@@ -155,6 +157,14 @@ class ChatExportRequest(BaseModel):
     end: date | None = None
 
 
+class MomentsExportRequest(BaseModel):
+    account_ref: str = Field(pattern=r"^[0-9a-f]{24}$")
+    format: Literal["markdown", "html"]
+    range: Literal["all", "year", "halfyear", "month", "custom"] = "all"
+    start: date | None = None
+    end: date | None = None
+
+
 class _ExportCancelled(Exception):
     pass
 
@@ -214,11 +224,14 @@ def export_range(request, now):
         days = 0 if request.range == "day" else 6
         start, end = today - timedelta(days=days), today
     else:
-        start, end = _months_before(today, 1 if request.range == "month" else 3), today
+        months = {"month": 1, "quarter": 3, "halfyear": 6, "year": 12}
+        start, end = _months_before(today, months[request.range]), today
     if request.range != "custom" and (request.start is not None or request.end is not None):
         raise HTTPException(422, "起止日期只用于自选范围")
     cutoff = int(now.timestamp()) + 1
     scope = f"北京时间 {start.isoformat()} 至 {end.isoformat()}" if start else "本机可读的全部聊天记录"
+    if start is None and isinstance(request, MomentsExportRequest):
+        scope = "本机可读的全部本人动态"
     return (_date_start(start) if start else None, min(_date_start(end) + 86400, cutoff), scope)
 
 
@@ -304,14 +317,44 @@ def _chat_names(source, session_id, fallback_title=""):
     return {"session_name": title, "export_session_name": original or title, "export_account_name": owner}
 
 
-def _chat_filename(job):
-    scope = re.fullmatch(r"北京时间 (\d{4}-\d{2}-\d{2}) 至 (\d{4}-\d{2}-\d{2})", job["scope"])
-    period = "全部记录"
+_SCOPE_DATES = re.compile(r"北京时间 (\d{4}-\d{2}-\d{2}) 至 (\d{4}-\d{2}-\d{2})")
+
+
+def _legacy_moments_start(path, fallback):
+    """Recover a historical all-time job's first publication day from its artifact."""
+    if path.suffix == ".md":
+        marker = re.compile(rb"^## (\d{4}-\d{2}-\d{2}) \d{2}:\d{2} ")
+        with path.open("rb") as stream:
+            first = min((match[1] for line in stream if (match := marker.match(line))), default=None)
+    else:
+        # Only the catalog is needed. The complete timeline can be several gigabytes.
+        marker = re.compile(rb'<a href="moments-[0-9]{4}-[0-9]+\.html">(\d{4}-\d{2}-\d{2})')
+        try:
+            with ZipFile(path) as archive, archive.open("index.html") as stream:
+                first = min((day for line in stream for day in marker.findall(line)), default=None)
+        except (BadZipFile, KeyError):
+            first = None
+    return first.decode("ascii") if first else fallback
+
+
+def _moments_filename_period(job):
+    scope = _SCOPE_DATES.fullmatch(job.get("scope") or "")
     if scope:
+        return "~".join(scope.groups())
+    submitted = datetime.fromisoformat(job["created_at"]).astimezone(BEIJING).date().isoformat()
+    return f"{job['first_post_day']}~{submitted}"
+
+
+def _chat_filename(job):
+    created = datetime.fromisoformat(job["created_at"]).astimezone(BEIJING)
+    if job.get("kind") == "moments":
+        period = _moments_filename_period(job)
+    elif scope := _SCOPE_DATES.fullmatch(job["scope"]):
         start, end = scope.groups()
         period = start if start == end else f"{start}至{end}"
-    created = datetime.fromisoformat(job["created_at"]).astimezone(BEIJING)
-    extension = "txt" if job["format"] == "txt" else "zip"
+    else:
+        period = "全部记录"
+    extension = {"txt": "txt", "markdown": "md", "html": "zip"}[job["format"]]
     suffix = f"-共{job['count']}条-{period}-导出时间-{created:%Y-%m-%d_%H-%M-%S-%f}.{extension}"
     return _portable_filename([_filename_part(job["export_account_name"], "当前账号"),
                                _filename_part(job["export_session_name"], "会话")], suffix)
@@ -687,7 +730,44 @@ def _copy_export_contents(source, target, check_cancel):
         target.write(chunk)
 
 
-def _write_html_zip(folder, target, *, check_cancel=None):
+@contextmanager
+def _persist_image_progress(save, record=None):
+    """Publish phase changes immediately and coalesce image completions into polling snapshots."""
+    latest = saved = None
+    saved_at = 0.0
+    started = step_started = monotonic()
+    previous_step = None
+
+    def report(snapshot):
+        nonlocal latest, saved, saved_at, previous_step, step_started
+        now = monotonic()
+        step = snapshot["phase"]
+        if step == "scanning":
+            step = "read_posts" if snapshot.get("checked") is None else "check_image_cache"
+        step_changed = step != previous_step
+        if step_changed:
+            if previous_step is not None and record:
+                record(previous_step, {
+                    "step_during_ms": round((now - step_started) * 1000),
+                    "total_during_ms": round((now - started) * 1000),
+                    "posts": snapshot.get("scanned_posts"), "images": snapshot.get("total"),
+                })
+            previous_step, step_started = step, now
+        latest = dict(snapshot)
+        if latest != saved and (step_changed
+                                or bool(latest.get("retrying")) != bool(saved.get("retrying"))
+                                or now - saved_at >= EXPORT_PROGRESS_INTERVAL_SECONDS):
+            save(latest)
+            saved, saved_at = latest, now
+
+    try:
+        yield report
+    finally:
+        if latest is not None and latest != saved:
+            save(latest)
+
+
+def _write_html_zip(folder, target, *, check_cancel=None, moments=False):
     """Archive the entry page, any split reading pages, and shared media."""
     folder = folder.resolve()
     with ZipFile(target, "x", compression=ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as archive:
@@ -701,15 +781,27 @@ def _write_html_zip(folder, target, *, check_cancel=None):
             with file.open("rb") as source, archive.open(name, "w", force_zip64=True) as destination:
                 _copy_export_contents(source, destination, check_cancel)
 
-        index = folder / "index.html"
-        if index.resolve() != index:
-            raise OSError("HTML 页面已移走")
-        write(index, "index.html")
+        def write_page(page):
+            if page.resolve() != page:
+                raise OSError("HTML 页面已移走")
+            if not page.is_file():
+                raise FileNotFoundError("HTML 页面已移走")
+            write(page, page.name)
+
+        write_page(folder / "index.html")
+        if moments:
+            write_page(folder / "total.html")
+            for page in sorted(folder.glob("moments-*.html")):
+                if MOMENTS_PAGE_NAME_RE.fullmatch(page.name):
+                    write_page(page)
+            for asset in iter_moments_resources(folder):
+                if asset.resolve() != asset or not asset.is_file():
+                    raise OSError("朋友圈导出资源已移走")
+                write(asset, asset.relative_to(folder).as_posix())
+            return
         for page in sorted(folder.glob("chat-*.html")):
             if PAGE_NAME_RE.fullmatch(page.name):
-                if page.resolve() != page or not page.is_file():
-                    raise OSError("HTML 分页已移走")
-                write(page, page.name)
+                write_page(page)
         for part in ("img", "file", "avatar", "text-emoji"):
             directory = folder / "resource" / part
             if part != "img" and not directory.exists():
@@ -727,8 +819,11 @@ def _write_html_zip(folder, target, *, check_cancel=None):
 
 
 class WorkbenchExports:
-    def __init__(self, history_source, local_account_id, members, output, local_data, image_keys):
+    def __init__(self, history_source, local_account_id, members, output, local_data, image_keys,
+                 moments_source=None, check_moments_account=None):
         self.history_source = history_source
+        self.moments_source = moments_source
+        self.check_moments_account = check_moments_account or self.account
         self.local_account_id = local_account_id
         self.members = members
         self.output = output
@@ -740,9 +835,9 @@ class WorkbenchExports:
             lambda params, at: export_range(ChatExportRequest.model_validate(params), at)[2],
         )
 
-    def account(self, expected):
+    def account(self, expected, *, moments=False):
         try:
-            source = self.history_source()
+            source = self.moments_source(expected) if moments and self.moments_source else self.history_source()
         except SourceError as exc:
             raise HTTPException(502, str(exc)) from None
         if self.local_account_id(source) != expected:
@@ -773,14 +868,19 @@ class WorkbenchExports:
     def submit(self, request):
         now = datetime.now(BEIJING)
         bounds = export_range(request, now)
-        source = self.account(request.account_ref)
+        moments = isinstance(request, MomentsExportRequest)
+        source = self.account(request.account_ref, moments=moments)
         job_id = uuid4().hex
         queued = {
             "id": job_id, "account_ref": request.account_ref, "format": request.format,
-            "session_id": request.session_id, "session_name": request.session_id,
+            "kind": "moments" if moments else "chat",
+            "session_id": "" if moments else request.session_id,
+            "session_name": "我的朋友圈" if moments else request.session_id,
             "scope": bounds[2], "created_at": now.isoformat(),
             "status": "queued", "count": 0, "total_count": None, "missing_media": 0,
         }
+        if moments and request.format == "html":
+            queued["missing_media_unit"] = "image"
         if request_id := get_contextvars().get("http_request_id"):
             queued["request_id"] = request_id
         try:
@@ -798,7 +898,8 @@ class WorkbenchExports:
 
     def run(self, job_id, source, request, bounds, now):
         try:
-            with business_operation("history.export", {"job_id": job_id, **request.model_dump(mode="json")}) as op:
+            operation = "moments.export" if isinstance(request, MomentsExportRequest) else "history.export"
+            with business_operation(operation, {"job_id": job_id, **request.model_dump(mode="json")}) as op:
                 if not self.jobs.start(job_id, run_id=op.run_id):
                     op.result({"job_id": job_id, "status": "cancelled"})
                     return
@@ -816,33 +917,74 @@ class WorkbenchExports:
     def generate(self, job_id, source, request, bounds, now, record):
         cancellation = _ExportCancellation(self.jobs, job_id)
         cancellation.check(force=True)
-        self.account(request.account_ref)
-        names = _chat_names(source, request.session_id)
+        moments = isinstance(request, MomentsExportRequest)
+        verify_account = self.check_moments_account if moments else self.account
+
+        def check_account():
+            verify_account(request.account_ref)
+
+        check_account()
+        if moments:
+            owner = read_contact_profile(source, include_avatar=False).get("nickname") or source.account
+            names = {"session_name": "我的朋友圈", "export_session_name": "朋友圈", "export_account_name": owner}
+        else:
+            names = _chat_names(source, request.session_id)
         self.update(job_id, **names)
         self.output.mkdir(parents=True, exist_ok=True)
         final = self.output.resolve() / f"{now:%Y%m%d}-{job_id}"
         with TemporaryDirectory(prefix=f".workspace-export-{job_id}-", dir=self.output) as temp:
             folder = Path(temp) / "export"
             folder.mkdir()
-            name, count, missing = write_chat_export(
-                source, request, bounds, folder, title=names["session_name"], local_data=self.local_data,
-                record=record, image_keys=self.image_keys, on_total=lambda total: self.update(job_id, total_count=total),
-                notify=lambda count, missing: self.update(job_id, count=count, missing_media=missing),
-                check_account=lambda: self.account(request.account_ref), cancellation=cancellation,
-            )
+            progress = {
+                "on_total": lambda total: self.update(job_id, total_count=total),
+                "notify": lambda count, missing: self.update(job_id, count=count, missing_media=missing),
+                "check_account": check_account, "cancellation": cancellation,
+            }
+            if moments:
+                if request.range == "all":
+                    progress["on_first_day"] = lambda day: self.update(job_id, first_post_day=(day or now.date()).isoformat())
+                reports = (_persist_image_progress(lambda data: self.update(job_id, image_progress=data), record)
+                           if request.format == "html" else nullcontext(None))
+                with reports as report:
+                    count, missing = write_moments_export(source, request, bounds, folder,
+                                                          title=names["export_account_name"], local_data=self.local_data,
+                                                          on_image_progress=report, **progress)
+                name = "moments.md" if request.format == "markdown" else "index.html"
+            else:
+                name, count, missing = write_chat_export(
+                    source, request, bounds, folder, title=names["session_name"],
+                    local_data=self.local_data, record=record, image_keys=self.image_keys, **progress,
+                )
             ready = folder
             if request.format == "html":
                 ready = Path(temp) / "bundle"
                 ready.mkdir()
-                name = "wechat-chat.zip"
+                name = "wechat-moments.zip" if moments else "wechat-chat.zip"
                 archive_started = perf_counter()
-                _write_html_zip(folder, ready / name, check_cancel=cancellation.check)
+                _write_html_zip(folder, ready / name, check_cancel=cancellation.check, moments=moments)
                 record("archive", {"duration_ms": round((perf_counter() - archive_started) * 1000)})
-            self.account(request.account_ref)
+            check_account()
             size = (ready / name).stat().st_size
             path = str(final / name)
-            if not self.jobs.publish(job_id, lambda: ready.rename(final), count=count, missing_media=missing, path=path):
-                raise _ExportCancelled()
+            result = {"count": count, "missing_media": missing, "path": path}
+            if moments:
+                result["total_count"] = count
+            # Windows may deny renaming the whole staging directory even when
+            # its completed artifact can be moved. Publish just the single file.
+            final.mkdir()
+            try:
+                for attempt in range(4):
+                    try:
+                        if not self.jobs.publish(job_id, lambda: (ready / name).rename(path), **result):
+                            raise _ExportCancelled()
+                        break
+                    except PermissionError as exc:
+                        if getattr(exc, "winerror", None) not in {5, 32, 33} or attempt == 3:
+                            raise
+                        sleep(0.25 * (attempt + 1))
+            finally:
+                if not (final / name).exists():
+                    final.rmdir()
         return {"job_id": job_id, "count": count, "missing_media": missing, "path": path, "bytes": size}
 
     def roster(self, account_ref, group_id=None):
@@ -865,8 +1007,10 @@ class WorkbenchExports:
                         headers=_download_headers(filename, fallback))
 
 
-def mount_workspace_exports(router, *, history_source, local_account_id, list_group_members, export_root, local_data, image_keys=None):
-    service = WorkbenchExports(history_source, local_account_id, list_group_members, export_root, local_data, image_keys)
+def mount_workspace_exports(router, *, history_source, local_account_id, list_group_members, export_root, local_data,
+                            image_keys=None, moments_source=None, check_moments_account=None):
+    service = WorkbenchExports(history_source, local_account_id, list_group_members, export_root, local_data,
+                               image_keys, moments_source, check_moments_account)
 
     def job_response(job):
         return {**job, "trace_id": job.get("request_id"),
@@ -874,6 +1018,11 @@ def mount_workspace_exports(router, *, history_source, local_account_id, list_gr
 
     @router.post("/exports/chat", status_code=202)
     def submit_export(request: ChatExportRequest, response: Response):
+        response.headers["Cache-Control"] = "no-store"
+        return job_response(service.submit(request))
+
+    @router.post("/exports/moments", status_code=202)
+    def submit_moments_export(request: MomentsExportRequest, response: Response):
         response.headers["Cache-Control"] = "no-store"
         return job_response(service.submit(request))
 
@@ -894,15 +1043,25 @@ def mount_workspace_exports(router, *, history_source, local_account_id, list_gr
 
     def completed_file(job_id, account_ref, format):
         job = service.job(job_id, account_ref)
-        label = "TXT" if format == "txt" else "HTML"
+        label = {"txt": "TXT", "markdown": "Markdown", "html": "HTML"}[format]
         if job["status"] != "completed" or job["format"] != format:
             raise HTTPException(409, f"{label} 尚未生成")
         path = Path(job["path"])
         if not path.is_file() or not path.is_relative_to(service.output.resolve()) or path.resolve() != path:
             raise HTTPException(404, f"导出的 {label} 已移走")
-        extension = "txt" if format == "txt" else "zip"
-        fallback = f"wechat-chat.{extension}"
-        if "export_account_name" not in job and job.get("session_id"):
+        extension = {"txt": "txt", "markdown": "md", "html": "zip"}[format]
+        moments = job.get("kind") == "moments"
+        if moments and not _SCOPE_DATES.fullmatch(job.get("scope") or "") and not job.get("first_post_day"):
+            day = datetime.fromisoformat(job["created_at"]).astimezone(BEIJING).date().isoformat()
+            job["first_post_day"] = _legacy_moments_start(path, day)
+            service.update(job_id, first_post_day=job["first_post_day"])
+        if moments and ("export_account_name" not in job or "export_session_name" not in job):
+            source = service.account(account_ref, moments=True)
+            owner = job.get("export_account_name") or read_contact_profile(source, include_avatar=False).get("nickname") or source.account
+            names = {"export_account_name": owner, "export_session_name": "朋友圈"}
+            service.update(job_id, **names)
+            job.update(names)
+        elif "export_account_name" not in job and job.get("session_id"):
             # Historical jobs have no name snapshot. Resolve it on the first
             # download, after account verification, and reuse it for re-downloads.
             source = service.account(account_ref)
@@ -913,6 +1072,7 @@ def mount_workspace_exports(router, *, history_source, local_account_id, list_gr
                          "export_session_name": job.get("session_name") or job["session_id"]}
             service.update(job_id, **names)
             job = {**job, **names}
+        fallback = f"wechat-moments-{_moments_filename_period(job)}.{extension}" if moments else f"wechat-chat.{extension}"
         filename = _chat_filename(job) if "export_account_name" in job else fallback
         return path, _download_headers(filename, fallback)
 
@@ -920,6 +1080,11 @@ def mount_workspace_exports(router, *, history_source, local_account_id, list_gr
     def download_export(job_id: str, account_ref: str = Query(pattern=r"^[0-9a-f]{24}$")):
         path, headers = completed_file(job_id, account_ref, "txt")
         return FileResponse(path, media_type="text/plain; charset=utf-8", headers=headers)
+
+    @router.get("/exports/chat/{job_id}/md")
+    def download_moments_markdown(job_id: str, account_ref: str = Query(pattern=r"^[0-9a-f]{24}$")):
+        path, headers = completed_file(job_id, account_ref, "markdown")
+        return FileResponse(path, media_type="text/markdown; charset=utf-8", headers=headers)
 
     @router.get("/exports/chat/{job_id}/zip")
     def download_html_zip(job_id: str, account_ref: str = Query(pattern=r"^[0-9a-f]{24}$")):

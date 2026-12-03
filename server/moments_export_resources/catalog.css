@@ -1,0 +1,77 @@
+* { box-sizing: border-box; }
+:root {
+  color-scheme: light;
+  color: #253d35;
+  background: #f5f5ef;
+  font: 16px/1.55 "Source Sans 3", system-ui, "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+body { margin: 0; }
+h1, h2, p, ul, figure { margin: 0; }
+a { color: #196149; text-decoration: none; }
+a:focus-visible { outline: 3px solid #bd7a2b; outline-offset: 3px; }
+.catalog { width: min(100%, 990px); margin-inline: auto; padding: clamp(18px, 5vw, 60px) clamp(14px, 3.5vw, 40px) 64px; }
+.catalog-cover {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(156px, 26%); align-items: center;
+  gap: clamp(20px, 5vw, 64px); padding: clamp(24px, 4.5vw, 54px);
+  color: #fcfcf3; background: linear-gradient(115deg, #163d36, #235348);
+  border-radius: 18px;
+}
+.cover-heading p { color: #ceddd1; font-size: 14px; }
+.cover-heading h1 { margin-block: 8px 25px; font-size: clamp(28px, 3.6vw, 44px); line-height: 1.22; overflow-wrap: anywhere; }
+.catalog-open, .entry-open { display: inline-flex; align-items: center; justify-content: center; gap: 10px; white-space: nowrap; }
+.catalog-open { background: #f1f5de; border-radius: 6px; padding: 9px 15px; color: #173c32; font-weight: 650; font-size: 14px; }
+.catalog-open:hover { background: white; }
+.catalog-open::after, .entry-open::after {
+  content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 1.5px 1.5px 0 0;
+  transform: rotate(45deg);
+}
+.cover-stats { border-left: 1px solid #ffffff36; padding-left: clamp(16px, 3vw, 32px); }
+.cover-stats > p { font-size: 13px; color: #d1e1d8; }
+.cover-stats strong { color: #fcfcf3; margin-right: 3px; font: 500 clamp(32px, 3vw, 42px)/1.1 Georgia, serif; }
+.cover-stats figure { margin-top: 12px; }
+.cover-stats figcaption, .chart-axis { color: #d1dfd2; font-size: 11px; }
+.year-chart { display: flex; align-items: end; justify-content: space-between; gap: min(3px, calc(35% / var(--years))); height: 38px; margin-top: 5px; border-bottom: 1px solid #91b09b; }
+.year-chart i { flex: 1; min-height: 2px; max-width: 32px; background: #abc8a7; border-radius: 2px 2px 0 0; }
+.year-chart i:last-child { background: #f2d397; }
+.chart-axis { display: flex; justify-content: space-between; margin-top: 3px; }
+.catalog-caption { display: flex; align-items: baseline; justify-content: space-between; margin: 29px 4px 11px; }
+.catalog-caption p { font-weight: 700; font-size: 18px; }
+.catalog-caption > span, .entry-count, .volume-number, .date-dash { color: #617369; font-size: 13px; }
+.catalog-timeline { --rail: 27px; position: relative; padding: 6px 26px 6px 0; border: 1px solid #dce3d8; border-radius: 14px; background: #fffefa; }
+.catalog-year { position: relative; display: grid; grid-template-columns: minmax(120px, 24%) minmax(0,1fr); align-items: baseline; padding: 21px 0 21px calc(var(--rail) + 23px); }
+.catalog-year::before { content: ''; position: absolute; left: var(--rail); top: 0; bottom: 0; width: 2px; background: #d6e4d6; }
+.catalog-year:first-child::before { top: 39px; }
+.catalog-year:last-child::before { bottom: auto; height: 39px; }
+.catalog-year:only-child::before { display: none; }
+.catalog-year::after { content: ''; position: absolute; left: calc(var(--rail) - 4px); top: 34px; width: 10px; height: 10px; background: #fffefa; border: 2px solid #709681; border-radius: 50%; box-sizing: border-box; }
+.catalog-year:first-child::after { background: #275e4b; border-color: #275e4b; }
+.catalog-year + .catalog-year ul { position: relative; }
+.catalog-year + .catalog-year ul::before { content: ''; position: absolute; top: -21px; width: 100%; border-top: 1px solid #e5e9e0; }
+.catalog-year h2 { color: #264c3e; font: 600 clamp(20px, 2.4vw, 31px)/1.2 Georgia, "Songti SC", "SimSun", serif; overflow-wrap: anywhere; }
+.catalog-year h2 small { font: 500 13px/1.2 system-ui, sans-serif; color: #627567; }
+.catalog-year ul { list-style: none; padding: 0; min-width: 0; }
+.catalog-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: clamp(10px, 2.5vw, 34px); }
+.catalog-entry + .catalog-entry { border-top: 1px dashed #e0e5db; margin-top: 9px; padding-top: 9px; }
+.entry-period { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.entry-dates { font-size: 15px; }
+.entry-dates time, .entry-count { white-space: nowrap; }
+.entry-open { min-height: 36px; padding: 4px 10px; border-radius: 5px; font-weight: 650; font-size: 14px; }
+.entry-open:hover, .entry-open:focus-visible { background: #e8efe4; }
+.catalog-empty { padding: 32px 4px; color: #617369; }
+@media (max-width: 620px) {
+  .catalog-cover { grid-template-columns: 1fr; gap: 20px; }
+  .cover-heading h1 { margin-bottom: 16px; }
+  .cover-stats { display: flex; gap: 20px; align-items: end; justify-content: space-between; border-left: 0; border-top: 1px solid #ffffff36; padding: 14px 0 0; }
+  .cover-stats figure { width: 46%; margin: 0; }
+  .year-chart { height: 24px; }
+  .catalog-timeline { --rail: 15px; padding-right: 13px; }
+  .catalog-year { grid-template-columns: 1fr; gap: 6px; padding-block: 16px; padding-left: calc(var(--rail) + 16px); }
+  .catalog-year::after { top: 24px; }
+  .catalog-year:first-child::before { top: 29px; }
+  .catalog-year:last-child::before { height: 29px; }
+  .catalog-year + .catalog-year ul::before { display: none; }
+  .catalog-entry { grid-template-columns: minmax(0, 1fr) auto; column-gap: 6px; }
+  .entry-count { grid-column: 1; }
+  .entry-open { grid-column: 2; grid-row: 1 / 3; min-height: 44px; }
+}

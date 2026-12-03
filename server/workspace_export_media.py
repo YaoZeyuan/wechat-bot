@@ -4,19 +4,22 @@ import hashlib
 import re
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
+from functools import partial
 
 from .ciphertalk import SourceError
 from .history_emojis import read_message_emoji
 from .history_images import (
-    EXPORT_MEDIA_BATCH_SIZE, export_resource_digests, media_rows, read_card_cover, read_location_map, read_message_image,
-    read_mini_program_cover, read_video_cover,
+    EXPORT_MEDIA_BATCH_SIZE, MAX_BYTES, MessageImage, export_resource_digests, media_rows,
+    read_card_cover, read_location_map, read_message_image, read_mini_program_cover, read_video_cover,
 )
+from .local_accounts import account_reference
+from .wechat_cdn_cache import cached_cdn_image, cached_image_by_digest
 
 IMAGE_EXTENSIONS = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
     "image/bmp": ".bmp", "image/tiff": ".tif", "image/x-icon": ".ico",
 }
-OPTIONAL_CARD_FIELDS = ("link", "channel_post", "music_card", "profile_card")
+OPTIONAL_CARD_FIELDS = ("link", "channel_post", "music_card", "profile_card", "video_card")
 MEDIA_MESSAGE_ID = re.compile(r"(message_[0-9]{1,10}):([0-9]{1,19})")
 
 
@@ -32,6 +35,7 @@ class _ExportMediaSource:
         self._session = None
         self._records = {}
         self._resource_digests = None
+        self._cdn_lookups = {}
 
     def __getattr__(self, name):
         return getattr(self._source, name)
@@ -97,6 +101,11 @@ class _ExportMediaSource:
     def prepared_media_row(self, session, message_id):
         return self._records.get(message_id, NotImplemented) if session == self._session else NotImplemented
 
+    def cached_image_lookup(self, local_data):
+        if local_data not in self._cdn_lookups:
+            self._cdn_lookups[local_data] = _image_cache(self, local_data)
+        return self._cdn_lookups[local_data]
+
     def table_columns(self, db, path, table):
         key = (path, table)
         if key not in self._columns:
@@ -128,6 +137,39 @@ def export_media_source(source, *, check_cancel=None):
         stack.close()
 
 
+def _read_cached_image(cache, account_ref, digests, urls):
+    def matches():
+        for digest in dict.fromkeys(filter(None, digests)):
+            yield cached_image_by_digest(cache, account_ref, digest.lower())
+        for url in dict.fromkeys(filter(None, urls)):
+            for thumbnail in (True, False):
+                yield cached_cdn_image(cache, account_ref, {"url": url}, thumbnail=thumbnail)
+
+    for match in matches():
+        if match is None:
+            continue
+        path, mime = match
+        try:
+            size = path.stat().st_size
+            if not 0 < size <= MAX_BYTES:
+                continue
+            with path.open("rb") as stream:
+                data = stream.read(size + 1)
+        except OSError:
+            continue
+        if (len(data) == size and mime in IMAGE_EXTENSIONS and
+                hashlib.md5(data, usedforsecurity=False).hexdigest() == path.stem):
+            return MessageImage("preview", mime, data)
+    return None
+
+
+def _image_cache(source, local_data):
+    cache = local_data / "wechat-cdn-images"
+    if cache.is_dir():
+        return partial(_read_cached_image, cache, account_reference(source.account, source.root))
+    return None
+
+
 def export_local_media(source, session_id, row, folder, *, local_data, image_keys):
     """Return (relative path, bytes, kind), or a type-specific missing-media detail."""
     if row.get("file_name"):
@@ -136,8 +178,13 @@ def export_local_media(source, session_id, row, folder, *, local_data, image_key
     message_id = row["messageId"]
     native = row.get("type_code", 0) & 0xFFFFFFFF
     optional = None
+
+    def cached_image():
+        return (source.cached_image_lookup(local_data) if isinstance(source, _ExportMediaSource)
+                else _image_cache(source, local_data))
+
     if native == 3:
-        image = read_message_image(source, session_id, message_id, **image_keys)
+        image = read_message_image(source, session_id, message_id, cached_image=cached_image(), **image_keys)
     elif native == 43:
         image = read_video_cover(source, session_id, message_id, **image_keys)
     elif native == 48:
@@ -145,9 +192,9 @@ def export_local_media(source, session_id, row, folder, *, local_data, image_key
     elif native == 47:
         image = read_message_emoji(source, session_id, message_id, local_data=local_data, allow_download=False)
     elif row.get("mini_program"):
-        image = read_mini_program_cover(source, session_id, message_id, **image_keys)
+        image = read_mini_program_cover(source, session_id, message_id, cached_image=cached_image(), **image_keys)
     elif native in (42, 49, 66) and (optional := next((field for field in OPTIONAL_CARD_FIELDS if row.get(field)), None)):
-        image = read_card_cover(source, session_id, row, optional, **image_keys)
+        image = read_card_cover(source, session_id, row, optional, cached_image=cached_image(), **image_keys)
     else:
         return None, 0, ""
     suffix = IMAGE_EXTENSIONS.get(image.media_type)

@@ -1,12 +1,12 @@
 import { effectScope, reactive, watch } from 'vue'
 import { selectedReaderAccount } from './readerContext'
 import {
-  chatDownloadUrl, ExportRequestError, getChatExport, isChatExportPending, startChatExport,
+  exportDownloadUrl, ExportRequestError, getChatExport, isChatExportPending, startWorkspaceExport,
   type ChatExport, type ExportFormat, type ExportRange,
 } from './workspaceExports'
 
 // A submission owns its pending download even if its dialog closes.
-export function submitExport(account: string, session: string, format: ExportFormat, range: ExportRange, start: string, end: string) {
+export function submitExport(account: string, session: string | null, format: ExportFormat, range: ExportRange, start: string, end: string) {
   const state = reactive({ job: undefined as ChatExport | undefined, pending: true, error: '', requestId: undefined as string | undefined, updateJob: accept })
   const scope = effectScope(true)
   const controller = new AbortController()
@@ -36,7 +36,7 @@ export function submitExport(account: string, session: string, format: ExportFor
     stop()
     if (job.status === 'completed') {
       const link = document.createElement('a')
-      link.href = chatDownloadUrl(job.id, account, job.format)
+      link.href = exportDownloadUrl(job, account)
       link.download = ''
       document.body.append(link)
       link.click()
@@ -71,12 +71,12 @@ export function submitExport(account: string, session: string, format: ExportFor
   scope.run(() => watch(() => selectedReaderAccount.value?.account_ref, current => {
     if (current !== account) {
       state.job = undefined
-      state.error = '读取账号已切换，请在当前账号重新选择会话。'
+      state.error = '读取账号已切换，请在当前账号重新导出。'
       stop()
     }
   }, { immediate: true, flush: 'sync' }))
   if (!controller.signal.aborted) {
-    void startChatExport(account, session, format, range, start, end, controller.signal).then(accept, cause => onFailure(cause))
+    void startWorkspaceExport(account, session, format, range, start, end, controller.signal).then(accept, cause => onFailure(cause))
   }
   return state
 }
