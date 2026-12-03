@@ -57,6 +57,11 @@ def request(app, method, path, **kwargs):
     return asyncio.run(asgi_request(app, method, path, **kwargs))
 
 
+def offline_message_html(document):
+    data, = re.findall(r'<script id="chat-page-data" type="application/json">(.*?)</script>', document, re.DOTALL)
+    return "".join(json.loads(data)["rows"])
+
+
 class WorkspaceExportTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -259,8 +264,6 @@ class WorkspaceExportTests(unittest.TestCase):
         self.assertEqual((job["count"], job["total_count"]), (0, 0))
 
     def test_txt_and_downloaded_html_zip_keep_message_order_and_display_attachment_names(self):
-        import re
-
         endpoint, txt = self.run_export("txt")
         html_endpoint, html = self.run_export("html")
         self.assertEqual(txt["count"], html["count"])
@@ -287,22 +290,25 @@ class WorkspaceExportTests(unittest.TestCase):
             self.assertFalse(any(name.startswith("resource/file/") for name in archive.namelist()))
             archive.extractall(other)
         rendered = (other / "index.html").read_text(encoding="utf-8")
-        self.assertEqual(re.findall(r'<article id="([^"]+)"', rendered), [
+        body = offline_message_html(rendered)
+        self.assertTrue(re.search(r'<main id="chat-virtual"[^>]*></main>', rendered))
+        self.assertIn('id="chat-export-config" type="application/json">{"visibleMessages":500}', rendered)
+        self.assertEqual(re.findall(r'<article id="([^"]+)"', body), [
             f"message_0:{number}" for number in range(1, 7)
         ])
         script, = re.findall(r"<script>(.*?)</script>", rendered, re.DOTALL)
         digest = b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
         self.assertIn(f"script-src 'sha256-{digest}'", rendered)
-        self.assertIn("&lt;script&gt;", rendered)
-        self.assertIn("本机媒体不可用", rendered)
-        self.assertEqual(rendered.count('aria-label="文件附件">同一个文件名.txt</p>'), 2)
-        self.assertNotIn("resource/file/", rendered)
-        self.assertIn('aria-haspopup="dialog"', rendered)
+        self.assertIn("&lt;script&gt;", body)
+        self.assertIn("本机媒体不可用", body)
+        self.assertEqual(body.count('aria-label="文件附件">同一个文件名.txt</p>'), 2)
+        self.assertNotIn("resource/file/", body)
+        self.assertIn('aria-haspopup="dialog"', body)
         self.assertIn('<dialog class="image-preview-dialog"', rendered)
-        self.assertEqual(rendered.count('id="day-2025-03-28"'), 1)
+        self.assertEqual(body.count('id="day-2025-03-28"'), 1)
         self.assertIn('type="date" id="chat-jump-date"', rendered)
         self.assertEqual(len(list((other / "resource/img").iterdir())), 1)
-        self.assertTrue(all((other / name).is_file() for name in re.findall('(?:src|href)="([^"]+)"', rendered)))
+        self.assertTrue(all((other / name).is_file() for name in re.findall('(?:src|href)="([^"]+)"', body)))
         self.assertEqual(request(self.app, "GET", endpoint + "/zip", params={"account_ref": ACCOUNT}).status_code, 409)
         self.assertEqual(request(self.app, "GET", html_endpoint + "/txt", params={"account_ref": ACCOUNT}).status_code, 409)
         self.ref = "0" * 24
@@ -629,12 +635,12 @@ class Workspace53FlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(job["count"], 7)
             download = await call("GET", "/api/reader/exports/chat/" + job["id"] + "/zip", params=refs)
             with ZipFile(io.BytesIO(download.content)) as archive:
-                index = archive.read("index.html").decode()
-                avatars = re.findall(r'<img class="avatar" src="(resource/avatar/[^"]+)"', index)
+                messages = offline_message_html(archive.read("index.html").decode())
+                avatars = re.findall(r'<img class="avatar" src="(resource/avatar/[^"]+)"', messages)
                 self.assertEqual(len(avatars), 6)
                 self.assertEqual(len(set(avatars)), 1)
                 self.assertTrue(archive.read(avatars[0]).startswith(b"\x89PNG"))
-                self.assertNotIn("/api/reader/history/avatar", index)
+                self.assertNotIn("/api/reader/history/avatar", messages)
 
             async def mcp(method, params=None):
                 response = await call("POST", "/mcp", payload={

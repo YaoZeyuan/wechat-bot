@@ -22,53 +22,13 @@ DATE_NAVIGATION_STYLES = """
 @media print { .date-navigation { display: none; } }
 """
 
-
-DATE_NAVIGATION_SCRIPT = """
-(() => {
-  function initialize() {
-    const form = document.getElementById('date-navigation');
-    if (!form) return;
-    const markers = document.querySelectorAll('.time-marker[id^="day-"]');
-    if (!markers.length) return;
-    const days = Array.from(markers, marker => marker.id.slice(4));
-    const input = document.getElementById('chat-jump-date');
-    const feedback = document.getElementById('chat-jump-result');
-    input.min = days[0];
-    input.max = days[days.length - 1];
-    input.value = days[0];
-    form.hidden = false;
-
-    form.addEventListener('submit', event => {
-      event.preventDefault();
-      const requested = input.value;
-      if (!requested) {
-        feedback.textContent = '请选择日期。';
-        input.focus();
-        return;
-      }
-      // ISO dates and markers are both in Beijing calendar order.
-      let low = 0;
-      let high = days.length;
-      while (low < high) {
-        const mid = Math.floor((low + high) / 2);
-        if (days[mid] < requested) low = mid + 1;
-        else high = mid;
-      }
-      const index = Math.min(low, days.length - 1);
-      const day = days[index];
-      feedback.textContent = day === requested ? '已跳至 ' + day + '。'
-        : requested + ' 没有消息，已跳至' + (low === days.length ? '最后一天 ' : '下一个有消息的日期 ') + day + '。';
-      const marker = markers[index];
-      marker.tabIndex = -1;
-      marker.focus({ preventScroll: true });
-      const header = form.closest('header');
-      const offset = header ? header.getBoundingClientRect().height : 0;
-      window.scrollTo({ top: window.scrollY + marker.getBoundingClientRect().top - offset - 12 });
-    });
-  }
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initialize, { once: true });
-  else initialize();
-})();
+ARCHIVE_NAVIGATION_STYLES = """
+.archive-pagination { display: flex; justify-content: center; flex-wrap: wrap; gap: 12px; padding: 8px 14px; }
+.archive-pagination a, .archive-directory a { color: #21664e; }
+.archive-directory { max-width: 52rem; margin-inline: auto; padding-block: 24px; }
+.archive-directory ul { padding-inline-start: 1.4em; }
+.archive-directory li { margin-block: 8px; }
+.archive-directory li span { margin-inline-start: 8px; color: #535c57; }
 """
 
 
@@ -81,3 +41,37 @@ def render_date_navigation():
         '<button type="submit">跳转</button>'
         '<output id="chat-jump-result" aria-live="polite" aria-atomic="true"></output></form>'
     )
+
+
+ARCHIVE_NAVIGATION_SCRIPT = """
+(() => {
+  const days = JSON.parse(document.getElementById('chat-archive-dates').textContent);
+  if (!days.length) return;
+  const form = document.getElementById('date-navigation');
+  const input = document.getElementById('chat-jump-date');
+  const feedback = document.getElementById('chat-jump-result');
+  input.min = days[0][0];
+  input.max = days[days.length - 1][0];
+  input.value = input.min;
+  form.hidden = false;
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const requested = input.value;
+    if (!requested) {
+      feedback.textContent = '请选择日期。';
+      input.focus();
+      return;
+    }
+    let low = 0;
+    let high = days.length;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (days[mid][0] < requested) low = mid + 1;
+      else high = mid;
+    }
+    const [day, page] = days[Math.min(low, days.length - 1)];
+    const query = requested === day ? '' : '?requested=' + encodeURIComponent(requested);
+    location.assign(page + query + '#day-' + day);
+  });
+})();
+"""

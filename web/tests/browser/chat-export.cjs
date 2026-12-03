@@ -2,7 +2,9 @@
 const assert = require('node:assert/strict')
 const path = require('node:path')
 const fs = require('node:fs/promises')
+const os = require('node:os')
 const { spawnSync } = require('node:child_process')
+const { pathToFileURL } = require('node:url')
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright-core')
 const origin = 'http://127.0.0.1:' + (process.env.LOCAL_WORKSPACE_PORT || '8133')
 const group = process.env.LOCAL_GROUP_ID
@@ -15,47 +17,75 @@ async function verifyZip(file, browser) {
     'from pathlib import PurePosixPath',
     'from urllib.parse import unquote',
     'from zipfile import ZipFile',
-    'import sys',
+    'import json, sys',
     'class Links(HTMLParser):',
-    '    def __init__(self): super().__init__(); self.local = set()',
+    '    def __init__(self):',
+    '        super().__init__(); self.local = set(); self.roles = set(); self.rows = []',
+    '        self.in_page_data = False; self.message_count = 0',
     '    def handle_starttag(self, tag, attrs):',
+    '        values = dict(attrs)',
+    '        if tag == "script": self.in_page_data = values.get("id") == "chat-page-data"',
+    '        if tag == "article":',
+    '            self.message_count += 1; self.roles.update(values.get("class", "").split())',
     '        for key, value in attrs:',
     '            if key in ("src","href") and value and value.startswith("resource/"): self.local.add(unquote(value))',
+    '            if key == "href" and value and value.startswith("chat-"): self.local.add(value.split("#", 1)[0])',
+    '    def handle_data(self, text):',
+    '        if self.in_page_data: self.rows.append(text)',
+    '    def handle_endtag(self, tag):',
+    '        if tag == "script": self.in_page_data = False',
     'with ZipFile(sys.argv[1]) as archive:',
     '    names = set(archive.namelist())',
     '    assert "index.html" in names and archive.testzip() is None',
-    '    assert not any(PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts for name in names)',
-    '    html = Links(); html.feed(archive.read("index.html").decode("utf-8"))',
-    '    assert html.local <= names',
-    '    sys.stdout.buffer.write(archive.read("index.html"))',
+    '    assert not any(PurePosixPath(name).is_absolute() or ".." in PurePosixPath(name).parts or chr(92) in name or ":" in name for name in names)',
+    '    roles = set(); reader = "index.html"; has_messages = False',
+    '    for name in sorted(entry for entry in names if entry.endswith(".html")):',
+    '        html = Links(); html.feed(archive.read(name).decode("utf-8")); html.close()',
+    '        for fragment in json.loads("".join(html.rows))["rows"] if html.rows else []: html.feed(fragment)',
+    '        assert html.local <= names',
+    '        if html.message_count and not has_messages: reader = name; has_messages = True',
+    '        roles.update(html.roles)',
+    '    archive.extractall(sys.argv[2])',
+    '    print(json.dumps({"reader": reader, "has_messages": has_messages, "roles": sorted(roles)}))',
   ].join('\n')
-  const result = spawnSync(process.env.PYTHON_EXECUTABLE || 'python', ['-X', 'utf8', '-c', check, file], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-  assert.equal(result.status, 0)
-  const offline = await browser.newContext({ offline: true })
+  const tempDirectory = await fs.realpath(os.tmpdir())
+  const folder = await fs.mkdtemp(path.join(tempDirectory, 'wechat-live-zip-'))
+  assert.equal(path.dirname(await fs.realpath(folder)), tempDirectory)
   try {
-    const page = await offline.newPage()
-    await page.setContent(result.stdout, { waitUntil: 'domcontentloaded' })
-    const measure = () => page.evaluate(() => {
-      const outgoing = document.querySelector('article.outgoing .bubble')
-      const incoming = document.querySelector('article.incoming .bubble')
-      return {
-        green: outgoing && getComputedStyle(outgoing).backgroundColor,
-        own: outgoing?.getBoundingClientRect().right, other: incoming?.getBoundingClientRect().left,
-        width: document.documentElement.clientWidth, full: document.documentElement.scrollWidth,
-        mediaInBubble: document.querySelectorAll('.bubble .media-preview').length,
+    const result = spawnSync(process.env.PYTHON_EXECUTABLE || 'python', ['-X', 'utf8', '-c', check, file, folder], { encoding: 'utf8' })
+    assert.equal(result.status, 0)
+    const inspected = JSON.parse(result.stdout)
+    if (process.env.LOCAL_HTML_CONTACT) assert.ok(['outgoing', 'incoming'].every(role => inspected.roles.includes(role)))
+    const offline = await browser.newContext({ offline: true })
+    try {
+      const page = await offline.newPage()
+      const entry = pathToFileURL(path.join(folder, 'index.html')).href
+      await page.goto(entry)
+      if (inspected.reader !== 'index.html') {
+        await page.locator(`a[href="${inspected.reader}"]`).first().click()
       }
-    })
-    for (const width of [1366, 390]) {
-      await page.setViewportSize({ width, height: 800 })
-      const layout = await measure()
-      assert.ok(layout.full <= layout.width + 1)
-      if (layout.green) assert.ok(/^rgb\(/.test(layout.green) && Number(layout.green.match(/\d+/g)[1]) > Number(layout.green.match(/\d+/g)[0]))
-      if (layout.other !== undefined && layout.own !== undefined) assert.ok(layout.own > width / 2 && layout.other < width / 2)
-      if (process.env.LOCAL_HTML_CONTACT) assert.ok(layout.green && layout.other !== undefined)
-      assert.equal(layout.mediaInBubble, 0)
-    }
-    console.log('PASS 实际 ZIP 完整性、资源引用，及离线页面的桌面和手机布局')
-  } finally { await offline.close() }
+      if (inspected.has_messages) await page.locator('main article').first().waitFor({ state: 'attached' })
+      const measure = () => page.evaluate(() => {
+        const outgoing = document.querySelector('article.outgoing .bubble')
+        const incoming = document.querySelector('article.incoming .bubble')
+        return {
+          green: outgoing && getComputedStyle(outgoing).backgroundColor,
+          own: outgoing?.getBoundingClientRect().right, other: incoming?.getBoundingClientRect().left,
+          width: document.documentElement.clientWidth, full: document.documentElement.scrollWidth,
+          mediaInBubble: document.querySelectorAll('.bubble .media-preview').length,
+        }
+      })
+      for (const width of [1366, 390]) {
+        await page.setViewportSize({ width, height: 800 })
+        const layout = await measure()
+        assert.ok(layout.full <= layout.width + 1)
+        if (layout.green) assert.ok(/^rgb\(/.test(layout.green) && Number(layout.green.match(/\d+/g)[1]) > Number(layout.green.match(/\d+/g)[0]))
+        if (layout.other !== undefined && layout.own !== undefined) assert.ok(layout.own > width / 2 && layout.other < width / 2)
+        assert.equal(layout.mediaInBubble, 0)
+      }
+      console.log('PASS 实际 ZIP 完整性、资源引用，及离线页面的桌面和手机布局')
+    } finally { await offline.close() }
+  } finally { await fs.rm(folder, { recursive: true, force: true }) }
 }
 
 async function run() {

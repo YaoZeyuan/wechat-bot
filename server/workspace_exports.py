@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager, nullcontext
 from contextvars import copy_context
 from datetime import date, datetime, time, timedelta
 from html import escape
-from itertools import islice
+from itertools import groupby, islice
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, perf_counter
@@ -36,9 +36,12 @@ from .text_emojis import copy_text_emoji_assets, format_text_emoji_html
 from .workspace_export_activity import ACTIVITY_STYLES, render_activity_card
 from .workspace_export_cards import CARD_STYLES, render_message_card
 from .workspace_export_media import IMAGE_EXTENSIONS, export_local_media, export_media_source
-from .workspace_export_navigation import DATE_NAVIGATION_SCRIPT, DATE_NAVIGATION_STYLES, render_date_navigation
+from .workspace_export_navigation import (ARCHIVE_NAVIGATION_SCRIPT, ARCHIVE_NAVIGATION_STYLES,
+                                          DATE_NAVIGATION_STYLES, render_date_navigation)
+from .workspace_export_pages import PAGE_NAME_RE, OfflineHtmlPages, inert_json
 from .workspace_export_preview import IMAGE_PREVIEW_HTML, IMAGE_PREVIEW_SCRIPT, IMAGE_PREVIEW_STYLES
 from .workspace_export_store import ExportJobStore, ExportQueueFull
+from .workspace_export_virtual import OFFLINE_VIRTUAL_SCRIPT, OFFLINE_VIRTUAL_STYLES
 
 SQLITE_EXPORT_BATCH_SIZE = 100_000
 EXPORT_WRITE_BATCH_SIZE = EXPORT_MESSAGE_BATCH_SIZE
@@ -131,8 +134,16 @@ LINK_SOURCE_ICON = (
     'stroke-linejoin="round" aria-hidden="true"><path d="M12 5C9 3 5 3 2 4v15c3-1 7-1 10 1 '
     '3-2 7-2 10-1V4c-3-1-7-1-10 1Zm0 0v15"/></svg>'
 )
-EXPORT_SCRIPT = DATE_NAVIGATION_SCRIPT + IMAGE_PREVIEW_SCRIPT
-EXPORT_SCRIPT_HASH = b64encode(hashlib.sha256(EXPORT_SCRIPT.encode("utf-8")).digest()).decode("ascii")
+HTML_MESSAGE_STYLES = EXPORT_STYLES + CARD_STYLES + ACTIVITY_STYLES + IMAGE_PREVIEW_STYLES + DATE_NAVIGATION_STYLES
+VIRTUAL_EXPORT_SCRIPT = OFFLINE_VIRTUAL_SCRIPT + IMAGE_PREVIEW_SCRIPT
+
+
+def _script_digest(script):
+    return b64encode(hashlib.sha256(script.encode("utf-8")).digest()).decode("ascii")
+
+
+VIRTUAL_EXPORT_SCRIPT_HASH = _script_digest(VIRTUAL_EXPORT_SCRIPT)
+ARCHIVE_NAVIGATION_SCRIPT_HASH = _script_digest(ARCHIVE_NAVIGATION_SCRIPT)
 
 
 class ChatExportRequest(BaseModel):
@@ -334,9 +345,10 @@ def _offline_avatar(source, username, folder, cache):
     return relative
 
 
-def _render_html_row(stream, row, media, *, source, folder, avatars, group, previous_stamp, text_emojis=None):
+def _render_html_row(stream, row, media, *, source, folder, avatars, group, previous_stamp, text_emojis=None, stamp=None):
     relative, _, kind = media
-    stamp = datetime.fromtimestamp(row["timestampMs"] / 1000, BEIJING)
+    if stamp is None:
+        stamp = datetime.fromtimestamp(row["timestampMs"] / 1000, BEIJING)
     new_day = previous_stamp is None or previous_stamp.date() != stamp.date()
     if new_day or stamp - previous_stamp >= timedelta(minutes=5):
         label = stamp.strftime("%Y-%m-%d %H:%M" if new_day else "%H:%M")
@@ -464,24 +476,60 @@ def _render_html_bubble(stream, row, relative, kind, native, quotes, text_emojis
         stream.write(f'<small class="media-missing">{escape(kind)}</small>')
 
 
-def _write_export_header(stream, title, scope, count, format):
-    if format == "txt":
-        stream.write(f"# {title}\n\n{scope} · {count} 条\n\n")
-        return
+def _write_html_start(stream, title, styles, script_hash):
     stream.write('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
                  '<meta name="viewport" content="width=device-width,initial-scale=1">'
                  '<meta http-equiv="Content-Security-Policy" '
-                 f'content="default-src \'none\'; img-src \'self\' file:; script-src \'sha256-{EXPORT_SCRIPT_HASH}\'; '
+                 f'content="default-src \'none\'; img-src \'self\' file:; script-src \'sha256-{script_hash}\'; '
                  'style-src \'unsafe-inline\'; base-uri \'none\'">'
-                 f'<title>{escape(title)}</title><style>{EXPORT_STYLES}{CARD_STYLES}{ACTIVITY_STYLES}'
-                 f'{IMAGE_PREVIEW_STYLES}{DATE_NAVIGATION_STYLES}</style></head><body>'
-                 f'<header class="chat-title"><h1>{escape(title)}</h1>{render_date_navigation()}</header>'
-                 '<main aria-label="聊天记录">\n')
+                 f'<title>{escape(title)}</title><style>{styles}</style></head><body>'
+                 f'<header class="chat-title"><h1>{escape(title)}</h1>{render_date_navigation()}</header>')
 
 
-def _write_html_footer(stream, scope, count):
-    stream.write(f"</main><footer>{escape(scope)} · {count} 条</footer>\n"
-                 f"{IMAGE_PREVIEW_HTML}<script>{EXPORT_SCRIPT}</script></body></html>\n")
+def _write_archive_pager(stream, directory, previous, following):
+    if directory:
+        stream.write('<nav class="archive-pagination" aria-label="聊天导出分页">')
+        for name, label in ((previous, "上一页"), (directory, "日期目录"), (following, "下一页")):
+            if name:
+                stream.write(f'<a href="{escape(name)}">{label}</a>')
+        stream.write('</nav>')
+
+
+def _write_virtual_page(stream, *, title, scope, page, rows, days, previous, following, directory):
+    styles = HTML_MESSAGE_STYLES + ARCHIVE_NAVIGATION_STYLES + OFFLINE_VIRTUAL_STYLES
+    _write_html_start(stream, title, styles, VIRTUAL_EXPORT_SCRIPT_HASH)
+    _write_archive_pager(stream, directory, previous, following)
+    stream.write('<main id="chat-virtual" aria-label="聊天记录">')
+    if not page.count:
+        stream.write('<p>本次导出没有消息。</p>')
+    stream.write('</main><noscript><p>请启用 JavaScript 阅读此离线聊天记录。</p></noscript>')
+    _write_archive_pager(stream, directory, previous, following)
+    page_scope = f"北京时间 {page.first_day} 至 {page.last_day}" if directory else scope
+    stream.write(f'<footer>{escape(page_scope)} · {page.count:,} 条</footer>{IMAGE_PREVIEW_HTML}')
+    stream.write('<script id="chat-export-config" type="application/json">{"visibleMessages":500}</script>\n'
+                 '<script id="chat-page-data" type="application/json">{"rows":[')
+    stream.write(','.join(rows))
+    stream.write('],"days":' + inert_json(days) + '}</script>\n')
+    stream.write(f'<script>{VIRTUAL_EXPORT_SCRIPT}</script></body></html>\n')
+
+
+def _write_archive_catalog(stream, *, title, scope, pages, days, count):
+    _write_html_start(stream, title, EXPORT_STYLES + DATE_NAVIGATION_STYLES + ARCHIVE_NAVIGATION_STYLES,
+                      ARCHIVE_NAVIGATION_SCRIPT_HASH)
+    latest = escape(pages[-1].name)
+    stream.write(f'<main class="archive-directory" aria-label="聊天日期目录">'
+                 f'<p>{escape(scope)} · {count:,} 条 · {len(pages):,} 页</p>'
+                 f'<p><a href="{latest}#latest">打开最新消息</a></p>')
+    for month, month_pages in groupby(pages, key=lambda page: page.month):
+        stream.write(f'<section><h2>{escape(month)}</h2><ul>')
+        for page in month_pages:
+            name = escape(page.name)
+            period = page.first_day if page.first_day == page.last_day else f'{page.first_day} 至 {page.last_day}'
+            stream.write(f'<li><a href="{name}">{escape(period)} · 第 {page.number} 页</a>'
+                         f'<span>{page.count:,} 条</span></li>')
+        stream.write('</ul></section>')
+    stream.write('</main><script id="chat-archive-dates" type="application/json">' + inert_json(days) + '</script>')
+    stream.write(f'<script>{ARCHIVE_NAVIGATION_SCRIPT}</script></body></html>\n')
 
 
 def write_chat_export(source, request, bounds, folder, *, title, local_data, on_total, notify, check_account,
@@ -489,23 +537,25 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
     start, end, scope = bounds
     session = request.session_id
     is_html = request.format == "html"
-    final_name = "index.html" if is_html else "chat.txt"
+    final_name = "chat.txt"
     count, missing = 0, 0
     last_notified = -1
     last_progress_at = monotonic()
     keys = {}
     avatars = {}
     text_emojis = {}
-    previous_stamp = None
+    pages = None
     group = session.endswith("@chatroom")
     if is_html:
+        pages = OfflineHtmlPages(folder, title=title, scope=scope,
+                                 write_page=_write_virtual_page, write_catalog=_write_archive_catalog)
         (folder / "resource" / "img").mkdir(parents=True, exist_ok=True)
         text_emojis = copy_text_emoji_assets(folder, local_data)
         try:
             keys = image_keys(source) if image_keys else load_image_keys(local_data, source.account, allow_shared=False)
         except SourceError:
             pass
-    partial = folder / (final_name if is_html else ".body")
+    partial = folder / ".body"
     check_cancel = cancellation.check if cancellation else _continue_export
     media_context = export_media_source(source, check_cancel=check_cancel) if is_html else nullcontext(source)
     with media_context as media_source:
@@ -517,10 +567,7 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
             session, start_seconds=start, end_seconds=end, batch_size=SQLITE_EXPORT_BATCH_SIZE,
             on_total=on_total, **open_options,
         )
-        with closing(rows), partial.open("w", encoding="utf-8", newline="\n") as body:
-            if is_html:
-                _write_export_header(body, title, scope, count, request.format)
-
+        with closing(rows), (nullcontext() if pages else partial.open("w", encoding="utf-8", newline="\n")) as body:
             class TextBuffer:
                 # Bound rendered text independently of row count. A single long
                 # message bypasses the buffer rather than duplicating it here.
@@ -545,7 +592,7 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
                         self.parts.clear()
                         self.characters = 0
 
-            rendered = TextBuffer()
+            rendered = TextBuffer() if not pages else None
             reading_started = perf_counter()
             while batch := list(islice(rows, EXPORT_WRITE_BATCH_SIZE)):
                 read_time = perf_counter() - reading_started
@@ -565,7 +612,7 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
                 try:
                     for row in batch:
                         check_cancel()
-                        if is_html:
+                        if pages:
                             media_started = perf_counter()
                             try:
                                 media = export_local_media(media_source, session, row, folder, local_data=local_data, image_keys=keys)
@@ -577,15 +624,22 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
                             elif record and media[2]:
                                 missing_records.append({"message_id": row["messageId"], "reason": media[2]})
                             missing += int(bool(media[2] and not media[0]))
-                            previous_stamp = _render_html_row(rendered, row, media, source=source, folder=folder,
-                                                              avatars=avatars, group=group, previous_stamp=previous_stamp,
-                                                              text_emojis=text_emojis)
+                            stamp = datetime.fromtimestamp(row["timestampMs"] / 1000, BEIJING)
+
+                            def render_fragment(previous_stamp):
+                                fragment = io.StringIO()
+                                _render_html_row(fragment, row, media, source=source, folder=folder, avatars=avatars,
+                                                 group=group, previous_stamp=previous_stamp, text_emojis=text_emojis, stamp=stamp)
+                                return fragment.getvalue()
+
+                            pages.append(stamp, render_fragment)
                         else:
                             rendered.write("\n".join(transcript_message_lines(row)) + "\n")
                         count += 1
                         now = monotonic()
                         if last_notified < 0 or now - last_progress_at >= EXPORT_PROGRESS_INTERVAL_SECONDS:
-                            rendered.flush()
+                            if rendered:
+                                rendered.flush()
                             notify(count, missing)
                             last_notified, last_progress_at = count, monotonic()
                 finally:
@@ -598,7 +652,8 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
                         record("media_missing", missing_records)
                     media_log_time = perf_counter() - media_log_started
                     log_time += media_log_time
-                rendered.flush()
+                if rendered:
+                    rendered.flush()
                 if record:
                     render_time = perf_counter() - render_started - media_time - media_log_time
                     record("batch", {"rows": len(batch), "written": count,
@@ -610,12 +665,12 @@ def write_chat_export(source, request, bounds, folder, *, title, local_data, on_
                 reading_started = perf_counter()
             if count != last_notified:
                 notify(count, missing)
-            if is_html:
-                _write_html_footer(body, scope, count)
     check_cancel()
-    if not is_html:
+    if pages:
+        final_name = pages.finish()
+    else:
         with (folder / final_name).open("w", encoding="utf-8", newline="\n") as stream, partial.open("r", encoding="utf-8") as body:
-            _write_export_header(stream, title, scope, count, request.format)
+            stream.write(f"# {title}\n\n{scope} · {count} 条\n\n")
             _copy_export_contents(body, stream, check_cancel)
         partial.unlink()
     check_account()
@@ -633,7 +688,7 @@ def _copy_export_contents(source, target, check_cancel):
 
 
 def _write_html_zip(folder, target, *, check_cancel=None):
-    """Archive the page and the media generated by the exporter using portable relative names."""
+    """Archive the entry page, any split reading pages, and shared media."""
     folder = folder.resolve()
     with ZipFile(target, "x", compression=ZIP_DEFLATED, compresslevel=1, strict_timestamps=False) as archive:
         def write(file, name):
@@ -650,6 +705,11 @@ def _write_html_zip(folder, target, *, check_cancel=None):
         if index.resolve() != index:
             raise OSError("HTML 页面已移走")
         write(index, "index.html")
+        for page in sorted(folder.glob("chat-*.html")):
+            if PAGE_NAME_RE.fullmatch(page.name):
+                if page.resolve() != page or not page.is_file():
+                    raise OSError("HTML 分页已移走")
+                write(page, page.name)
         for part in ("img", "file", "avatar", "text-emoji"):
             directory = folder / "resource" / part
             if part != "img" and not directory.exists():

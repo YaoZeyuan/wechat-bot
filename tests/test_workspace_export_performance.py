@@ -26,7 +26,7 @@ class ExportWritePerformanceTests(unittest.TestCase):
             on_total(size)
             try:
                 for index in range(size):
-                    yield {"messageId": str(index), "index": index}
+                    yield {"messageId": str(index), "index": index, "timestampMs": 1_743_091_200_000 + index * 1_000}
             finally:
                 self.closed = True
 

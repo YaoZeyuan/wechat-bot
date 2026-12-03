@@ -11,13 +11,15 @@ const ROOT = path.resolve(__dirname, '../../..')
 const URL = 'https://example.test/article?source=shared-link&context=' + 'long'.repeat(30)
 const GENERATE = `
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 import sys
 from PIL import Image
 from server.chat_transcript import BEIJING
 from server.text_emojis import copy_text_emoji_assets
-from server.workspace_exports import _render_html_row, _write_export_header, _write_html_footer
+from server.workspace_export_pages import OfflineHtmlPages
+from server.workspace_exports import _render_html_row, _write_archive_catalog, _write_virtual_page
 
 folder = Path(sys.argv[1])
 image_path = "resource/img/preview.png"
@@ -45,16 +47,19 @@ records = [
 ]
 records.extend((day, {"text": "定位消息 " + str(i)}, (None, 0, ""))
                for day in (1, 4, 8) for i in range(20))
-with (folder / "index.html").open("w", encoding="utf-8", newline="\\n") as stream:
-    _write_export_header(stream, "聊天导出合成样本", "", len(records), "html")
-    previous = None
-    for i, (day, fields, media) in enumerate(records):
-        time = datetime(2025, 3, day, 10, i, tzinfo=BEIJING) if i < 60 else datetime(2025, 3, day, 11, tzinfo=BEIJING)
-        row = dict(messageId=str(i), timestampMs=int(time.timestamp()) * 1000, type_code=1,
-                   kind="text", sender={"username": "author"}, text="") | fields
-        previous = _render_html_row(stream, row, media, source=source, folder=folder, avatars={},
-                                    group=False, previous_stamp=previous, text_emojis=text_emojis)
-    _write_html_footer(stream, "测试", len(records))
+pages = OfflineHtmlPages(folder, title="聊天导出合成样本", scope="测试",
+                         write_page=_write_virtual_page, write_catalog=_write_archive_catalog)
+for i, (day, fields, media) in enumerate(records):
+    time = datetime(2025, 3, day, 10, i, tzinfo=BEIJING) if i < 60 else datetime(2025, 3, day, 11, tzinfo=BEIJING)
+    row = dict(messageId=str(i), timestampMs=int(time.timestamp()) * 1000, type_code=1,
+               kind="text", sender={"username": "author"}, text="") | fields
+    def render(previous):
+        fragment = StringIO()
+        _render_html_row(fragment, row, media, source=source, folder=folder, avatars={},
+                         group=False, previous_stamp=previous, text_emojis=text_emojis)
+        return fragment.getvalue()
+    pages.append(time, render)
+pages.finish()
 `
 
 async function run() {
@@ -97,6 +102,8 @@ async function run() {
           const header = await page.locator('.chat-title').boundingBox()
           assert.ok(marker.y >= header.y + header.height - 1 && marker.y < 200)
         }
+        await input.fill('2025-03-01')
+        await jump.click()
 
         const cards = page.locator('.link-card')
         assert.equal(await cards.count(), 2)
