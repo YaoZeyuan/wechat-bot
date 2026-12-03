@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>群聊 Agent 验证</title>
+    <link rel="stylesheet" href="/group-chat/assets/styles.css">
+    <script type="module" src="/group-chat/assets/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span> 群聊 Agent 验证</div>
+      <nav class="modes" aria-label="验证插件">
+        <a href="/group-chat/trial" data-mode="trial">审判</a>
+        <a href="/group-chat/dialogue" data-mode="dialogue">对话</a>
+        <a href="/group-chat/memory" data-mode="memory">群友档案</a>
+      </nav>
+      <div class="topbar-actions">
+        <span id="connection" class="connection" role="status">正在读取群聊</span>
+        <a class="return-link" href="/">返回 DSH</a>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <div class="page-header">
+        <div>
+          <h1 id="page-title">审判验证</h1>
+          <p id="page-description">用模拟消息触发审判，检查取证和结果。</p>
+        </div>
+      </div>
+
+      <div class="layout">
+        <section class="panel session" aria-labelledby="session-heading">
+          <h2 id="session-heading">调试群与身份</h2>
+          <form id="group-search" class="search" role="search">
+            <label class="field">
+              <span>查找群聊</span>
+              <input id="group-query" type="search" placeholder="输入群名" autocomplete="off">
+            </label>
+            <button id="search-button" class="button quiet" type="submit">搜索</button>
+          </form>
+          <label class="field">
+            <span>选择群聊</span>
+            <select id="group" disabled><option value="">正在加载群列表…</option></select>
+          </label>
+          <label class="field">
+            <span>发言身份</span>
+            <select id="member" disabled><option value="">先选择群聊</option></select>
+          </label>
+          <p id="group-status" class="hint" role="status"></p>
+        </section>
+
+        <section class="panel simulation" aria-labelledby="simulation-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="simulation-heading">模拟会话</h2>
+              <p id="conversation-context" class="hint">请选择群聊和发言身份。</p>
+            </div>
+            <button id="clear-messages" class="button text-button" type="button" disabled>清空记录</button>
+          </div>
+          <div id="timeline" class="timeline" role="region" aria-label="模拟群聊记录" tabindex="0">
+            <p class="empty">加入一条模拟发言后，它会出现在这里。</p>
+          </div>
+          <form id="composer" class="composer">
+            <label class="field">
+              <span id="message-label">输入发言</span>
+              <textarea id="message" rows="4" placeholder="输入一条模拟发言或「审判」"></textarea>
+            </label>
+            <div class="composer-options">
+              <label id="mention-field" class="mention" hidden><input id="mention" type="checkbox" checked> 直接 @ 机器人</label>
+              <button id="attach-image" class="button quiet" type="button" hidden>添加图片</button>
+              <input id="image-file" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif" hidden>
+            </div>
+            <div id="image-attachment" class="image-attachment" hidden>
+              <img id="image-preview" alt="待发送的模拟图片" hidden>
+              <p id="image-status" class="hint" role="status"></p>
+              <button id="remove-image" class="button text-button" type="button" hidden>移除</button>
+            </div>
+            <div class="composer-actions">
+              <button id="add-message" class="button quiet" type="button" disabled>加入模拟记录</button>
+              <button id="submit-run" class="button primary" type="submit" disabled>发送发言</button>
+              <button id="start-trial" class="button primary" type="button" disabled>发起审判</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel execution" aria-labelledby="execution-heading">
+          <div class="panel-header">
+            <div>
+              <h2 id="execution-heading">运行结果</h2>
+              <p id="run-status" class="hint" role="status">等待发起运行。</p>
+            </div>
+          </div>
+          <div id="result" class="result"></div>
+          <details id="raw-details" class="details" hidden>
+            <summary>结构化结果</summary>
+            <pre id="raw-result"></pre>
+          </details>
+          <section class="trace" aria-labelledby="trace-heading">
+            <h3 id="trace-heading">运行轨迹</h3>
+            <p id="trace-note" class="hint"></p>
+            <ol id="trace-list"></ol>
+            <p id="empty-trace" class="hint">发起运行或输入运行 ID，查看模型请求与工具步骤。</p>
+          </section>
+          <form id="log-search" class="log-search">
+            <label class="field">
+              <span>查找排障日志</span>
+              <input id="log-id" type="text" placeholder="输入运行 ID" autocomplete="off">
+            </label>
+            <button id="log-button" class="button quiet" type="submit">查找</button>
+          </form>
+          <p id="log-status" class="hint" role="status"></p>
+        </section>
+      </div>
+    </main>
+    <noscript><p class="workspace">此调试页需要浏览器启用 JavaScript。</p></noscript>
+  </body>
+</html>

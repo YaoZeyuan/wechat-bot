@@ -1,0 +1,11 @@
+- insert:
+    - id: wechat-group-chat-host
+      name: dsh-wechat-group-chat
+    - id: wechat-group-chat-trial
+      name: dsh-wechat-group-chat/trial
+    - id: wechat-group-chat-dialogue
+      name: dsh-wechat-group-chat/dialogue
+    - id: wechat-group-chat-memory
+      name: dsh-wechat-group-chat/memory
+    - id: wechat-group-chat-desktop
+      name: ./dist/desktop/index.js

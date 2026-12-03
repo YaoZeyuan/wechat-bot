@@ -1,25 +1,31 @@
 # 任务6 DSH 详细设计
 
-更新：2026-12-03　状态：待接入验证
+更新：2026-12-03　状态：首版已接入 DSH Web
 
 业务行为以 [任务6-业务需求](./任务6-业务需求.md) 为准。技术边界与实施顺序见 [任务6-DSH技术方案](./任务6-DSH技术方案.md)。本文的类型和操作名是项目契约，DSH 的具体 SDK 绑定在接入验证后确定。
 
 ## 1. 模块与入口
 
-代码放在 `dsh/group-chat/`。Host 和 Web Client 共享纯类型与校验规则。
+代码位于 `dsh/group-chat/`，TypeScript 源码在 `src/`，构建输出在 `dist/`。`package.json` 和 `cordis.patch.yml` 声明 DSH 本地安装入口。[首版启动和验收说明](../../../dsh/group-chat/README.md)
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/host/` | 装配 Cordis 插件、工具和 Web API，管理调试会话、单轮运行及 DSH 回合生命周期 |
-| `src/history/` | 调用 Python MCP 与工作台只读接口，处理身份绑定、分页、来源映射、消息清洗和图片读取 |
-| `src/trial/` | 组装待审输入和群规，维护证据索引，验证结构化建议 |
-| `src/dialogue/` | 识别模拟 @、分派请求和按需提供联网工具 |
-| `src/memory/` | 读取、生成与更新群友档案，隔离调试与评测数据 |
-| `src/diagnostics/` | 用运行 ID 写入结构化排障日志，按 ID 查询摘要 |
-| `src/client/` | 群与发言身份选择、模拟输入、结果卡片、证据定位、日志查询 |
-| `tests/` | 固定场景、脚本模型、MCP 契约测试及远程验收用例 |
+| `src/host.ts`、`src/runtime.ts` | 装配 Cordis 插件、工具和 Web API，管理 DSH 回合生命周期 |
+| `src/mcp.ts` | 调用 Python MCP 与工作台只读接口，处理身份绑定、分页、来源映射和图片读取 |
+| `src/trial.ts` | 组装待审输入和群规，维护证据索引，验证结构化建议 |
+| `src/dialogue.ts` | 识别模拟 @、分派请求和按需提供联网工具 |
+| `src/memory.ts` | 读取、生成与更新群友档案，隔离调试与评测数据 |
+| `src/debug.ts` | 管理单轮运行与本机默认群，按运行 ID 写入和查询排障摘要 |
+| `src/web/app.ts`、`src/desktop/` | 提供验证页的群与身份选择、模拟输入、结果、可展开轨迹和 DSH 导航 |
+| `test/`、`feature.test.mjs` | 固定场景、脚本模型及 MCP 契约测试 |
 
-Host 负责账号校验、首次和后续读取、模型输入及状态提交。Web Client 通过 DSH 的已认证 Host 通道请求群列表、成员列表、创建会话、发送模拟消息及查询运行。选群和发言身份由 Host 复核。客户端可在现有轨迹上展示同一轮工具活动，另提供审判结果卡片与证据跳转。浏览器模块通过 `dsh.client` 与包的 `./client` 导出接入，具体 UI Slot 和 Host API 注册点先以小样验证。[DSH Client Modules](https://deepseek-harness.github.io/deepseek-harness/en/reference/subsystems/client-modules) · [DSH Web Client Slots](https://deepseek-harness.github.io/deepseek-harness/en/reference/subsystems/slots)
+Host 负责账号校验、首次和后续读取、模型输入及状态提交。首版由 DSH Web 的 Host 路由提供三个同源验证页及 `/group-chat/api/` 下的群列表、成员、运行和日志接口。Host 复核所选群和发言身份。页面显示运行轨迹、结果卡片和证据。
+
+本机默认群与发言人从 `local-data/dsh-group-chat/preferences.json` 读取。页面启动时按群名和成员名或配置中的 ID 匹配。没有唯一匹配时保留正常的群与身份选择流程。
+
+`src/runtime.ts` 通过 DSH 的 `llm/stream` 捕获所绑定会话的已组装模型请求，通过 `session/event` 记录助手消息、工具调用和工具结果。`src/trace.ts` 将引用、文本和工具定义投影给验证页，图片与文件用附件标记表示。`src/debug.ts` 暂存最近 12 次运行的详细轨迹，并将本机 JSONL 摘要与页面运行 ID 关联。[DSH 模型请求](https://deepseek-harness.github.io/deepseek-harness/en/reference/subsystems/llm-streaming) · [DSH 会话事件](https://deepseek-harness.github.io/deepseek-harness/en/reference/subsystems/session)
+
+桌面版运行结果为当前 DSH 配置中存有的会话提供「打开 DSH 会话」。客户端等待会话目录就绪后加载目标会话。DSH 中启用「显示代码工作视图」后，可在会话内打开原生「轨迹」。
 
 ## 2. 调试会话和运行契约
 

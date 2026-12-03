@@ -1,0 +1,22 @@
+import assert from 'node:assert/strict'
+import { HistoryClient } from '../dist/mcp.js'
+
+const client = new HistoryClient(process.argv[2] || 'http://127.0.0.1:8149')
+const tools = await client.tools()
+assert.deepEqual(tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history'])
+const groups = await client.groups('')
+const group = groups.find(item => item.id === 'fixture@chatroom')
+assert.ok(group, '请先启动合成群服务')
+const binding = { groupId: group.id, accountRef: group.accountRef }
+const members = await client.members(binding)
+assert.ok(members.length >= 2)
+const cutoff = Date.now()
+const first = await client.history({ ...binding, endMs: cutoff, limit: 1 })
+assert.equal(first.items.length, 1)
+assert.ok(first.next_cursor)
+const second = await client.history({ ...binding, endMs: cutoff, limit: 1, cursor: first.next_cursor })
+assert.notEqual(first.items[0].messageId, second.items[0].messageId)
+const memberId = members[0].id
+const memberPage = await client.history({ ...binding, memberId, endMs: cutoff, limit: 5 })
+assert.ok(memberPage.items.length > 0 && memberPage.items.every(message => message.sender.username === memberId))
+console.log(`MCP 通过：${tools.length} 个工具，群历史可分页，成员筛选返回 ${memberPage.items.length} 条合成记录。`)

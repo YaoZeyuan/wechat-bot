@@ -1,0 +1,37 @@
+{
+  "name": "dsh-wechat-group-chat",
+  "version": "0.1.0",
+  "description": "用工作台群聊历史验证 DSH 审判、对话和群友档案",
+  "private": true,
+  "type": "module",
+  "main": "./dist/host.js",
+  "exports": {
+    ".": "./dist/host.js",
+    "./trial": "./dist/trial.js",
+    "./dialogue": "./dist/dialogue.js",
+    "./memory": "./dist/memory.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "cordis.patch.yml"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0",
+    "node": ">=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "6.0.3"
+  }
+}
