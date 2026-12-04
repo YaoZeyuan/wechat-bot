@@ -1,0 +1,366 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { dirname, relative, join, sep } from 'node:path'
+import { setTimeout as wait } from 'node:timers/promises'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { Script } from 'node:vm'
+import { Worker } from 'node:worker_threads'
+import Database from 'better-sqlite3-multiple-ciphers'
+import { startServer } from '../../dist/main.js'
+import { ReaderState } from '../../dist/reader/reader-state.js'
+
+const syntheticKey = '41'.repeat(32)
+const group = 'test-room@chatroom'
+const owner = 'fixture-owner'
+const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
+const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
+const pictureHash = createHash('md5').update(picture).digest('hex')
+
+function fixtureMoment(when, body, user = owner) {
+  const stamp = Math.round(Date.parse(`${when}+08:00`) / 1000)
+  return `<SnsDataItem><TimelineObject><username>${user}</username><createTime>${stamp}</createTime>${body}</TimelineObject></SnsDataItem>`
+}
+
+async function buildFixture(parent) {
+  const root = join(parent, 'db_storage')
+  const manifest = new Map()
+  for (const [filename, setup] of [
+    ['contact/contact.db', db => {
+      db.exec(`CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, nick_name TEXT, remark TEXT, alias TEXT);
+        INSERT INTO contact VALUES (1, 'fixture-owner', '本机账号', '', ''), (2, 'fixture-member', '成员', '备注', ''),
+        (3, '${group}', '测试群', '', '');
+        CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT);
+        INSERT INTO chat_room VALUES (1, '${group}');
+        CREATE TABLE chatroom_member (room_id INTEGER, member_id INTEGER);
+        INSERT INTO chatroom_member VALUES (1, 1), (1, 2);`)
+    }],
+    ['session/session.db', db => {
+      db.exec(`CREATE TABLE SessionTable (username TEXT, last_timestamp INTEGER, sort_timestamp INTEGER);
+        INSERT INTO SessionTable VALUES ('${group}', 1710000003, 1710000003);`)
+    }],
+    ['message/message_0.db', db => {
+      db.exec(`CREATE TABLE Name2Id (user_name TEXT);
+        INSERT INTO Name2Id VALUES ('fixture-owner'), ('fixture-member'), ('${group}');
+        CREATE TABLE ${msgTable} (local_id INTEGER PRIMARY KEY, sort_seq INTEGER, create_time INTEGER,
+          local_type INTEGER, message_content TEXT, real_sender_id INTEGER);`)
+      const row = db.prepare(`INSERT INTO ${msgTable} VALUES (?, ?, ?, 1, ?, ?)`)
+      row.run(9007199254740997n, 9007199254740998n, 1710000003, '第三条', 1)
+      row.run(2, 3, 1710000002, 'fixture-member:\n第二条', 2)
+    }],
+    ['message/message_1.db', db => {
+      db.exec(`CREATE TABLE Name2Id (user_name TEXT);
+        INSERT INTO Name2Id VALUES ('fixture-member'), ('${group}');
+        CREATE TABLE ${msgTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
+          local_type INTEGER, message_content TEXT, real_sender_id INTEGER);
+        INSERT INTO ${msgTable} VALUES (1, 1, 1, '第一条', 1);`)
+    }],
+    ['sns/sns.db', db => {
+      db.exec('CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content BLOB); CREATE TABLE SnsIgnoredDataItem (tid INTEGER)')
+      const insert = db.prepare('INSERT INTO SnsTimeLine VALUES (?, ?, ?)')
+      insert.run(-2, owner, fixtureMoment('2026-03-05T12:00:00', `
+        <contentDesc>本机查看</contentDesc><location poiName="示例位置"/>
+        <ContentObject><type>1</type><mediaList><media><type>2</type><url md5="${pictureHash}">https://example.invalid/media</url>
+        </media></mediaList></ContentObject>`)
+        + '<LocalExtraInfo><likelist><likeuser><username>fixture-member</username></likeuser></likelist>'
+        + '<commentlist><comment><username>fixture-member</username><content>评论</content></comment></commentlist></LocalExtraInfo>')
+      insert.run(31, owner, Buffer.from(fixtureMoment('2026-03-02T12:00:00', '<contentDesc>旧记录</contentDesc>')))
+      insert.run(40, owner, fixtureMoment('2026-03-04T12:00:00', '<contentDesc>屏蔽记录</contentDesc>'))
+      insert.run(41, 'other', fixtureMoment('2026-03-04T12:00:00', '<contentDesc>其他账号</contentDesc>', 'other'))
+      db.exec('INSERT INTO SnsIgnoredDataItem VALUES (40)')
+    }],
+  ]) {
+    const path = join(root, filename)
+    await mkdir(dirname(path), { recursive: true })
+    const db = new Database(path)
+    try {
+      db.pragma("cipher = 'sqlcipher'")
+      db.pragma('legacy = 4')
+      db.pragma(`key = "x'${syntheticKey}'"`)
+      setup(db)
+    } finally {
+      db.close()
+    }
+    manifest.set(filename, { enc_key: syntheticKey })
+  }
+  const manifestPath = join(parent, 'input-keys.json')
+  await writeFile(manifestPath, JSON.stringify(Object.fromEntries(manifest)))
+  const picturePath = join(parent, 'cache', '2026-03', 'Sns', 'Img', pictureHash.slice(0, 2), pictureHash.slice(2))
+  await mkdir(dirname(picturePath), { recursive: true })
+  await writeFile(picturePath, picture)
+  return { manifestPath, root }
+}
+
+async function boot(directory, webDist, attempt = 0) {
+  const app = await startServer({ dataDir: directory, port: 0, webDist })
+  const { port, address } = app.getHttpServer().address()
+  assert.equal(address, '127.0.0.1')
+  const base = `http://127.0.0.1:${port}`
+  try {
+    await fetch(base + '/api/health')
+  } catch (error) {
+    await app.close()
+    if (error.cause?.message === 'bad port' && attempt < 4) return boot(directory, webDist, attempt + 1)
+    throw error
+  }
+  return { app, base }
+}
+
+function rpc(base, method, params = {}, headers = {}) {
+  return fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+}
+
+function explicitHost(target, host) {
+  return new Promise((resolve, reject) => {
+    const probe = request(target, { headers: { Host: host } }, response => {
+      response.resume()
+      resolve(response.statusCode)
+    })
+    probe.on('error', reject)
+    probe.end()
+  })
+}
+
+function runMomentWorker(workerData) {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('../../dist/exports/moments-export-worker.js', import.meta.url), { workerData })
+    worker.on('message', event => {
+      if (event.type === 'error') reject(new Error(event.message))
+      if (event.type === 'complete') resolve(event)
+    })
+    worker.on('error', reject)
+    worker.on('exit', code => { if (code) reject(new Error(`worker exited with code ${code}`)) })
+  })
+}
+
+test('reads a local encrypted fixture and keeps the existing MCP contract over loopback', async t => {
+  const temp = await realpath(tmpdir())
+  const workspace = await mkdtemp(join(temp, 'wechat-bot-reader-'))
+  assert.match(relative(temp, workspace), /^wechat-bot-reader-[a-z0-9]+$/i)
+  assert.ok(!relative(temp, workspace).includes(sep))
+  const webDist = join(workspace, 'web')
+  await mkdir(webDist)
+  await writeFile(join(webDist, 'index.html'), '<!doctype html><title>workspace fixture</title>')
+  const data = join(workspace, 'data')
+  const previousWechatDirectory = process.env.WECHAT_DATA_DIR
+  process.env.WECHAT_DATA_DIR = join(workspace, 'empty-wechat-data')
+  process.env.WECHAT_BOT_DATA_DIR = data
+  let instance
+  t.after(async () => {
+    await instance?.app.close()
+    delete process.env.WECHAT_BOT_DATA_DIR
+    if (previousWechatDirectory === undefined) delete process.env.WECHAT_DATA_DIR
+    else process.env.WECHAT_DATA_DIR = previousWechatDirectory
+    await rm(workspace, { recursive: true, force: true })
+  })
+  const fixture = await buildFixture(workspace)
+  instance = await boot(data, webDist)
+  let base = instance.base
+  assert.match(await (await fetch(`${base}/history?type=group`)).text(), /workspace fixture/)
+  const location = await (await fetch(`${base}/api/workspace/location`)).json()
+  assert.equal(location.server_path, fileURLToPath(new URL('../../dist/main.js', import.meta.url)))
+  assert.equal(location.repository_path, dirname(dirname(location.server_path)))
+  assert.equal(location.data_path, data)
+  assert.equal((await fetch(`${base}/api/nonexistent`)).status, 404)
+  assert.equal((await fetch(`${base}/mcp`)).status, 405)
+  assert.equal(await explicitHost(`${base}/api/health`, 'outside.invalid'), 403)
+  assert.equal((await rpc(base, 'ping', {}, { Origin: 'https://outside.invalid' })).status, 403)
+  assert.equal((await rpc(base, 'ping', {}, { 'MCP-Protocol-Version': 'other' })).status, 400)
+  assert.equal((await fetch(`${base}/mcp`, { method: 'POST', body: '{}' })).status, 415)
+  assert.equal((await fetch(`${base}/mcp`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '0'.repeat(64 * 1024 + 1),
+  })).status, 413)
+  const initial = await (await fetch(`${base}/api/reader/local-accounts`)).json()
+  assert.deepEqual(initial.items, [])
+  assert.equal(initial.key_import_supported, true)
+  assert.equal((await fetch(`${base}/api/reader/local-account/check`)).status, 422)
+  const selectedResponse = await fetch(`${base}/api/reader/local-account`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ account: owner, database_path: fixture.root, key_manifest_path: fixture.manifestPath }),
+  })
+  const selected = await selectedResponse.json()
+  assert.equal(selectedResponse.status, 200, JSON.stringify(selected))
+  assert.equal(selected.keys_available, true)
+  assert.equal(selected.nickname, '本机账号')
+  assert.equal('key_manifest_path' in selected, false)
+  await rm(fixture.manifestPath)
+  await instance.app.close()
+  instance = await boot(data, webDist)
+  base = instance.base
+  assert.equal((await (await fetch(`${base}/api/reader/local-accounts`)).json()).selected.account_ref, selected.account_ref)
+  assert.equal((await fetch(`${base}/api/reader/local-account/check`)).status, 200)
+  const keyRefresh = await fetch(`${base}/api/reader/local-keys/refresh`, { method: 'POST' })
+  const keyState = await keyRefresh.json()
+  assert.equal(keyRefresh.status, 200, JSON.stringify(keyState))
+  assert.equal(keyState.scanned, false)
+  assert.equal(keyState.accounts[0].missing_databases, 0)
+  assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
+  const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
+  assert.deepEqual(groups.items.map(row => row.id), [group])
+  const recent = await (await fetch(`${base}/api/reader/recent?limit=2`)).json()
+  assert.deepEqual(recent.items.map(row => row.text), ['第三条', '第二条'])
+  const direct = await fetch(`${base}/api/reader/history/export?${new URLSearchParams({
+    session_id: group, start: '2024-03-10', end: '2024-03-10',
+  })}`)
+  assert.equal(direct.status, 200)
+  assert.match(await direct.text(), /2024-03-10 至 2024-03-10 · 2 条[\s\S]*第二条[\s\S]*第三条/)
+  const sessionMessageResponse = await fetch(`${base}/api/reader/history/messages?${new URLSearchParams({
+    account_ref: selected.account_ref, session_id: group,
+  })}`)
+  assert.equal(sessionMessageResponse.status, 200)
+  const messageTrace = sessionMessageResponse.headers.get('x-trace-id')
+  const rejectedHistory = await fetch(`${base}/api/reader/history/messages?${new URLSearchParams({
+    account_ref: selected.account_ref, session_id: group, cursor: 'invalid-cursor',
+  })}`)
+  assert.equal(rejectedHistory.status, 422)
+  const failureTrace = rejectedHistory.headers.get('x-trace-id')
+  assert.notEqual(failureTrace, messageTrace)
+  const members = await (await fetch(`${base}/api/reader/monitored-groups/${encodeURIComponent(group)}/members`)).json()
+  assert.deepEqual(new Set(members.map(row => row.id)), new Set([owner, 'fixture-member']))
+  for (const protocolVersion of ['2025-11-25', '2025-06-18', '2025-03-26']) {
+    const initialize = await (await rpc(base, 'initialize', { protocolVersion })).json()
+    assert.equal(initialize.result.protocolVersion, protocolVersion)
+  }
+  const list = await (await rpc(base, 'tools/list')).json()
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history'])
+  const query = { account_ref: selected.account_ref, group_id: group, limit: 1 }
+  const firstResponse = await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })
+  const first = (await firstResponse.json()).result.structuredContent
+  assert.equal(first.items[0].messageId, 'message_0:9007199254740997')
+  assert.equal(first.items[0].direction, 'out')
+  assert.equal(first.has_more, true)
+  const next = (await (await rpc(base, 'tools/call', {
+    name: 'query_group_history', arguments: { ...query, cursor: first.next_cursor },
+  })).json()).result.structuredContent
+  assert.equal(next.items[0].text, '第二条')
+  const member = (await (await rpc(base, 'tools/call', {
+    name: 'query_group_member_history', arguments: { ...query, member_id: 'fixture-member', limit: 50 },
+  })).json()).result.structuredContent
+  assert.deepEqual(member.items.map(row => row.text), ['第二条', '第一条'])
+  const wrongCursorResponse = await rpc(base, 'tools/call', {
+    name: 'query_group_history', arguments: { ...query, cursor: first.next_cursor, start_ms: 1 },
+  })
+  const wrongCursor = (await wrongCursorResponse.json()).result
+  assert.equal(wrongCursor.isError, true)
+  assert.match(wrongCursor.content[0].text, /^409/)
+  const logs = `${base}/api/runtime-logs`
+  const toolTrace = async response => (await (await fetch(
+    `${logs}?source=business&trace_id=${response.headers.get('x-trace-id')}`
+  )).json()).items
+  const toolLogs = await toolTrace(firstResponse)
+  assert.equal(toolLogs.length, 2)
+  const resultLog = toolLogs.find(item => item.event === 'mcp.query_group_history.result')
+  const logDetail = await (await fetch(`${logs}/${resultLog.id}`)).json()
+  assert.equal(logDetail.repository_path, location.repository_path)
+  const toolOutput = (await (await fetch(`${logs}/${resultLog.id}/payload`)).json()).text
+  assert.equal(toolOutput, '返回条数\n1\n\n还有下一页\n是')
+  assert.ok(!toolOutput.includes(first.items[0].text))
+  const errorLog = (await toolTrace(wrongCursorResponse)).find(item => item.event === 'mcp.query_group_history.error')
+  assert.equal(errorLog.failed, true)
+  assert.equal(errorLog.http_status, 409)
+  const days = new URLSearchParams({ account_ref: selected.account_ref, limit: '1', date: '2026-03-04' })
+  const momentsResponse = await fetch(`${base}/api/reader/moments?${days}`)
+  const moments = await momentsResponse.json()
+  assert.equal(momentsResponse.status, 200, JSON.stringify(moments))
+  assert.deepEqual(moments.items.map(item => item.id), ['-2'])
+  assert.equal(moments.items[0].location, '示例位置')
+  assert.deepEqual(moments.items[0].likes, ['备注'])
+  assert.equal(moments.items[0].comments[0].author, '备注')
+  const image = await fetch(`${base}${moments.items[0].media[0].url}`)
+  assert.equal(image.headers.get('content-type'), 'image/png')
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), picture)
+  days.set('cursor', moments.next_cursor)
+  const momentsOlder = await (await fetch(`${base}/api/reader/moments?${days}`)).json()
+  assert.deepEqual(momentsOlder.items.map(item => item.id), ['31'])
+  assert.equal(momentsOlder.next_cursor, null)
+  const credentials = instance.app.get(ReaderState).workerCredentials(selected.account_ref)
+  const archiveInput = { ...credentials, dataDir: data, title: '测试朋友圈', scope: '全部记录' }
+  const markdown = join(workspace, 'archive.md')
+  const markdownResult = await runMomentWorker({
+    ...archiveInput, scratch: join(workspace, 'md-scratch'), target: markdown, format: 'markdown',
+  })
+  assert.equal(markdownResult.count, 2)
+  assert.match(await readFile(markdown, 'utf8'), /# 2026-03[\s\S]*本机查看[\s\S]*\[图片\][\s\S]*旧记录/)
+  const scratch = join(workspace, 'archive-scratch')
+  const zip = join(workspace, 'archive.zip')
+  const zipResult = await runMomentWorker({ ...archiveInput, scratch, target: zip, format: 'html' })
+  assert.equal(zipResult.count, 2)
+  assert.equal(zipResult.missing_media, 0)
+  const rawZip = await readFile(zip)
+  assert.equal(rawZip.subarray(0, 4).toString('hex'), '504b0304')
+  assert.match(rawZip.toString('latin1'), /moments-2026-001\.html/)
+  const total = await readFile(join(scratch, 'total.html'), 'utf8')
+  assert.match(total, /id="months"/)
+  assert.match(total, /resource\/img\/[a-f0-9]{32}\.png/)
+  assert.doesNotThrow(() => new Script(/<script>([\s\S]*?)<\/script>/.exec(total)[1]))
+  const endpoint = base + '/api/reader/exports'
+  const traceId = selectedResponse.headers.get('x-trace-id')
+  assert.match(traceId, /^[a-f0-9]{32}$/)
+  const events = await (await fetch(`${base}/api/runtime-logs?trace_id=${traceId}`)).json()
+  const requestLog = events.items.find(item => item.event === 'http_request')
+  assert.equal(requestLog.http_status, 200)
+  assert.ok(requestLog.total_during_ms >= 0)
+
+  async function exportAndDownload(kind, format, extension) {
+    const response = await fetch(`${endpoint}/${kind}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_ref: selected.account_ref, session_id: group, format, range: 'all' }),
+    })
+    let task = await response.json()
+    assert.equal(response.status, 202, JSON.stringify(task))
+    assert.equal(task.status, 'queued')
+    const deadline = Date.now() + 8000
+    do {
+      await wait(30)
+      task = await (await fetch(`${endpoint}/chat/${task.id}?account_ref=${selected.account_ref}`)).json()
+    } while (['running', 'queued'].includes(task.status) && Date.now() < deadline)
+    assert.equal(task.status, 'completed', JSON.stringify(task))
+    const file = await fetch(`${endpoint}/chat/${task.id}/${extension}?account_ref=${selected.account_ref}`)
+    assert.equal(file.status, 200)
+    assert.match(file.headers.get('content-disposition'), /filename\*=UTF-8''/)
+    return { file, task }
+  }
+
+  const textExport = await exportAndDownload('chat', 'txt', 'txt')
+  assert.equal(textExport.task.count, 3)
+  assert.match(await textExport.file.text(), /第一条[\s\S]*第二条[\s\S]*第三条/)
+  const zipExport = await exportAndDownload('chat', 'html', 'zip')
+  const chatZip = Buffer.from(await zipExport.file.arrayBuffer())
+  assert.equal(chatZip.subarray(0, 4).toString('hex'), '504b0304')
+  assert.match(chatZip.toString('latin1'), /index\.html/)
+  const momentExport = await exportAndDownload('moments', 'markdown', 'md')
+  assert.equal(momentExport.task.count, 2)
+  assert.match(await momentExport.file.text(), /# 2026-03/)
+  await instance.app.close()
+  instance = await boot(data, webDist)
+  const historyLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${messageTrace}`)).json()
+  assert.deepEqual(historyLogs.items.filter(item => item.step).map(item => item.step).sort(),
+    ['account_source', 'media', 'message_query', 'sender_profiles', 'shard_query_decode'])
+  assert.ok(historyLogs.items.filter(item => item.step).every(item => item.total_during_ms >= item.step_during_ms))
+  const failureLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${failureTrace}`)).json()
+  const queryFailure = failureLogs.items.find(item => item.step === 'message_query')
+  assert.equal(queryFailure.business_status, 'failed')
+  assert.equal(queryFailure.error_type, 'ReaderError')
+  assert.equal(failureLogs.items.find(item => item.event === 'http_error').http_status, 422)
+  assert.equal(failureLogs.items.find(item => item.event === 'http_request').http_status, 422)
+  const momentsLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${momentsResponse.headers.get('x-trace-id')}`)).json()
+  assert.ok(momentsLogs.items.some(item => item.step === 'moments_query' && item.count === 1))
+  assert.ok(momentsLogs.items.some(item => item.step === 'moments_render' && item.count === 1))
+  const exportLogs = await (await fetch(`${instance.base}/api/runtime-logs?reference=${textExport.task.id}`)).json()
+  assert.deepEqual(exportLogs.items.filter(item => item.event === 'export_job').map(item => item.business_status), ['completed', 'running', 'queued'])
+  assert.ok(exportLogs.items.every(item => item.trace_id === textExport.task.request_id))
+  const exportSteps = exportLogs.items.filter(item => item.event === 'export_step')
+  assert.ok(exportSteps.some(item => item.stage === '查询与解码消息批次' && item.count === 3))
+  assert.ok(exportSteps.some(item => item.stage === '合并文本文件'))
+  assert.ok(exportSteps.some(item => item.stage === '发布导出文件'))
+  assert.ok(exportSteps.every(item => item.step_during_ms >= 0 && item.total_during_ms >= item.step_during_ms))
+  const archiveLogs = await (await fetch(`${instance.base}/api/runtime-logs?reference=${zipExport.task.id}`)).json()
+  assert.ok(archiveLogs.items.some(item => item.stage === '压缩 HTML 归档' && item.trace_id === zipExport.task.request_id))
+})

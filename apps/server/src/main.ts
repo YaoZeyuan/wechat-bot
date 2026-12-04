@@ -1,34 +1,19 @@
 import 'reflect-metadata'
-import { ArgumentsHost, Catch, HttpException, Inject, Module, type DynamicModule, type HttpServer } from '@nestjs/common'
+import { ArgumentsHost, Catch, HttpException, type HttpServer } from '@nestjs/common'
 import { BaseExceptionFilter, NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { pino } from 'pino'
-import { McpController } from './mcp-controller.js'
-import { MomentsController } from './moments.js'
-import { MessageImageController } from './message-image.js'
-import { StickerImageController } from './sticker-image.js'
-import { UserPluginsController } from './user-plugins.js'
-import { ChatExportController, ChatExportService } from './chat-exports.js'
-import { AutomationConfigController } from './automation-config.js'
-import { adbLocator, adbRunner, DeviceBridge, DeviceController, executeAdb, locateAdb } from './device-bridge.js'
-import { AndroidSender } from './android-sender.js'
-import { SenderJobsController, SenderJobsService } from './sender-jobs.js'
-import { MAX_SENDER_ASSET } from './sender-job-types.js'
-import { AutomationMonitoringController } from './automation-monitor.js'
-import { ReaderAvatarController } from './reader-avatar.js'
-import { TextEmojisController } from './text-emojis.js'
-import { ReaderController } from './reader-controller.js'
-import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
-import { RuntimeLogsModule, RuntimeLogService } from './runtime-logs.js'
-import { RosterExportController } from './roster-export.js'
-import { ReportPreviewsController } from './report-previews.js'
-import { LegacySendLogsController } from './legacy-send-logs.js'
-import { ReaderError, closeAllMessageConnections } from './sqlcipher-reader.js'
+import { AppModule } from './app.module.js'
+import { RuntimeLogService } from './observability/runtime-logs.js'
+import { workspaceWebDist } from './paths.js'
+import { MAX_SENDER_ASSET } from './sender/sender-job-types.js'
+import { ReaderError } from './shared/input.js'
+import type { ServerSettings } from './shared/server-settings.js'
 
 const LOOPBACK = '127.0.0.1'
 const LOOPBACK_AUTHORITY = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i
@@ -60,35 +45,6 @@ class ServerErrors extends BaseExceptionFilter {
   }
 }
 
-@Module({})
-class AppModule {
-  constructor(@Inject(RuntimeLogService) private readonly logs: RuntimeLogService) {}
-
-  beforeApplicationShutdown() {
-    this.logs.lifecycle({ module: '服务运行', event: 'server_shutdown', stage: '开始关闭服务', status: 'running' })
-  }
-
-  onApplicationShutdown() { closeAllMessageConnections() }
-
-  static forSettings(settings: ServerSettings, logs: RuntimeLogService): DynamicModule {
-    return {
-      module: AppModule,
-      imports: [RuntimeLogsModule.withService(logs)],
-      providers: [
-        { provide: serverSettings, useValue: settings }, ReaderState, ChatExportService,
-        DeviceBridge, { provide: adbRunner, useValue: executeAdb }, { provide: adbLocator, useValue: locateAdb },
-        AndroidSender, SenderJobsService,
-      ],
-      controllers: [
-        ReaderController, McpController, RosterExportController, MomentsController, MessageImageController,
-        UserPluginsController, ChatExportController, AutomationConfigController, AutomationMonitoringController,
-        DeviceController, SenderJobsController, ReaderAvatarController, TextEmojisController, ReportPreviewsController,
-        LegacySendLogsController, StickerImageController,
-      ],
-    }
-  }
-}
-
 function readPort(value: string | undefined) {
   if (value === undefined) return 8000
   const port = Number(value)
@@ -98,10 +54,10 @@ function readPort(value: string | undefined) {
 
 export function environmentSettings(): ServerSettings {
   const defaultData = resolve(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'wechat-bot')
-  const candidate = resolve(dirname(fileURLToPath(import.meta.url)), '../../../web/dist')
   return {
     dataDir: resolve(process.env.WECHAT_BOT_DATA_DIR || defaultData),
-    webDist: process.env.WECHAT_BOT_WEB_DIST ? resolve(process.env.WECHAT_BOT_WEB_DIST) : existsSync(candidate) ? candidate : undefined,
+    webDist: process.env.WECHAT_BOT_WEB_DIST ? resolve(process.env.WECHAT_BOT_WEB_DIST)
+      : existsSync(workspaceWebDist) ? workspaceWebDist : undefined,
     port: readPort(process.env.WECHAT_BOT_PORT),
   }
 }

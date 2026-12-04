@@ -6,10 +6,10 @@
   "main": "dist/main.js",
   "files": ["dist", "assets"],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json",
     "dev": "pnpm run build && node dist/main.js",
     "start": "node dist/main.js",
-    "test": "pnpm run build && node --test test/*.test.mjs"
+    "test": "pnpm run build && node --test \"test/**/*.test.mjs\""
   },
   "dependencies": {
     "@nestjs/common": "12.6.3",
