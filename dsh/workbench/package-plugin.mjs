@@ -3,13 +3,17 @@ import { constants } from 'node:fs'
 import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { verifyPackagedWxgfDecoder } from '../../apps/server/dist/messages/wxgf-image.js'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { createReleaseArchive } from './release-archive.mjs'
 
 const plugin = await realpath(fileURLToPath(new URL('./', import.meta.url)))
 const workspace = resolve(plugin, '../..')
 const pnpm = process.env.npm_execpath
-if (!pnpm || !/\.(?:c?js|mjs|exe)$/i.test(pnpm)) throw new Error('请从仓库运行 pnpm package:dsh')
+if (!pnpm || !/\.(?:c?js|mjs|exe)$/i.test(pnpm)) throw new Error('请从仓库运行 pnpm run release 或 pnpm package:dsh')
+const createArchive = process.argv.includes('--archive')
+if (createArchive && (process.platform !== 'win32' || process.arch !== 'x64')) {
+  throw new Error('DSH TGZ 目前仅支持在 Windows x64 上构建')
+}
 
 function runPnpm(args, cwd) {
   const executable = pnpm.toLowerCase().endsWith('.exe')
@@ -45,6 +49,13 @@ const stage = await mkdtemp(join(stageRoot, 'bundle-'))
 let keepStage = false
 try {
   const deployed = join(stage, 'server')
+  const serverBuild = createArchive ? join(stage, 'server-dist') : join(deployed, 'dist')
+  const webBuild = createArchive ? join(stage, 'web-dist') : join(workspace, 'web', 'dist')
+  if (createArchive) {
+    runPnpm(['--filter', '@wechat-bot/builtin-plugins', '--filter', 'dsh-wechat-workbench', 'run', 'build'], workspace)
+    runPnpm(['--filter', '@wechat-bot/server', 'exec', 'tsc', '-p', 'tsconfig.json', '--outDir', serverBuild], workspace)
+    runPnpm(['--filter', 'wechat-bot-web', 'run', 'build', '--outDir', webBuild], workspace)
+  }
   runPnpm(['--filter', '@wechat-bot/server', '--prod', 'deploy',
     '--config.inject-workspace-packages=true', '--config.node-linker=hoisted', deployed], workspace)
 
@@ -58,8 +69,8 @@ try {
   await Promise.all([
     cp(join(plugin, 'dist'), join(payload, 'dist'), { recursive: true }),
     cp(join(plugin, 'cordis.patch.yml'), join(payload, 'cordis.patch.yml')),
-    cp(join(workspace, 'web', 'dist'), join(runtime, 'web'), { recursive: true }),
-    cp(join(deployed, 'dist'), join(server, 'dist'), { recursive: true }),
+    cp(webBuild, join(runtime, 'web'), { recursive: true }),
+    cp(serverBuild, join(server, 'dist'), { recursive: true }),
     cp(join(deployed, 'assets'), join(server, 'assets'), { recursive: true }),
     cp(join(example, 'plugin.node.json'), join(bundledExample, 'plugin.json')),
     cp(join(example, 'run.mts'), join(bundledExample, 'run.mts')),
@@ -94,31 +105,40 @@ try {
       throw new Error('插件导入了包外依赖')
     }
   }
+  const { verifyPackagedWxgfDecoder } = await import(pathToFileURL(join(server, 'dist', 'messages', 'wxgf-image.js')).href)
   await Promise.all([
     verifyPackagedWxgfDecoder(server, payload),
     access(join(server, 'dist', 'main.js'), constants.R_OK),
     access(join(runtime, 'web', 'index.html'), constants.R_OK),
     access(join(server, 'assets', 'archive', 'virtual-list.js'), constants.R_OK),
   ])
-  const destination = join(release, 'dsh-wechat-workbench')
-  const previous = join(stage, 'previous')
-  const replacing = await existingDirectory(destination)
-  if (replacing) {
-    const installed = await readJson(join(destination, 'package.json'))
-    if (installed.name !== manifest.name) throw new Error('插件输出目录包含其他项目')
-    await rename(destination, previous)
-  }
-  try {
-    await rename(payload, destination)
-  } catch (error) {
+  if (createArchive) {
+    const stagedArchive = join(stage, 'workbench.tgz')
+    const archive = join(release, `dsh-wechat-workbench-${manifest.version}-win32-x64.tgz`)
+    createReleaseArchive(payload, stagedArchive)
+    await rename(stagedArchive, archive)
+    console.log(archive)
+  } else {
+    const destination = join(release, 'dsh-wechat-workbench')
+    const previous = join(stage, 'previous')
+    const replacing = await existingDirectory(destination)
     if (replacing) {
-      keepStage = true
-      await rename(previous, destination)
-      keepStage = false
+      const installed = await readJson(join(destination, 'package.json'))
+      if (installed.name !== manifest.name) throw new Error('插件输出目录包含其他项目')
+      await rename(destination, previous)
     }
-    throw error
+    try {
+      await rename(payload, destination)
+    } catch (error) {
+      if (replacing) {
+        keepStage = true
+        await rename(previous, destination)
+        keepStage = false
+      }
+      throw error
+    }
+    console.log(destination)
   }
-  console.log(destination)
 } finally {
   const resolvedStage = await realpath(stage)
   if (resolvedStage !== stage || !relative(stageRoot, resolvedStage).startsWith('bundle-')) {
