@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
+import { isDshWorkbench } from './dshWorkbench'
 import { submitExport } from './submittedExport'
 import { type ExportFormat, type ExportRange } from './workspaceExports'
 import TroubleshootingLink from './TroubleshootingLink.vue'
@@ -64,8 +65,11 @@ function submit() {
       </a-alert>
       <a-alert v-else-if="!accountRef" type="warning">尚未选择读取账号。</a-alert>
       <p v-if="busy && !job" role="status">正在提交导出任务</p>
-      <WorkspaceExportStatus v-if="job && (busy || !submission?.error)" :key="job.id" :job="job" :account-ref="accountRef" @updated="submission?.updateJob($event)" />
-      <p v-if="busy && job?.status !== 'cancelling'" class="export-hint">可关闭此窗口。保持工作台打开，完成后将自动下载。</p>
+      <WorkspaceExportStatus v-if="job && (busy || !submission?.error)" :key="job.id" :job="job" :account-ref="accountRef"
+        show-download-guidance @updated="submission?.updateJob($event)" />
+      <p v-if="busy && job?.status !== 'cancelling'" class="export-hint">
+        {{ isDshWorkbench ? '可关闭此窗口。导出完成后，打开 DSH 侧栏的「微信工作台」，在「导出取件」中保存文件。' : '可关闭此窗口。保持工作台打开，完成后将自动下载。' }}
+      </p>
       <div class="export-actions">
         <a-button v-if="accountRef && (job || submission?.error)" html-type="button" @click="emit('tasks', job?.id)">查看导出任务</a-button>
         <a-button html-type="button" @click="emit('close')">关闭</a-button>

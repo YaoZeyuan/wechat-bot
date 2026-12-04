@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { dshExportGuidance, isDshWorkbench } from './dshWorkbench'
 import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 import { ExportRequestError, isChatExportPending, listChatExports, type ChatExport } from './workspaceExports'
@@ -80,6 +81,7 @@ onMounted(refresh)
     <a-alert v-if="error" type="error">{{ error }}
       <TroubleshootingLink :area="area || 'history-export'" :detail="error" :request-id="requestId" />
     </a-alert>
+    <a-alert v-if="isDshWorkbench && jobs?.some(job => job.status === 'completed')" type="info">{{ dshExportGuidance }}</a-alert>
     <ul v-if="jobs?.length" ref="jobList" class="task-list" aria-label="当前账号的导出任务">
       <li v-for="job in jobs" :key="job.id" class="task-item" :class="{ located: job.id === jobId }" :data-job="job.id" tabindex="-1">
         <div class="task-title">

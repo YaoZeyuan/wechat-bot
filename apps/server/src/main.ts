@@ -77,7 +77,7 @@ function loopbackOnly(request: Request, response: Response, next: NextFunction) 
   next()
 }
 
-export async function startServer(settings = environmentSettings()) {
+export async function startServer(settings = environmentSettings(), { forceCloseConnections = false } = {}) {
   mkdirSync(settings.dataDir, { recursive: true })
   const logs = new RuntimeLogService(settings.dataDir)
   const startedAt = performance.now()
@@ -87,7 +87,7 @@ export async function startServer(settings = environmentSettings()) {
   let app: NestExpressApplication
   try {
     app = await NestFactory.create<NestExpressApplication>(AppModule.forSettings(settings, logs), {
-      bodyParser: false, logger: false, abortOnError: false,
+      bodyParser: false, logger: false, abortOnError: false, forceCloseConnections,
     })
   } catch (error) {
     logs.lifecycle({ ...startup, stage: '初始化服务失败', status: 'failed', error })
@@ -150,16 +150,69 @@ type ParentPort = {
   on(event: 'message', fn: (event: { data?: { type?: string } }) => void): void
 }
 const parent = (process as typeof process & { parentPort?: ParentPort }).parentPort
+type ParentNotice = { type: 'ready'; port: number } | { type: 'error'; code?: string; message: string }
+
+function notifyParent(message: ParentNotice) {
+  if (parent) {
+    parent.postMessage(message)
+  } else if (process.connected) {
+    process.send?.(message, error => {
+      if (error && process.connected) process.disconnect?.()
+    })
+  }
+}
+
+function ownerExited(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
 
 async function main() {
+  const dshOwner = process.env.WECHAT_BOT_DSH_PARENT_PID
+  const managedByDsh = dshOwner !== undefined
+  const ownerPid = Number(dshOwner)
+  if (managedByDsh && (!Number.isSafeInteger(ownerPid) || ownerPid < 1 || !process.connected || ownerExited(ownerPid))) {
+    process.exit()
+  }
+  const managedByNode = !parent && process.connected === true
+  let close: (() => Promise<void>) | undefined
+  let ownerWatch: ReturnType<typeof setInterval> | undefined
+  let stopRequested = false
+  const stop = () => {
+    if (stopRequested) return
+    stopRequested = true
+    if (managedByDsh) {
+      clearInterval(ownerWatch)
+      // A vanished DSH host can no longer enforce its shutdown deadline.
+      setTimeout(() => process.exit(1), 5000).unref()
+    }
+    if (close) void close()
+  }
+  function onMessage(message: unknown) {
+    if (message && typeof message === 'object' && 'type' in message && message.type === 'shutdown') stop()
+  }
+  parent?.on('message', event => onMessage(event.data))
+  if (managedByNode) {
+    process.on('message', onMessage)
+    process.once('disconnect', stop)
+  }
+  if (managedByDsh) {
+    // Windows can leave the child's IPC channel connected after a forced host exit.
+    ownerWatch = setInterval(() => { if (ownerExited(ownerPid)) stop() }, 1000).unref()
+  }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
+
   try {
-    const app = await startServer()
+    const app = await startServer(environmentSettings(), { forceCloseConnections: managedByDsh })
     const address = app.getHttpServer().address() as { port: number }
-    if (parent) parent.postMessage({ type: 'ready', port: address.port })
-    else pino({ base: null }).info({ port: address.port }, `wechat-bot listening on http://${LOOPBACK}:${address.port}`)
     const logs = app.get(RuntimeLogService)
     let stopping = false
-    const close = async () => {
+    close = async () => {
       if (stopping) return
       stopping = true
       try {
@@ -172,15 +225,14 @@ async function main() {
         process.exit()
       }
     }
-    process.once('SIGINT', close)
-    process.once('SIGTERM', close)
-    parent?.on('message', event => {
-      if (event.data?.type === 'shutdown') void close()
-    })
+    if (stopRequested) await close()
+    else if (parent || managedByNode) notifyParent({ type: 'ready', port: address.port })
+    else pino({ base: null }).info({ port: address.port }, `wechat-bot listening on http://${LOOPBACK}:${address.port}`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
     const message = code === 'EADDRINUSE' ? '本机服务端口已被占用' : '无法启动本机服务，请检查运行环境与数据目录'
-    parent?.postMessage({ type: 'error', message })
+    notifyParent({ type: 'error', code: code === 'EADDRINUSE' ? code : undefined, message })
+    if (managedByNode) process.off('message', onMessage)
     pino({ base: null }, process.stderr).error(message)
     process.exitCode = 1
   }

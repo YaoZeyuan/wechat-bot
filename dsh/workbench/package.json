@@ -1,0 +1,32 @@
+{
+  "name": "dsh-wechat-workbench",
+  "version": "0.1.0",
+  "description": "在 DSH 内启停微信工作台、浏览聊天记录并导出文件",
+  "private": true,
+  "type": "module",
+  "main": "./dist/host.js",
+  "exports": {
+    ".": "./dist/host.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "runtime", "cordis.patch.yml"],
+  "engines": {
+    "dsh": ">=0.2.2-rc.5 <0.3.0",
+    "node": ">=24.14.0 <25"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node build-assets.mjs",
+    "package:plugin": "node package-plugin.mjs",
+    "test": "pnpm build && node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2"
+  }
+}

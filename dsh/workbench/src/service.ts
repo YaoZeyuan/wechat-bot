@@ -1,0 +1,314 @@
+import { fork, type ChildProcess } from 'node:child_process'
+import { constants } from 'node:fs'
+import { access, mkdir, realpath, stat } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+
+type Status = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
+
+export interface WorkbenchSnapshot {
+  status: Status
+  requestedPort: number
+  url?: string
+  error?: string
+  checks: { listenerReady: boolean }
+}
+
+interface WorkbenchOptions {
+  entry: string
+  webDist: string
+  dataDir: string
+  pluginsDir?: string
+  execPath?: string
+  startupMs?: number
+  shutdownMs?: number
+}
+
+interface OwnedChild {
+  process: ChildProcess
+  closed: Promise<void>
+  exited: boolean
+}
+
+const defaultPort = 8000
+
+async function readableFile(path: string) {
+  const actual = await realpath(path)
+  if (!(await stat(actual)).isFile()) throw Object.assign(new Error(), { code: 'EISDIR' })
+  await access(actual, constants.R_OK)
+  return actual
+}
+
+function startupPathError(action: string, path: string, error: unknown) {
+  const code = error instanceof Error && 'code' in error && typeof error.code === 'string'
+    && /^E[A-Z0-9_]+$/.test(error.code) ? `（${error.code}）` : ''
+  return `${action} ${path}${code}。`
+}
+
+function lockDataDirectory(dataDir: string) {
+  const lease = new DatabaseSync(join(dataDir, '.dsh-workbench-lease.sqlite'), { timeout: 0 })
+  try {
+    // The SQLite writer lock survives until this connection closes or its process exits.
+    lease.exec('BEGIN IMMEDIATE')
+    return lease
+  } catch (error) {
+    lease.close()
+    throw error
+  }
+}
+
+function lockFailureMessage(error: unknown) {
+  const code = error && typeof error === 'object' && 'errcode' in error ? error.errcode : undefined
+  return typeof code === 'number' && [5, 6].includes(code & 0xff)
+    ? '数据目录已由另一个微信工作台使用。请先停止对应服务。'
+    : '无法锁定工作台数据目录。请核对目录权限和磁盘状态。'
+}
+
+function waitForExit(child: OwnedChild, durationMs: number): Promise<boolean> {
+  if (child.exited) return Promise.resolve(true)
+  return new Promise(resolveExit => {
+    const timer = setTimeout(() => resolveExit(child.exited), durationMs)
+    void child.closed.then(() => {
+      clearTimeout(timer)
+      resolveExit(true)
+    })
+  })
+}
+
+function readyPort(child: OwnedChild, requestedPort: number, signal: AbortSignal): Promise<number> {
+  return new Promise((resolvePort, reject) => {
+    const process = child.process
+    function cleanup() {
+      process.off('message', onMessage)
+      process.off('close', onClose)
+      signal.removeEventListener('abort', onAbort)
+    }
+    function fail(message: string) {
+      cleanup()
+      reject(new Error(message))
+    }
+    function onClose() {
+      fail('本机服务在就绪前退出。请核对插件安装与服务日志。')
+    }
+    function onAbort() {
+      fail('等待本机服务就绪超时。')
+    }
+    function onMessage(message: unknown) {
+      if (!message || typeof message !== 'object' || !('type' in message)) return
+      if (message.type === 'error') {
+        fail('code' in message && message.code === 'EADDRINUSE'
+          ? `端口 ${requestedPort} 已被占用，请修改端口后重试。`
+          : '无法启动本机服务。请核对插件安装与服务日志。')
+      } else if (message.type === 'ready' && 'port' in message) {
+        const port = message.port
+        if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535
+            || (requestedPort !== 0 && port !== requestedPort)) {
+          fail('本机服务返回了无效的监听端口。')
+          return
+        }
+        cleanup()
+        resolvePort(port)
+      }
+    }
+    if (signal.aborted) return onAbort()
+    if (child.exited) return onClose()
+    process.on('message', onMessage)
+    process.once('close', onClose)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function healthy(url: string, dataDir: string, signal: AbortSignal) {
+  try {
+    const response = await fetch(`${url}/api/health`, { signal, redirect: 'error' })
+    const body: unknown = await response.json()
+    return response.ok && !!body && typeof body === 'object'
+      && 'ok' in body && body.ok === true
+      && 'runtime' in body && body.runtime === 'node'
+      && 'database' in body && body.database === dataDir
+  } catch {
+    return false
+  }
+}
+
+export class WorkbenchService {
+  readonly #options: WorkbenchOptions
+  readonly #pendingStarts = new Set<AbortController>()
+  #queue: Promise<void> = Promise.resolve()
+  #child?: OwnedChild
+  #disposed = false
+  #snapshot: WorkbenchSnapshot = { status: 'stopped', requestedPort: defaultPort, checks: { listenerReady: false } }
+
+  constructor(options: WorkbenchOptions) {
+    this.#options = {
+      ...options,
+      entry: resolve(options.entry),
+      webDist: resolve(options.webDist),
+      dataDir: resolve(options.dataDir),
+      pluginsDir: options.pluginsDir ? resolve(options.pluginsDir) : undefined,
+    }
+  }
+
+  status(): WorkbenchSnapshot {
+    return { ...this.#snapshot, checks: { ...this.#snapshot.checks } }
+  }
+
+  start(port?: number): Promise<WorkbenchSnapshot> {
+    if (this.#disposed) return Promise.reject(new Error('微信工作台插件已卸载。'))
+    if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+      return Promise.reject(new RangeError('端口应为 0 到 65535 之间的整数。'))
+    }
+    const cancellation = new AbortController()
+    this.#pendingStarts.add(cancellation)
+    return this.#enqueue(() => this.#start(port ?? this.#snapshot.requestedPort, cancellation.signal))
+      .finally(() => this.#pendingStarts.delete(cancellation))
+  }
+
+  stop(): Promise<WorkbenchSnapshot> {
+    for (const pending of this.#pendingStarts) pending.abort()
+    return this.#enqueue(() => this.#stop())
+  }
+
+  dispose(): Promise<WorkbenchSnapshot> {
+    this.#disposed = true
+    return this.stop()
+  }
+
+  #enqueue(operation: () => Promise<WorkbenchSnapshot>) {
+    const result = this.#queue.then(operation)
+    this.#queue = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  #set(status: Status, fields: { requestedPort?: number; url?: string; error?: string } = {}) {
+    this.#snapshot = {
+      status,
+      requestedPort: fields.requestedPort ?? this.#snapshot.requestedPort,
+      ...(fields.url ? { url: fields.url } : {}),
+      ...(fields.error ? { error: fields.error } : {}),
+      checks: { listenerReady: status === 'running' },
+    }
+    return this.status()
+  }
+
+  #launch(entry: string, requestedPort: number, lease: DatabaseSync): OwnedChild {
+    const { webDist, dataDir, pluginsDir, execPath } = this.#options
+    const process = fork(entry, [], {
+      cwd: dirname(entry),
+      execPath: execPath ?? globalThis.process.execPath,
+      execArgv: [],
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      windowsHide: true,
+      env: {
+        ...globalThis.process.env,
+        ...(globalThis.process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+        WECHAT_BOT_DSH_PARENT_PID: String(globalThis.process.pid),
+        WECHAT_BOT_DATA_DIR: dataDir,
+        WECHAT_BOT_WEB_DIST: webDist,
+        ...(pluginsDir ? { WECHAT_BOT_BUNDLED_PLUGINS_DIR: pluginsDir } : {}),
+        WECHAT_BOT_PORT: String(requestedPort),
+      },
+    })
+    const child: OwnedChild = {
+      process,
+      exited: false,
+      closed: new Promise(resolveClosed => {
+        process.once('close', () => {
+          lease.close()
+          child.exited = true
+          if (this.#child === child) {
+            this.#child = undefined
+            if (this.#snapshot.status === 'running') {
+              this.#set('failed', { error: '本机服务意外退出。请查看服务日志后重试。' })
+            }
+          }
+          resolveClosed()
+        })
+      }),
+    }
+    // ChildProcess emits errors as well as close on spawn failure.
+    process.on('error', () => undefined)
+    this.#child = child
+    return child
+  }
+
+  async #start(requestedPort: number, cancellation: AbortSignal) {
+    if (cancellation.aborted || this.#child) return this.status()
+    this.#set('starting', { requestedPort })
+    const { entry, webDist, dataDir, startupMs = 45000 } = this.#options
+    let serverEntry: string
+    try {
+      serverEntry = await readableFile(entry)
+    } catch (error) {
+      return this.#set('failed', { error: startupPathError('无法读取服务入口', entry, error) })
+    }
+    const page = join(webDist, 'index.html')
+    try {
+      await readableFile(page)
+    } catch (error) {
+      return this.#set('failed', { error: startupPathError('无法读取工作台页面', page, error) })
+    }
+    try {
+      await mkdir(dataDir, { recursive: true })
+    } catch (error) {
+      return this.#set('failed', { error: startupPathError('无法创建工作台数据目录', dataDir, error) })
+    }
+    if (cancellation.aborted) return this.#set('stopped')
+    let lease: DatabaseSync
+    try {
+      lease = lockDataDirectory(dataDir)
+    } catch (error) {
+      return this.#set('failed', { error: lockFailureMessage(error) })
+    }
+    let child: OwnedChild
+    let signal: AbortSignal
+    try {
+      signal = AbortSignal.any([cancellation, AbortSignal.timeout(startupMs)])
+      child = this.#launch(serverEntry, requestedPort, lease)
+    } catch {
+      lease.close()
+      return this.#set('failed', { error: '无法创建本机服务进程。请核对运行环境。' })
+    }
+    try {
+      const port = await readyPort(child, requestedPort, signal)
+      const url = `http://127.0.0.1:${port}`
+      if (!(await healthy(url, dataDir, signal)) || child.exited || signal.aborted) {
+        throw new Error('本机服务健康检查失败。')
+      }
+      return this.#set('running', { url })
+    } catch (error) {
+      this.#set('stopping')
+      const exited = await this.#terminate(child)
+      if (!exited) return this.#set('failed', { error: '本机服务未能退出，请再次尝试关闭。' })
+      return cancellation.aborted ? this.#set('stopped')
+        : this.#set('failed', { error: (error as Error).message })
+    }
+  }
+
+  async #stop() {
+    const child = this.#child
+    if (!child) return this.#set('stopped')
+    this.#set('stopping')
+    return await this.#terminate(child)
+      ? this.#set('stopped')
+      : this.#set('failed', { error: '本机服务未能退出，请再次尝试关闭。' })
+  }
+
+  async #terminate(child: OwnedChild) {
+    if (child.exited) return true
+    if (child.process.connected) {
+      try {
+        child.process.send({ type: 'shutdown' }, () => undefined)
+      } catch {
+        // The IPC channel can close between the connection check and send.
+      }
+    }
+    if (await waitForExit(child, this.#options.shutdownMs ?? 4500)) return true
+    try {
+      child.process.kill('SIGKILL')
+    } catch {
+      // A process can exit before the shutdown timeout is observed.
+    }
+    return waitForExit(child, 1000)
+  }
+}

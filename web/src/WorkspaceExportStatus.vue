@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { dshExportGuidance, isDshWorkbench } from './dshWorkbench'
 import TroubleshootingLink from './TroubleshootingLink.vue'
 import { cancelChatExport, canCancelChatExport, exportDownloadUrl, exportFileTypes, ExportRequestError, momentsImageProgress, type ChatExport } from './workspaceExports'
 
-const props = defineProps<{ job: ChatExport; accountRef: string }>()
+const props = defineProps<{ job: ChatExport; accountRef: string; showDownloadGuidance?: boolean }>()
 const emit = defineEmits<{ updated: [job: ChatExport] }>()
 const cancelling = ref(false)
 const cancelError = ref('')
@@ -89,7 +90,8 @@ async function cancel() {
     </p>
     <a-button v-if="canCancelChatExport(job)" html-type="button" size="small" :loading="cancelling" @click="cancel">取消导出</a-button>
     <template v-if="job.status === 'completed'">
-      <a :href="exportDownloadUrl(job, accountRef)" download>下载 {{ fileType.label }}</a>
+      <a v-if="!isDshWorkbench" :href="exportDownloadUrl(job, accountRef)" download>下载 {{ fileType.label }}</a>
+      <p v-else-if="showDownloadGuidance" class="download-guidance">{{ dshExportGuidance }}</p>
       <p v-if="momentsHtml">解压后打开 total.html 浏览全部动态。</p>
       <p v-else-if="job.format === 'html'">解压后打开 index.html 即可离线浏览。</p>
     </template>
@@ -102,6 +104,7 @@ async function cancel() {
 <style scoped>
 .export-status { display: grid; gap: 8px; justify-items: start; }
 .export-status p { margin: 0; }
+.download-guidance { color: var(--color-text-2); }
 .export-status progress { width: 100%; height: 10px; accent-color: var(--console-accent, #3264dc); }
 .image-progress { display: grid; gap: 5px; width: 100%; min-width: 0; font-variant-numeric: tabular-nums; }
 .image-progress-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 12px; }

@@ -1,5 +1,6 @@
 import { effectScope, reactive, watch } from 'vue'
 import { selectedReaderAccount } from './readerContext'
+import { isDshWorkbench } from './dshWorkbench'
 import {
   exportDownloadUrl, ExportRequestError, getChatExport, isChatExportPending, startWorkspaceExport,
   type ChatExport, type ExportFormat, type ExportRange,
@@ -34,7 +35,7 @@ export function submitExport(account: string, session: string | null, format: Ex
       return
     }
     stop()
-    if (job.status === 'completed') {
+    if (job.status === 'completed' && !isDshWorkbench) {
       const link = document.createElement('a')
       link.href = exportDownloadUrl(job, account)
       link.download = ''

@@ -13,7 +13,7 @@ function load(name, deps, globals) {
   return exports
 }
 
-function harness(format, kind = 'chat') {
+function harness(format, kind = 'chat', embedded = false) {
   const account = 'a'.repeat(24)
   const id = 'b'.repeat(32)
   const requestId = 'c'.repeat(32)
@@ -31,7 +31,10 @@ function harness(format, kind = 'chat') {
       return get(url)
     },
   })
-  const tracker = load('submittedExport', { vue, './readerContext': { selectedReaderAccount: selected }, './workspaceExports': api }, {
+  const tracker = load('submittedExport', {
+    vue, './readerContext': { selectedReaderAccount: selected }, './workspaceExports': api,
+    './dshWorkbench': { isDshWorkbench: embedded },
+  }, {
     setTimeout: fn => { timers.add(fn); return fn },
     clearTimeout: fn => timers.delete(fn),
     document: { body: { append() {} }, createElement: () => ({ click() { downloads.push(this.href) }, remove() {} }) },
@@ -46,6 +49,44 @@ function harness(format, kind = 'chat') {
       await new Promise(resolve => setImmediate(resolve))
     },
   }
+}
+
+test('DSH launch marker is removed from the address and retained only in the current tab', () => {
+  const address = new URL('http://127.0.0.1:8000/history?session=fixture#dsh-workbench')
+  const stored = new Map()
+  const state = { position: 0 }
+  const window = {
+    location: address,
+    history: { state, replaceState(previous, title, url) {
+      assert.equal(previous, state)
+      address.href = url.href
+    } },
+    sessionStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
+  }
+  const embedded = load('dshWorkbench', {}, { URL, window })
+  embedded.initializeDshWorkbench()
+  assert.equal(embedded.isDshWorkbench, true)
+  assert.equal(address.href, 'http://127.0.0.1:8000/history?session=fixture')
+  const reload = load('dshWorkbench', {}, { URL, window })
+  reload.initializeDshWorkbench()
+  assert.equal(reload.isDshWorkbench, true)
+  const browser = load('dshWorkbench', {}, { URL, window: { ...window, sessionStorage: { getItem: () => null } } })
+  browser.initializeDshWorkbench()
+  assert.equal(browser.isDshWorkbench, false)
+})
+
+for (const [format, kind] of [['txt', 'chat'], ['html', 'moments']]) {
+  test('DSH 完成 ' + format + ' 导出后保留可领取任务，跳过内嵌自动下载', async () => {
+    const h = harness(format, kind, true)
+    const task = h.submit()
+    await h.tick()
+    await h.tick()
+    assert.equal(task.pending, false)
+    assert.equal(task.job.status, 'completed')
+    assert.equal(task.job.id, h.job.id)
+    assert.deepEqual(h.downloads, [])
+    assert.equal(h.timers.size, 0)
+  })
 }
 
 for (const [format, range, suffix] of [

@@ -13,6 +13,9 @@ import PluginCatalog from './PluginCatalog.vue'
 import SenderHistory from './SenderHistory.vue'
 import WirelessDebug from './WirelessDebug.vue'
 import WorkspaceEntry from './WorkspaceEntry.vue'
+import { initializeDshWorkbench } from './dshWorkbench'
+
+initializeDshWorkbench()
 
 if (window.location.pathname === '/history-check') {
   createApp(ReaderSetup, { standalone: true }).use(Button).use(Alert).use(Modal).mount('#app')
