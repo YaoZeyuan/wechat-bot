@@ -29,6 +29,31 @@ export type ChatWorkerInput = {
   target: string
 }
 
+export type ChatExportStep = {
+  type: 'step'
+  step: 'prepare' | 'read_decode' | 'media_metadata' | 'media_files' | 'render_write' | 'write_output' | 'archive'
+  durationMs: number
+  count: number
+  failed: boolean
+}
+
+function reportStep(step: ChatExportStep['step'], durationMs: number, count: number, failed = false) {
+  parentPort?.postMessage({ type: 'step', step, durationMs, count, failed } satisfies ChatExportStep)
+}
+
+async function measureStep<T>(step: ChatExportStep['step'], work: () => T | Promise<T>, count: (result: T) => number) {
+  const started = performance.now()
+  let result: T
+  try {
+    result = await work()
+  } catch (error) {
+    reportStep(step, performance.now() - started, 0, true)
+    throw error
+  }
+  reportStep(step, performance.now() - started, count(result))
+  return result
+}
+
 type ZipFile = {
   outputStream: Readable
   addFile(path: string, entry: string): void
@@ -112,8 +137,16 @@ function chapter(input: ChatWorkerInput, rows: ArchiveRow[], script: string, pre
 }
 
 async function exportChat(input: ChatWorkerInput) {
-  const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
-  await mkdir(input.scratch, { recursive: true })
+  const { reader, prepareImages, viewer, preview, previewStyle } = await measureStep('prepare', async () => {
+    const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
+    await mkdir(input.scratch, { recursive: true })
+    const prepareImages = input.format === 'html' ? messageImageBatch(reader, input.dataDir, input.sessionId) : undefined
+    const assets = new URL('../assets/archive/', import.meta.url)
+    const [viewer, preview, previewStyle] = input.format === 'html'
+      ? await Promise.all(['virtual-list.js', 'image-preview.js', 'image-preview.css'].map(file => readFile(new URL(file, assets), 'utf8')))
+      : ['', '', '']
+    return { reader, prepareImages, viewer, preview, previewStyle }
+  }, () => 0)
   const parts: Array<{ name: string; label: string; firstDay: string; lastDay: string }> = []
   let rows: ArchiveRow[] = []
   let months = ''
@@ -124,11 +157,6 @@ async function exportChat(input: ChatWorkerInput) {
   const avatars = new Map<string, string | undefined>()
   const emojis = new Map<string, string | undefined>()
   let containsEmojiAssets = false
-  const prepareImages = input.format === 'html' ? messageImageBatch(reader, input.dataDir, input.sessionId) : undefined
-  const assets = new URL('../assets/archive/', import.meta.url)
-  const [viewer, preview, previewStyle] = input.format === 'html'
-    ? await Promise.all(['virtual-list.js', 'image-preview.js', 'image-preview.css'].map(file => readFile(new URL(file, assets), 'utf8')))
-    : ['', '', '']
 
   async function addImage(folder: 'img' | 'avatar' | 'text-emoji', bytes: Buffer, mime: string) {
     const digest = createHash('sha256').update(bytes).digest('hex')
@@ -184,90 +212,111 @@ async function exportChat(input: ChatWorkerInput) {
   let before: CursorPosition | undefined
   while (true) {
     const mediaRows: NonNullable<Parameters<SqlcipherReader['history']>[1]['mediaRows']> | undefined = prepareImages ? new Map() : undefined
-    const page = reader.history(input.sessionId, {
+    const page = await measureStep('read_decode', () => reader.history(input.sessionId, {
       before, limit: PAGE_SIZE, offset: 0, startSeconds: input.startSeconds, endSeconds: input.endSeconds,
       mediaRows,
-    })
-    const findImage = mediaRows ? prepareImages!(mediaRows) : undefined
-    for (const message of page.items) {
-      const row = convert(message)
-      const type = message.type_code >>> 0
-      let cover: string | undefined
-      if (input.format === 'html' && (type === 3 || message.video_card || message.channel_post
-          || message.mini_program || message.link || message.location_card || message.music_card || message.profile_card)) {
-        const image = findImage?.(message.messageId)
-        if (image) {
-          const entry = await addImage('img', image.body, image.mediaType)
-          if (type === 3) row.image = entry
-          else cover = entry
-        } else if (type === 3) {
-          missingMedia++
-        }
-      }
-      if (input.format === 'html') {
-        const sticker = type === 47 ? mediaRows?.get(message.messageId) : undefined
-        if (sticker) {
-          const digest = stickerDigest(sticker.content) || stickerDigest(sticker.alternate)
-          const file = digest ? readCachedSticker(reader, input.dataDir, digest) : undefined
-          if (file) {
-            row.image = await addImage('img', file.body, file.mime)
-            row.stickerLabel = row.text
-          } else missingMedia++
-        }
-        row.body = offlineCard(message, cover)
-        if (!row.body && !row.image && type === 1) row.body = await renderTextEmoji(row.text)
-        const username = message.sender.username
-        if (username && !row.system) {
-          if (!avatars.has(username)) {
-            const image = localAvatar(reader, username)
-            avatars.set(username, image ? await addImage('avatar', image.data, image.mime) : undefined)
+    }), result => result.items.length)
+    const findImage = mediaRows ? await measureStep('media_metadata', () => prepareImages!(mediaRows), () => mediaRows.size) : undefined
+    const beforeBatch = count
+    const renderStarted = performance.now()
+    let mediaDuration = 0
+    let mediaStarted: number | undefined
+    let failed = true
+    try {
+      for (const message of page.items) {
+        const row = convert(message)
+        const type = message.type_code >>> 0
+        if (input.format === 'html') {
+          mediaStarted = performance.now()
+          let cover: string | undefined
+          if (type === 3 || message.video_card || message.channel_post || message.mini_program
+              || message.link || message.location_card || message.music_card || message.profile_card) {
+            const image = findImage?.(message.messageId)
+            if (image) {
+              const entry = await addImage('img', image.body, image.mediaType)
+              if (type === 3) row.image = entry
+              else cover = entry
+            } else if (type === 3) missingMedia++
           }
-          row.avatar = avatars.get(username)
+          const sticker = type === 47 ? mediaRows?.get(message.messageId) : undefined
+          if (sticker) {
+            const digest = stickerDigest(sticker.content) || stickerDigest(sticker.alternate)
+            const file = digest ? readCachedSticker(reader, input.dataDir, digest) : undefined
+            if (file) {
+              row.image = await addImage('img', file.body, file.mime)
+              row.stickerLabel = row.text
+            } else missingMedia++
+          }
+          row.body = offlineCard(message, cover)
+          if (!row.body && !row.image && type === 1) row.body = await renderTextEmoji(row.text)
+          const username = message.sender.username
+          if (username && !row.system) {
+            if (!avatars.has(username)) {
+              const image = localAvatar(reader, username)
+              avatars.set(username, image ? await addImage('avatar', image.data, image.mime) : undefined)
+            }
+            row.avatar = avatars.get(username)
+          }
+          mediaDuration += performance.now() - mediaStarted
+          mediaStarted = undefined
         }
+        const month = row.day.slice(0, 7)
+        const incoming = Buffer.byteLength(JSON.stringify(row))
+        if (rows.length && (bytes + incoming > TEXT_BUDGET || (input.format === 'html' && months !== month))) {
+          await closePart()
+        }
+        rows.push(row)
+        bytes += incoming
+        months = month
+        count++
       }
-      const month = row.day.slice(0, 7)
-      const incoming = Buffer.byteLength(JSON.stringify(row))
-      if (rows.length && (bytes + incoming > TEXT_BUDGET || (input.format === 'html' && months !== month))) {
-        await closePart()
-      }
-      rows.push(row)
-      bytes += incoming
-      months = month
-      count++
+      // Charge the final part to rendering before the output is copied or compressed.
+      if (!page.has_more || !page.last) await closePart()
+      failed = false
+    } finally {
+      const rendered = count - beforeBatch
+      const finishedAt = performance.now()
+      const elapsed = finishedAt - renderStarted
+      if (mediaStarted !== undefined) mediaDuration += finishedAt - mediaStarted
+      if (prepareImages) reportStep('media_files', mediaDuration, rendered, mediaStarted !== undefined)
+      reportStep('render_write', elapsed - mediaDuration, rendered, failed)
     }
     parentPort?.postMessage({ type: 'progress', count })
     if (!page.has_more || !page.last) break
     before = page.last
   }
-  await closePart()
   parts.reverse()
   if (input.format === 'txt') {
-    const output = createWriteStream(input.target, { flags: 'wx' })
-    try {
-      output.write(`${input.title}\n${input.scope}\n\n`)
-      for (const part of parts) {
-        const contents = await readFile(join(input.scratch, part.name))
-        if (!output.write(contents)) await once(output, 'drain')
+    await measureStep('write_output', async () => {
+      const output = createWriteStream(input.target, { flags: 'wx' })
+      try {
+        output.write(`${input.title}\n${input.scope}\n\n`)
+        for (const part of parts) {
+          const contents = await readFile(join(input.scratch, part.name))
+          if (!output.write(contents)) await once(output, 'drain')
+        }
+        output.end()
+        await finished(output)
+      } finally {
+        output.destroy()
       }
-      output.end()
-      await finished(output)
-    } finally {
-      output.destroy()
-    }
+    }, () => count)
   } else {
-    const require = createRequire(import.meta.url)
-    const { ZipFile } = require('yazl') as { ZipFile: new () => ZipFile }
-    const archive = new ZipFile()
-    const output = createWriteStream(input.target, { flags: 'wx' })
-    archive.on('error', error => output.destroy(error))
-    const done = pipeline(archive.outputStream, output)
-    const list = parts.map(part => `<li><a href="${part.name}">${escaped(part.label)}</a></li>`).join('')
-    archive.addBuffer(Buffer.from(shell(input.title, `<header><h1>${escaped(input.title)}</h1><p>${escaped(input.scope)} · ${count} 条</p></header><ul>${list}</ul>`)), 'index.html')
-    for (const part of parts) archive.addFile(join(input.scratch, part.name), part.name)
-    for (const [entry, path] of media) archive.addFile(path, entry)
-    if (containsEmojiAssets) archive.addBuffer(Buffer.from('文字表情 PNG 来自导出者提供的本机素材。原图版权归各自权利人。\n'), 'resource/text-emoji/README.txt')
-    archive.end()
-    await done
+    await measureStep('archive', async () => {
+      const require = createRequire(import.meta.url)
+      const { ZipFile } = require('yazl') as { ZipFile: new () => ZipFile }
+      const archive = new ZipFile()
+      const output = createWriteStream(input.target, { flags: 'wx' })
+      archive.on('error', error => output.destroy(error))
+      const done = pipeline(archive.outputStream, output)
+      const list = parts.map(part => `<li><a href="${part.name}">${escaped(part.label)}</a></li>`).join('')
+      archive.addBuffer(Buffer.from(shell(input.title, `<header><h1>${escaped(input.title)}</h1><p>${escaped(input.scope)} · ${count} 条</p></header><ul>${list}</ul>`)), 'index.html')
+      for (const part of parts) archive.addFile(join(input.scratch, part.name), part.name)
+      for (const [entry, path] of media) archive.addFile(path, entry)
+      if (containsEmojiAssets) archive.addBuffer(Buffer.from('文字表情 PNG 来自导出者提供的本机素材。原图版权归各自权利人。\n'), 'resource/text-emoji/README.txt')
+      archive.end()
+      await done
+    }, () => count)
   }
   return { count, missing_media: missingMedia, first_date: parts[0]?.firstDay, last_date: parts.at(-1)?.lastDay }
 }

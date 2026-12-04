@@ -3,14 +3,15 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempDisposableSync, renameSync 
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { Body, Controller, Get, HttpCode, Inject, Param, Post, Put, Query, Res } from '@nestjs/common'
+import { Body, Controller, Get, HttpCode, Inject, Optional, Param, Post, Put, Query, Res } from '@nestjs/common'
 import type { Response } from 'express'
 import {
-  containedPluginFile, discoverUserPlugins, isSettings, pluginIdentifier, UserPluginError, UserPluginRunner,
+  containedPluginFile, discoverUserPlugins, isSettings, pluginIdentifier, UserPluginError, UserPluginRunner, userPluginRunId,
   type InstalledUserPlugin,
 } from '@wechat-bot/builtin-plugins'
 import { boundedText } from './history-query.js'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { ReaderError } from './sqlcipher-reader.js'
 
 type PluginSettings = { enabled: boolean; settings: Record<string, unknown> }
@@ -73,6 +74,26 @@ function installExample(directory: string) {
   }
 }
 
+export function runLoggedUserPlugin(logs: RuntimeLogService | undefined, runner: UserPluginRunner,
+  ...args: Parameters<UserPluginRunner['execute']>
+) {
+  const execute = async () => runner.execute(...args)
+  if (!logs) return execute()
+  const [plugin, account, event, , preview] = args
+  const pluginId = plugin.manifest.id
+  return logs.businessOperation({
+    operation: preview ? 'user_plugin.preview' : 'user_plugin.execute', source: pluginId,
+    jobId: userPluginRunId(account, event, pluginId, preview),
+    request: [{ label: preview ? '模拟消息' : '触发消息', text: event.text }],
+    result: result => [
+      { label: '执行结果', text: result.matched_trigger ? `生成 ${result.operations.length} 项操作` : '未匹配触发词' },
+      ...result.operations.map(operation => operation.type === 'text'
+        ? { label: '文本回复', text: operation.text }
+        : { label: '附件', text: `[${operation.attachment.media_type} · ${operation.attachment.bytes} 字节]` }),
+    ],
+  }, execute)
+}
+
 @Controller('api/reader/user-plugins')
 export class UserPluginsController {
   readonly #directory: string
@@ -82,6 +103,7 @@ export class UserPluginsController {
   constructor(
     @Inject(ReaderState) private readonly readerState: ReaderState,
     @Inject(serverSettings) settings: ServerSettings,
+    @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
   ) {
     this.#directory = join(settings.dataDir, 'plugins')
     this.#settingsFile = join(settings.dataDir, 'automation.db')
@@ -169,7 +191,7 @@ export class UserPluginsController {
     const config = this.#database(db => readPluginSettings(db, account, group).get(id) ?? defaultSettings())
     const messageId = `preview:${previewId}:${createHash('sha256').update(text, 'utf8').digest('hex')}`
     try {
-      const result = await this.#runner.execute(plugin, account, {
+      const result = await runLoggedUserPlugin(this.logs, this.#runner, plugin, account, {
         version: 1, group_id: group, message_id: messageId, sender_id: 'preview', author: null,
         timestamp_ms: Date.now(), text, mentioned_user_ids: [],
       }, config.settings, true)

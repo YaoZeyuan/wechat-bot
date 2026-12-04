@@ -1,6 +1,6 @@
 import {
-  Body, Controller, Get, HttpCode, Inject, Injectable, Param, Post, Put, Query, Req, Res,
-  type OnApplicationShutdown,
+  Body, Controller, Get, HttpCode, Inject, Injectable, Optional, Param, Post, Put, Query, Req, Res,
+  type BeforeApplicationShutdown,
 } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,6 +10,7 @@ import type { Request, Response } from 'express'
 import { AndroidSender } from './android-sender.js'
 import { DeviceBridge } from './device-bridge.js'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { ReaderError, record } from './sqlcipher-reader.js'
 import { MAX_SENDER_ASSET, senderJob, senderUuid, type SenderJob, type SenderResult, type SenderTarget } from './sender-job-types.js'
 
@@ -18,16 +19,26 @@ const FILE_FORMATS = new Set(['.txt', '.pdf', '.html'])
 const AUTH_UPLOADS = new Set([...IMAGE_FORMATS, '.txt', '.pdf'])
 const HISTORY_LIMIT = 100
 type SendState = { payload: string; result: string; source?: string }
+type ActiveSend = { id: string; traceId: string | undefined; startedAt: number; queuedAt: number }
+
+const DEVICE_STEPS = new Map([
+  ['手机已息屏，正在唤醒', '唤醒手机'],
+  ['正在打开手机微信', '打开手机微信'],
+  ['已校验手机端附件，正在准备微信分享', '校验手机附件'],
+  ['手机上的临时分享附件未能清理', '清理手机附件失败'],
+  ['演练步骤已完成', '完成演练步骤'],
+  ['手机已确认发送', '手机确认发送'],
+])
 
 function template(id: string, name: string, text: string, mode: 'send' | 'dry_run', kind: SenderTarget['kind'] = 'contact') {
   return senderJob({ version: 1, request_id: randomUUID(), mode, target: { id, name, kind }, messages: [{ type: 'text', text }] })
 }
 
 @Injectable()
-export class SenderJobsService implements OnApplicationShutdown {
+export class SenderJobsService implements BeforeApplicationShutdown {
   readonly #dir: string
   #db?: DatabaseSync
-  #active: string | null = null
+  #active: ActiveSend | null = null
   #scheduled = false
   #stopped = false
 
@@ -36,6 +47,7 @@ export class SenderJobsService implements OnApplicationShutdown {
     @Inject(ReaderState) private readonly readers: ReaderState,
     @Inject(DeviceBridge) private readonly device: DeviceBridge,
     @Inject(AndroidSender) private readonly android: AndroidSender,
+    @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
   ) {
     this.#dir = join(settings.dataDir, 'sender')
   }
@@ -45,16 +57,21 @@ export class SenderJobsService implements OnApplicationShutdown {
     mkdirSync(this.#dir, { recursive: true })
     const db = new DatabaseSync(join(this.#dir, 'jobs.sqlite'))
     db.exec(`PRAGMA busy_timeout=3000;
-      CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, payload TEXT, result TEXT);
+      CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, payload TEXT, result TEXT, trace_id TEXT);
       CREATE TABLE IF NOT EXISTS sender_history (job_id TEXT PRIMARY KEY, source TEXT, created_ms INTEGER)`)
+    if (!db.prepare('PRAGMA table_info(jobs)').all().some(column => column.name === 'trace_id')) {
+      db.exec('ALTER TABLE jobs ADD COLUMN trace_id TEXT')
+    }
     this.#db = db
     db.exec(`INSERT OR IGNORE INTO sender_history SELECT id, '历史任务', NULL FROM
       (SELECT id, rowid FROM jobs ORDER BY rowid DESC LIMIT ${HISTORY_LIMIT})
       WHERE NOT EXISTS(SELECT 1 FROM sender_history) ORDER BY rowid`)
-    for (const row of db.prepare(`SELECT id,result FROM jobs WHERE json_extract(result,'$.status') IN ('queued','running')`).all()) {
+    for (const row of db.prepare(`SELECT result,trace_id FROM jobs WHERE json_extract(result,'$.status') IN ('queued','running')`).all()) {
       const outcome = JSON.parse(String(row.result)) as SenderResult
       outcome.status = outcome.status === 'running' ? 'uncertain' : 'failed'
       this.step(outcome, '服务已重启，任务中断。请先在手机核对发送结果')
+      const traceId = typeof row.trace_id === 'string' ? row.trace_id : undefined
+      this.logs?.withBusinessTrace(() => this.logJob('重启后恢复任务状态', outcome.status, { jobId: outcome.request_id }), { traceId, fresh: true })
     }
     return db
   }
@@ -145,17 +162,42 @@ export class SenderJobsService implements OnApplicationShutdown {
     this.#db?.prepare('UPDATE jobs SET result=? WHERE id=?').run(JSON.stringify(result), result.request_id)
   }
 
+  private logJob(stage: string, status: SenderResult['status'], details: {
+    jobId?: string; startedAt?: number; queuedAt?: number; error?: unknown
+  } = {}) {
+    if (!this.logs) return
+    const { jobId, startedAt, queuedAt, error } = details
+    this.logs.lifecycle({
+      module: 'sender', event: 'sender_job', stage, status, jobId, startedAt, error,
+      totalDurationMs: queuedAt === undefined ? undefined : Math.round((performance.now() - queuedAt) * 10) / 10,
+    })
+  }
+
   queue(raw: unknown, source = 'manual') {
-    return this.enqueue(raw, source)
+    return this.submit(raw, source)
   }
 
   recordGenerationFailure(raw: unknown, source: string, reason: string) {
-    return this.enqueue(raw, source, reason)
+    return this.submit(raw, source, reason)
   }
 
-  private enqueue(raw: unknown, source: string, generationFailure?: string) {
-    if (this.#stopped) throw new ReaderError(503, '服务正在退出')
-    const job = senderJob(raw)
+  private submit(raw: unknown, source: string, generationFailure?: string) {
+    const submit = () => {
+      const start = performance.now()
+      let job: SenderJob | undefined
+      try {
+        if (this.#stopped) throw new ReaderError(503, '服务正在退出')
+        job = senderJob(raw)
+        return this.enqueue(job, source, start, generationFailure)
+      } catch (error) {
+        this.logJob('提交任务失败', 'failed', { jobId: job?.request_id, startedAt: start, error })
+        throw error
+      }
+    }
+    return this.logs ? this.logs.withBusinessTrace(submit) : submit()
+  }
+
+  private enqueue(job: SenderJob, source: string, startedAt: number, generationFailure?: string) {
     const db = this.db()
     const prior = db.prepare('SELECT payload,result FROM jobs WHERE id=?').get(job.request_id)
     if (prior) {
@@ -178,13 +220,16 @@ export class SenderJobsService implements OnApplicationShutdown {
     }
     db.exec('BEGIN IMMEDIATE')
     try {
-      db.prepare('INSERT INTO jobs(id,payload,result) VALUES(?,?,?)').run(job.request_id, JSON.stringify(job), JSON.stringify(result))
+      db.prepare('INSERT INTO jobs(id,payload,result,trace_id) VALUES(?,?,?,?)').run(
+        job.request_id, JSON.stringify(job), JSON.stringify(result), this.logs?.currentTraceId() ?? null,
+      )
       db.prepare('INSERT INTO sender_history(job_id,source,created_ms) VALUES(?,?,?)').run(job.request_id, source, Date.now())
       db.exec('COMMIT')
     } catch (error) {
       db.exec('ROLLBACK')
       throw error
     }
+    this.logJob(generationFailure ? '生成回复失败' : '任务已入队', result.status, { jobId: job.request_id, startedAt })
     if (!generationFailure) this.schedule()
     return result
   }
@@ -200,6 +245,23 @@ export class SenderJobsService implements OnApplicationShutdown {
   }
 
   retry(id: string) {
+    const retry = () => {
+      const start = performance.now()
+      let jobId: string | undefined
+      try {
+        jobId = senderUuid(id)
+        const result = this.retryJob(jobId)
+        this.logJob('已提交重试任务', 'queued', { jobId, startedAt: start })
+        return result
+      } catch (error) {
+        this.logJob('重试任务失败', 'failed', { jobId, startedAt: start, error })
+        throw error
+      }
+    }
+    return this.logs ? this.logs.withBusinessTrace(retry) : retry()
+  }
+
+  private retryJob(id: string) {
     const row = this.stored(id)
     const previous = JSON.parse(row.result) as SenderResult
     if (['queued', 'running'].includes(previous.status)) throw new ReaderError(409, '请等原任务执行结束后再重试')
@@ -231,34 +293,57 @@ export class SenderJobsService implements OnApplicationShutdown {
     this.#scheduled = true
     setImmediate(() => {
       this.#scheduled = false
-      void this.runNext().catch(() => {})
+      void this.runNext().catch(error => {
+        this.logs?.withBusinessTrace(() => this.logJob('发送队列读取失败', 'failed', { error }), { fresh: true })
+      })
     })
   }
 
   private async runNext() {
     if (this.#active || this.#stopped) return
-    const row = this.db().prepare(`SELECT payload,result FROM jobs WHERE json_extract(result,'$.status')='queued'
-      ORDER BY rowid LIMIT 1`).get()
+    const row = this.db().prepare(`SELECT j.payload,j.result,j.trace_id,h.created_ms FROM jobs j
+      LEFT JOIN sender_history h ON h.job_id=j.id WHERE json_extract(j.result,'$.status')='queued' ORDER BY j.rowid LIMIT 1`).get()
     if (!row) return
     const job = senderJob(JSON.parse(String(row.payload)))
     const result = JSON.parse(String(row.result)) as SenderResult
-    this.#active = job.request_id
+    const traceId = typeof row.trace_id === 'string' ? row.trace_id : undefined
+    const queueAge = typeof row.created_ms === 'number' ? Math.max(0, Date.now() - row.created_ms) : 0
+    const run = () => this.runJob(job, result, queueAge)
+    await (this.logs ? this.logs.withBusinessTrace(run, { traceId, fresh: true }) : run())
+  }
+
+  private async runJob(job: SenderJob, result: SenderResult, queueAge: number) {
+    const startedAt = performance.now()
+    const queuedAt = startedAt - queueAge
+    const jobId = job.request_id
+    this.#active = { id: jobId, traceId: this.logs?.currentTraceId(), startedAt, queuedAt }
     try {
       result.status = 'running'
       this.step(result, '检查任务附件和手机连接')
+      this.logJob('开始执行任务', 'running', { jobId, startedAt: queuedAt, queuedAt })
       const target = this.resolveTarget(job.target)
       const messages = job.messages.map(item => item.type === 'text' ? item : this.asset(item.asset_id, item.type))
+      this.logJob('通过收件人与附件检查', 'running', { jobId, startedAt, queuedAt })
+      let previousStep = performance.now()
       const done = await this.android.send({ target, mode: job.mode, messages }, step => {
-        if (!this.#stopped) this.step(result, step)
+        if (this.#stopped) return
+        this.step(result, step)
+        const stage = DEVICE_STEPS.get(step) ?? (step.startsWith('@成员搜索：') ? '搜索待提及成员' : '收到手机步骤进度')
+        this.logJob(stage, 'running', { jobId, startedAt: previousStep, queuedAt })
+        previousStep = performance.now()
       })
       if (this.#stopped) return
       for (let index = 0; index < Math.min(done.sent, result.items.length); index++) result.items[index] = 'sent'
       result.status = done.ok ? 'completed' : done.uncertain ? 'uncertain' : 'failed'
       this.step(result, done.ok ? '发送任务完成' : done.error || '发送任务未完成，请核对手机端结果')
+      this.logJob(done.ok ? '任务执行完成' : done.uncertain ? '发送结果待核对' : '手机发送失败', result.status, {
+        jobId, startedAt: previousStep, queuedAt,
+      })
     } catch (error) {
       if (this.#stopped) return
       result.status = 'failed'
       this.step(result, error instanceof ReaderError ? error.message : '发送失败，请检查已连接的手机')
+      this.logJob('任务执行失败', 'failed', { jobId, startedAt, queuedAt, error })
     } finally {
       this.#active = null
       this.schedule()
@@ -266,7 +351,7 @@ export class SenderJobsService implements OnApplicationShutdown {
   }
 
   progress() {
-    return this.#active ? { running: true, steps: this.job(this.#active).steps } : { running: false, steps: [] }
+    return this.#active ? { running: true, steps: this.job(this.#active.id).steps } : { running: false, steps: [] }
   }
 
   async health() {
@@ -301,12 +386,14 @@ export class SenderJobsService implements OnApplicationShutdown {
       target === '文件传输助手' ? 'file_helper' : 'contact')
   }
 
-  onApplicationShutdown() {
+  beforeApplicationShutdown() {
     this.#stopped = true
     if (this.#active) {
-      const current = this.job(this.#active)
+      const { id, traceId, startedAt, queuedAt } = this.#active
+      const current = this.job(id)
       current.status = 'uncertain'
       this.step(current, '服务退出时任务仍在执行，请先在手机核对发送结果')
+      this.logs?.withBusinessTrace(() => this.logJob('退出时发送结果待核对', 'uncertain', { jobId: id, startedAt, queuedAt }), { traceId, fresh: true })
     }
     this.#db?.close()
     this.#db = undefined

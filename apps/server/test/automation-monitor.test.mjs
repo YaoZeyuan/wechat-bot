@@ -12,6 +12,7 @@ import { AutomationMonitoringController } from '../dist/automation-monitor.js'
 import { startServer } from '../dist/main.js'
 import { ReaderState } from '../dist/reader-state.js'
 import { groupSummaryAttachment } from '../dist/report-previews.js'
+import { RuntimeLogService } from '../dist/runtime-logs.js'
 import { SenderJobsService } from '../dist/sender-jobs.js'
 
 const key = 'ef'.repeat(32)
@@ -192,8 +193,10 @@ test('integrated polling gates unsupported handlers and delivers configured repl
   const summaryPdf = Buffer.from('%PDF-1.4\n% 合成报告')
   const summaryHtml = []
   const sender = app.get(SenderJobsService)
+  const logs = app.get(RuntimeLogService)
   const summaryMonitor = new AutomationMonitoringController({ dataDir, port: 0 }, app.get(ReaderState), sender,
-    (reader, dataDir, event, signal) => groupSummaryAttachment(reader, dataDir, event, signal, {
+    (reader, dataDir, event, signal, options) => groupSummaryAttachment(reader, dataDir, event, signal, {
+      ...options,
       generate: async (_settings, prompt) => {
         assert.match(prompt, /指令前的聊天记录/)
         assert.match(prompt, /我计划核对这份数据/)
@@ -201,7 +204,7 @@ test('integrated polling gates unsupported handlers and delivers configured repl
         return { answer: '合成日报', model: 'fixture-review', seconds: 0.2 }
       },
       pdf: async html => { summaryHtml.push(html); return summaryPdf },
-    }))
+    }), logs)
   try {
     await summaryMonitor.configure({ enabled: true, interval_seconds: 1 })
     encrypted(messagePath, `INSERT INTO ${table} VALUES
@@ -235,4 +238,31 @@ test('integrated polling gates unsupported handlers and delivers configured repl
   assert.deepEqual(await request('/reader/tasks/1/result', 'PUT', { status: 'sent' }), { status: 'sent' })
   assert.deepEqual(await request('/reader/tasks/1/result', 'PUT', { status: 'sent' }), { status: 'sent' })
   await request('/reader/tasks/1/result', 'PUT', { status: 'send_failed' }, 409)
+  await logs.onApplicationShutdown()
+  const events = await logs.events()
+  const modelEvents = events.filter(event => event.event.startsWith('model.complete.'))
+  const requests = modelEvents.filter(event => event.event === 'model.complete.request')
+  assert.equal(requests.length, 5)
+  assert.deepEqual(new Set(requests.map(event => event.module)), new Set(['ai_chat', 'member_review', 'chat_summary']))
+  assert.equal(new Set(requests.map(event => event.trace_id)).size, requests.length)
+  assert.equal(modelEvents.filter(event => event.event === 'model.complete.error').length, 2)
+  for (const entry of requests) {
+    const related = modelEvents.filter(event => event.trace_id === entry.trace_id)
+    assert.equal(related.length, 2)
+    assert.ok(related.every(event => event.http_request_id === null && event.job_id === entry.job_id))
+  }
+  const polling = events.filter(event => event.event === 'automation.poll' && event.stage === 'process_messages')
+  assert.ok(polling.length > 0)
+  for (const entry of polling) {
+    const history = events.find(event => event.trace_id === entry.trace_id && event.stage === 'read_history')
+    assert.ok(history?.count > 0)
+    assert.equal(typeof history.step_during_ms, 'number')
+    assert.ok(history.total_during_ms >= history.step_during_ms)
+  }
+  const summary = requests.find(event => event.module === 'chat_summary')
+  const summaryEvents = events.filter(event => event.trace_id === summary.trace_id && event.job_id === summary.job_id)
+  for (const stage of ['render_pdf', 'stage_pdf', 'queue_reply']) {
+    assert.ok(summaryEvents.some(event => event.stage === stage && event.step_during_ms >= 0), stage)
+  }
+  assert.doesNotMatch(readFileSync(logs.writer.path, 'utf8'), /fixture-ai-only|fixture-review-only|引用的事实|合成模型回复/)
 })

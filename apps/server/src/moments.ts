@@ -8,6 +8,7 @@ import { boundedInt, boundedText } from './history-query.js'
 import { MomentsCdnCache, describeCdnResource, downloadMomentPreview, type CdnDescriptor } from './moments-cdn.js'
 import { localAvatarLink } from './reader-avatar.js'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { ReaderError, type SqlcipherReader } from './sqlcipher-reader.js'
 
 const PAGE_SIZE = 200
@@ -539,6 +540,7 @@ export class MomentsController {
   constructor(
     @Inject(ReaderState) private readonly state: ReaderState,
     @Inject(serverSettings) private readonly settings: ServerSettings,
+    @Inject(RuntimeLogService) private readonly logs: RuntimeLogService,
   ) {}
 
   @Get()
@@ -547,7 +549,11 @@ export class MomentsController {
     const limit = boundedInt(query.limit ?? PAGE_SIZE, '朋友圈条数', 1, PAGE_SIZE, true)
     const cursor = query.cursor === undefined ? undefined : boundedText(query.cursor, '朋友圈分页位置', 128)
     const date = query.date === undefined ? undefined : boundedText(query.date, '日期', 10)
-    const result = readMoments(source, limit, date, cursor)
+    const result = this.logs.readStep('moments_query', () => readMoments(source, limit, date, cursor), page => page.rows.length)
+    return this.logs.readStep('moments_render', () => this.renderPage(source, result), page => page.items.length)
+  }
+
+  private renderPage(source: SqlcipherReader, result: ReturnType<typeof readMoments>) {
     const cache = cacheRoots(source)
     const cdn = new MomentsCdnCache(this.settings.dataDir, source.accountRef)
     const posts: ParsedMoment[] = []

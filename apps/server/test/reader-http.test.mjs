@@ -211,6 +211,12 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   })}`)
   assert.equal(sessionMessageResponse.status, 200)
   const messageTrace = sessionMessageResponse.headers.get('x-trace-id')
+  const rejectedHistory = await fetch(`${base}/api/reader/history/messages?${new URLSearchParams({
+    account_ref: selected.account_ref, session_id: group, cursor: 'invalid-cursor',
+  })}`)
+  assert.equal(rejectedHistory.status, 422)
+  const failureTrace = rejectedHistory.headers.get('x-trace-id')
+  assert.notEqual(failureTrace, messageTrace)
   const members = await (await fetch(`${base}/api/reader/monitored-groups/${encodeURIComponent(group)}/members`)).json()
   assert.deepEqual(new Set(members.map(row => row.id)), new Set([owner, 'fixture-member']))
   for (const protocolVersion of ['2025-11-25', '2025-06-18', '2025-03-26']) {
@@ -220,7 +226,8 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   const list = await (await rpc(base, 'tools/list')).json()
   assert.deepEqual(list.result.tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history'])
   const query = { account_ref: selected.account_ref, group_id: group, limit: 1 }
-  const first = (await (await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })).json()).result.structuredContent
+  const firstResponse = await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })
+  const first = (await firstResponse.json()).result.structuredContent
   assert.equal(first.items[0].messageId, 'message_0:9007199254740997')
   assert.equal(first.items[0].direction, 'out')
   assert.equal(first.has_more, true)
@@ -232,11 +239,25 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     name: 'query_group_member_history', arguments: { ...query, member_id: 'fixture-member', limit: 50 },
   })).json()).result.structuredContent
   assert.deepEqual(member.items.map(row => row.text), ['第二条', '第一条'])
-  const wrongCursor = (await (await rpc(base, 'tools/call', {
+  const wrongCursorResponse = await rpc(base, 'tools/call', {
     name: 'query_group_history', arguments: { ...query, cursor: first.next_cursor, start_ms: 1 },
-  })).json()).result
+  })
+  const wrongCursor = (await wrongCursorResponse.json()).result
   assert.equal(wrongCursor.isError, true)
   assert.match(wrongCursor.content[0].text, /^409/)
+  const logs = `${base}/api/runtime-logs`
+  const toolTrace = async response => (await (await fetch(
+    `${logs}?source=business&trace_id=${response.headers.get('x-trace-id')}`
+  )).json()).items
+  const toolLogs = await toolTrace(firstResponse)
+  assert.equal(toolLogs.length, 2)
+  const resultLog = toolLogs.find(item => item.event === 'mcp.query_group_history.result')
+  const toolOutput = (await (await fetch(`${logs}/${resultLog.id}/payload`)).json()).text
+  assert.equal(toolOutput, '返回条数\n1\n\n还有下一页\n是')
+  assert.ok(!toolOutput.includes(first.items[0].text))
+  const errorLog = (await toolTrace(wrongCursorResponse)).find(item => item.event === 'mcp.query_group_history.error')
+  assert.equal(errorLog.failed, true)
+  assert.equal(errorLog.http_status, 409)
   const days = new URLSearchParams({ account_ref: selected.account_ref, limit: '1', date: '2026-03-04' })
   const momentsResponse = await fetch(`${base}/api/reader/moments?${days}`)
   const moments = await momentsResponse.json()
@@ -276,9 +297,9 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   const traceId = selectedResponse.headers.get('x-trace-id')
   assert.match(traceId, /^[a-f0-9]{32}$/)
   const events = await (await fetch(`${base}/api/runtime-logs?trace_id=${traceId}`)).json()
-  assert.equal(events.items.length, 1, JSON.stringify(events))
-  assert.equal(events.items[0].http_status, 200)
-  assert.ok(events.items[0].total_during_ms >= 0)
+  const requestLog = events.items.find(item => item.event === 'http_request')
+  assert.equal(requestLog.http_status, 200)
+  assert.ok(requestLog.total_during_ms >= 0)
 
   async function exportAndDownload(kind, format, extension) {
     const response = await fetch(`${endpoint}/${kind}`, {
@@ -316,7 +337,23 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.deepEqual(historyLogs.items.filter(item => item.step).map(item => item.step).sort(),
     ['account_source', 'media', 'message_query', 'sender_profiles', 'shard_query_decode'])
   assert.ok(historyLogs.items.filter(item => item.step).every(item => item.total_during_ms >= item.step_during_ms))
+  const failureLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${failureTrace}`)).json()
+  const queryFailure = failureLogs.items.find(item => item.step === 'message_query')
+  assert.equal(queryFailure.business_status, 'failed')
+  assert.equal(queryFailure.error_type, 'ReaderError')
+  assert.equal(failureLogs.items.find(item => item.event === 'http_error').http_status, 422)
+  assert.equal(failureLogs.items.find(item => item.event === 'http_request').http_status, 422)
+  const momentsLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${momentsResponse.headers.get('x-trace-id')}`)).json()
+  assert.ok(momentsLogs.items.some(item => item.step === 'moments_query' && item.count === 1))
+  assert.ok(momentsLogs.items.some(item => item.step === 'moments_render' && item.count === 1))
   const exportLogs = await (await fetch(`${instance.base}/api/runtime-logs?reference=${textExport.task.id}`)).json()
-  assert.deepEqual(exportLogs.items.map(item => item.business_status), ['completed', 'running', 'queued'])
+  assert.deepEqual(exportLogs.items.filter(item => item.event === 'export_job').map(item => item.business_status), ['completed', 'running', 'queued'])
   assert.ok(exportLogs.items.every(item => item.trace_id === textExport.task.request_id))
+  const exportSteps = exportLogs.items.filter(item => item.event === 'export_step')
+  assert.ok(exportSteps.some(item => item.stage === '查询与解码消息批次' && item.count === 3))
+  assert.ok(exportSteps.some(item => item.stage === '合并文本文件'))
+  assert.ok(exportSteps.some(item => item.stage === '发布导出文件'))
+  assert.ok(exportSteps.every(item => item.step_during_ms >= 0 && item.total_during_ms >= item.step_during_ms))
+  const archiveLogs = await (await fetch(`${instance.base}/api/runtime-logs?reference=${zipExport.task.id}`)).json()
+  assert.ok(archiveLogs.items.some(item => item.stage === '压缩 HTML 归档' && item.trace_id === zipExport.task.request_id))
 })

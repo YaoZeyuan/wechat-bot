@@ -1,7 +1,8 @@
-import { Controller, Get, Inject, Post, Req, Res } from '@nestjs/common'
+import { Controller, Get, Inject, Optional, Post, Req, Res } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { boundedInt, boundedText, MAX_CURSOR, MAX_TIMESTAMP, MCP_PAGE_SIZE, queryHistory } from './history-query.js'
 import { ReaderState } from './reader-state.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { ReaderError, record } from './sqlcipher-reader.js'
 
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
@@ -59,7 +60,10 @@ function rpcError(response: Response, id: RpcID, code: number, message: string) 
 
 @Controller('mcp')
 export class McpController {
-  constructor(@Inject(ReaderState) private readonly state: ReaderState) {}
+  constructor(
+    @Inject(ReaderState) private readonly state: ReaderState,
+    @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
+  ) {}
 
   @Get()
   get(@Res() response: Response) {
@@ -67,7 +71,7 @@ export class McpController {
   }
 
   @Post()
-  post(@Req() request: Request, @Res() response: Response) {
+  async post(@Req() request: Request, @Res() response: Response) {
     const protocol = request.get('MCP-Protocol-Version')
     if (protocol !== undefined && !protocols.includes(protocol)) {
       response.status(400).json({ detail: 'MCP-Protocol-Version 不受支持' })
@@ -126,23 +130,15 @@ export class McpController {
           return
         }
         try {
-          const args = params.arguments === undefined ? {} : params.arguments
-          if (!record(args) || Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
-            throw new ReaderError(422, '参数不符合工具输入约束')
-          }
-          const group = boundedText(args.group_id, '群 ID', 256)
-          const reference = boundedText(args.account_ref, '账号引用', 24)
-          if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
-            throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
-          }
-          const page = queryHistory(this.state.selected(reference), {
-            sessionId: group,
-            memberId: tool.name === 'query_group_member_history' ? boundedText(args.member_id, '成员 ID', 256) : undefined,
-            start: args.start_ms == null ? undefined : boundedInt(args.start_ms, '开始时间', 0, MAX_TIMESTAMP),
-            end: args.end_ms == null ? undefined : boundedInt(args.end_ms, '结束时间', 0, MAX_TIMESTAMP),
-            limit: boundedInt(args.limit === undefined ? 50 : args.limit, '每页条数', 1, MCP_PAGE_SIZE),
-            cursor: args.cursor == null ? undefined : boundedText(args.cursor, '分页游标', MAX_CURSOR),
-          })
+          const run = async () => this.history(tool, params.arguments)
+          const page = this.logs ? await this.logs.businessOperation({
+            operation: `mcp.${tool.name}`, source: 'mcp',
+            request: [{ label: '工具名称', text: tool.name }],
+            result: result => [
+              { label: '返回条数', text: String(result.items.length) },
+              { label: '还有下一页', text: result.has_more ? '是' : '否' },
+            ],
+          }, run) : await run()
           rpc(response, id, {
             result: { content: [{ type: 'text', text: JSON.stringify(page) }], structuredContent: page },
           })
@@ -158,5 +154,25 @@ export class McpController {
       default:
         rpcError(response, id, -32601, '未知的 MCP 方法')
     }
+  }
+
+  private history(tool: typeof tools[number], input: unknown) {
+    const args = input === undefined ? {} : input
+    if (!record(args) || Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
+      throw new ReaderError(422, '参数不符合工具输入约束')
+    }
+    const group = boundedText(args.group_id, '群 ID', 256)
+    const reference = boundedText(args.account_ref, '账号引用', 24)
+    if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
+      throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
+    }
+    return queryHistory(this.state.selected(reference), {
+      sessionId: group,
+      memberId: tool.name === 'query_group_member_history' ? boundedText(args.member_id, '成员 ID', 256) : undefined,
+      start: args.start_ms == null ? undefined : boundedInt(args.start_ms, '开始时间', 0, MAX_TIMESTAMP),
+      end: args.end_ms == null ? undefined : boundedInt(args.end_ms, '结束时间', 0, MAX_TIMESTAMP),
+      limit: boundedInt(args.limit === undefined ? 50 : args.limit, '每页条数', 1, MCP_PAGE_SIZE),
+      cursor: args.cursor == null ? undefined : boundedText(args.cursor, '分页游标', MAX_CURSOR),
+    })
   }
 }

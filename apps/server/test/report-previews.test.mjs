@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { createAutomationDatabase } from '../dist/automation-config.js'
 import { groupSummaryAttachment, ReportPreviewsController } from '../dist/report-previews.js'
 import { renderReportMarkdown } from '../dist/report-rendering.js'
+import { RuntimeLogService } from '../dist/runtime-logs.js'
 import { ReaderError } from '../dist/sqlcipher-reader.js'
 
 const group = '12345@chatroom'
@@ -88,7 +89,8 @@ test('trial previews run asynchronously, anonymize senders and persist a sanitiz
       : '裁决 @U01\n<script>alert(1)</script>'
     return { answer, model: options.model || 'fixture-judge', seconds: 0.101 }
   }
-  const controller = new ReportPreviewsController(settings, readers, generate, async () => pdf)
+  const logs = new RuntimeLogService(settings.dataDir)
+  const controller = new ReportPreviewsController(settings, readers, generate, async () => pdf, logs)
   assert.deepEqual(controller.status(group), { status: 'idle', steps: [] })
   const example = controller.requestPreview(group)
   assert.match(example.text, /示例群公告/)
@@ -117,19 +119,31 @@ test('trial previews run asynchronously, anonymize senders and persist a sanitiz
   assert.match(result.body, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/)
   assert.match(result.body, /被裁定人：@李四/)
   assert.throws(() => controller.report('..', response()), ReaderError)
+  await logs.onApplicationShutdown()
+  const events = (await logs.events()).filter(event => event.module === 'trial_preview')
+  assert.equal(events.filter(event => event.event === 'model.complete.request').length, calls.length)
+  assert.equal(events.filter(event => event.event === 'model.complete.result').length, calls.length)
+  assert.equal(new Set(events.map(event => event.trace_id)).size, 1)
+  assert.ok(events.every(event => event.job_id === scheduled.id))
+  for (const stage of ['read_history', 'judge', 'clerk', 'penalty', 'validate_penalty', 'write_html', 'run']) {
+    assert.ok(events.some(event => event.event === 'report.generate' && event.stage === stage
+      && event.step_during_ms >= 0), stage)
+  }
+  assert.doesNotMatch(readFileSync(logs.writer.path, 'utf8'), /先讨论抽样范围|示例群公告|被裁定人|private-user-1/)
 })
 
 test('summary preview reads the whole Beijing day, joins concurrent work and reuses the cached PDF', async t => {
   const { settings, readers, rangeCalls } = fixture(t)
   const modelCalls = []
   const renderCalls = []
+  const logs = new RuntimeLogService(settings.dataDir)
   const controller = new ReportPreviewsController(settings, readers, async (connection, prompt, options) => {
     modelCalls.push({ connection, prompt, options })
     return { model: 'fixture-summary', seconds: 0.01, answer: '## 小结\n\n建议核对抽样范围。' }
   }, async html => {
     renderCalls.push(html)
     return pdf
-  })
+  }, logs)
   const request = { group_id: group, day: date }
   const first = response()
   const concurrent = response()
@@ -150,6 +164,15 @@ test('summary preview reads the whole Beijing day, joins concurrent work and reu
   assert.deepEqual(concurrent.body, pdf)
   await assert.rejects(controller.summary({ ...request, day: '2026-02-30' }, response()), /梳理日期无效/)
   await assert.rejects(controller.summary({ ...request, group_id: '67890@chatroom' }, response()), /未找到所选监听群/)
+  await logs.onApplicationShutdown()
+  const events = (await logs.events()).filter(event => event.module === 'summary_preview')
+  const render = events.find(event => event.stage === 'render_pdf')
+  const cache = events.find(event => event.stage === 'read_cache' && event.business_status === 'hit')
+  assert.ok(render.trace_id)
+  assert.ok(cache.trace_id)
+  assert.notEqual(cache.trace_id, render.trace_id)
+  assert.equal(events.find(event => event.stage === 'write_cache').trace_id, render.trace_id)
+  assert.doesNotMatch(readFileSync(logs.writer.path, 'utf8'), /建议核对抽样范围|示例群|private-user/)
 })
 
 test('report Markdown escapes embedded HTML and renders only HTTP(S) hyperlinks', () => {

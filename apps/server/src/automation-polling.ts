@@ -59,7 +59,10 @@ export class GroupPoller {
 
   async poll(
     source: PollSource, group: string, dispatch: DispatchIncoming,
-    options: { botId?: string; active: () => boolean; onReset?: (previous: string, newest: string) => void },
+    options: {
+      botId?: string; active: () => boolean; onRead?: (startedAt: number, count: number) => void
+      onReset?: (previous: string, newest: string) => void
+    },
   ): Promise<number> {
     if (!options.active()) return 0
     const key = `${source.accountRef}:${group}`
@@ -72,6 +75,7 @@ export class GroupPoller {
       return 0
     }
 
+    const startedAt = performance.now()
     const rows = new Map<string, PollMessage>()
     let reachedBoundary = false
     let lastPage: PollMessage[] = []
@@ -102,6 +106,7 @@ export class GroupPoller {
       throw new ReaderError(502, `未找到上次读取位置（连续 ${count}/${MAX_CURSOR_MISSES} 次），已保留游标`)
     }
     if (!rows.size) return 0
+    options.onRead?.(startedAt, rows.size)
 
     const events = [...rows].reverse().map(([id, row]) => ({
       event: incoming(group, `${source.accountRef}:${id}`, row),

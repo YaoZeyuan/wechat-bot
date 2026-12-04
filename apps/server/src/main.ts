@@ -1,12 +1,13 @@
 import 'reflect-metadata'
-import { ArgumentsHost, Catch, Module, type DynamicModule, type ExceptionFilter } from '@nestjs/common'
-import { NestFactory } from '@nestjs/core'
+import { ArgumentsHost, Catch, HttpException, Inject, Module, type DynamicModule, type HttpServer } from '@nestjs/common'
+import { BaseExceptionFilter, NestFactory } from '@nestjs/core'
 import type { NestExpressApplication } from '@nestjs/platform-express'
 import express, { type NextFunction, type Request, type Response } from 'express'
 import { existsSync, mkdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pino } from 'pino'
 import { McpController } from './mcp-controller.js'
 import { MomentsController } from './moments.js'
 import { MessageImageController } from './message-image.js'
@@ -23,7 +24,7 @@ import { ReaderAvatarController } from './reader-avatar.js'
 import { TextEmojisController } from './text-emojis.js'
 import { ReaderController } from './reader-controller.js'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
-import { RuntimeLogsModule, installRuntimeLogging } from './runtime-logs.js'
+import { RuntimeLogsModule, RuntimeLogService } from './runtime-logs.js'
 import { RosterExportController } from './roster-export.js'
 import { ReportPreviewsController } from './report-previews.js'
 import { LegacySendLogsController } from './legacy-send-logs.js'
@@ -36,21 +37,43 @@ const SPA_ROUTES = new Set([
   '/sender', '/sender-history', '/runtime-logs', '/wireless-debug',
 ])
 
-@Catch(ReaderError)
-class ReaderErrors implements ExceptionFilter<ReaderError> {
-  catch(error: ReaderError, host: ArgumentsHost) {
-    host.switchToHttp().getResponse<Response>().status(error.status).json({ detail: error.message })
+@Catch()
+class ServerErrors extends BaseExceptionFilter {
+  constructor(adapter: HttpServer, private readonly logs: RuntimeLogService) {
+    super(adapter)
+  }
+
+  catch(error: unknown, host: ArgumentsHost) {
+    const http = host.switchToHttp()
+    const request = http.getRequest<Request>()
+    if ((error instanceof ReaderError || !(error instanceof HttpException) || error.getStatus() >= 500)
+        && !/^\/api\/runtime-logs(?:\/|$)/.test(request.path)) {
+      this.logs.lifecycle({ module: 'HTTP 请求', event: 'http_error', stage: '处理请求失败', status: 'failed', error })
+    }
+    if (error instanceof ReaderError) {
+      const response = http.getResponse<Response>()
+      if (!response.headersSent) response.status(error.status).json({ detail: error.message })
+      else response.end()
+    } else {
+      super.catch(error, host)
+    }
   }
 }
 
 @Module({})
 class AppModule {
+  constructor(@Inject(RuntimeLogService) private readonly logs: RuntimeLogService) {}
+
+  beforeApplicationShutdown() {
+    this.logs.lifecycle({ module: '服务运行', event: 'server_shutdown', stage: '开始关闭服务', status: 'running' })
+  }
+
   onApplicationShutdown() { closeAllMessageConnections() }
 
-  static forSettings(settings: ServerSettings): DynamicModule {
+  static forSettings(settings: ServerSettings, logs: RuntimeLogService): DynamicModule {
     return {
       module: AppModule,
-      imports: [RuntimeLogsModule.forDirectory(settings.dataDir)],
+      imports: [RuntimeLogsModule.withService(logs)],
       providers: [
         { provide: serverSettings, useValue: settings }, ReaderState, ChatExportService,
         DeviceBridge, { provide: adbRunner, useValue: executeAdb }, { provide: adbLocator, useValue: locateAdb },
@@ -100,11 +123,23 @@ function loopbackOnly(request: Request, response: Response, next: NextFunction) 
 
 export async function startServer(settings = environmentSettings()) {
   mkdirSync(settings.dataDir, { recursive: true })
-  const app = await NestFactory.create<NestExpressApplication>(AppModule.forSettings(settings), {
-    bodyParser: false, logger: ['error', 'warn'], abortOnError: false,
-  })
+  const logs = new RuntimeLogService(settings.dataDir)
+  const startedAt = performance.now()
+  const startupTraceId = logs.withBusinessTrace(() => logs.currentTraceId(), { fresh: true })
+  const startup = { module: '服务运行', event: 'server_startup', traceId: startupTraceId, startedAt }
+  logs.lifecycle({ ...startup, stage: '开始启动服务', status: 'running' })
+  let app: NestExpressApplication
+  try {
+    app = await NestFactory.create<NestExpressApplication>(AppModule.forSettings(settings, logs), {
+      bodyParser: false, logger: false, abortOnError: false,
+    })
+  } catch (error) {
+    logs.lifecycle({ ...startup, stage: '初始化服务失败', status: 'failed', error })
+    await logs.onApplicationShutdown()
+    throw error
+  }
   app.disable('x-powered-by')
-  installRuntimeLogging(app)
+  app.use(logs.middleware)
   app.use(loopbackOnly)
   app.use('/mcp', express.raw({ type: 'application/json', limit: 64 * 1024 }))
   const rawAsset = express.raw({ type: () => true, limit: MAX_SENDER_ASSET })
@@ -136,12 +171,20 @@ export async function startServer(settings = environmentSettings()) {
       serveStatic(request, response, next)
     })
   }
-  app.useGlobalFilters(new ReaderErrors())
+  app.useGlobalFilters(new ServerErrors(app.getHttpAdapter(), logs))
   try {
     await app.listen(settings.port, LOOPBACK)
+    logs.lifecycle({ ...startup, stage: '服务已开始监听', status: 'completed' })
     return app
   } catch (error) {
-    await app.close()
+    logs.lifecycle({ ...startup, stage: '监听端口失败', status: 'failed', error })
+    try {
+      await app.close()
+    } catch (closeError) {
+      logs.lifecycle({ ...startup, stage: '清理启动失败的服务', status: 'failed', error: closeError })
+    } finally {
+      await logs.onApplicationShutdown()
+    }
     throw error
   }
 }
@@ -157,15 +200,20 @@ async function main() {
     const app = await startServer()
     const address = app.getHttpServer().address() as { port: number }
     if (parent) parent.postMessage({ type: 'ready', port: address.port })
-    console.log(`wechat-bot listening on http://${LOOPBACK}:${address.port}`)
+    else pino({ base: null }).info({ port: address.port }, `wechat-bot listening on http://${LOOPBACK}:${address.port}`)
+    const logs = app.get(RuntimeLogService)
     let stopping = false
     const close = async () => {
       if (stopping) return
       stopping = true
       try {
         await app.close()
+      } catch (error) {
+        logs.lifecycle({ module: '服务运行', event: 'server_shutdown', stage: '关闭服务失败', error })
+        process.exitCode = 1
       } finally {
-        process.exit(0)
+        await logs.onApplicationShutdown()
+        process.exit()
       }
     }
     process.once('SIGINT', close)
@@ -177,7 +225,7 @@ async function main() {
     const code = (error as NodeJS.ErrnoException).code
     const message = code === 'EADDRINUSE' ? '本机服务端口已被占用' : '无法启动本机服务，请检查运行环境与数据目录'
     parent?.postMessage({ type: 'error', message })
-    console.error(message)
+    pino({ base: null }, process.stderr).error(message)
     process.exitCode = 1
   }
 }

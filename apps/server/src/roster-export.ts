@@ -1,6 +1,7 @@
 import { Controller, Get, Inject, Query, Res } from '@nestjs/common'
 import type { Response } from 'express'
 import { ReaderState } from './reader-state.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { ReaderError, type SqlcipherReader } from './sqlcipher-reader.js'
 
 type Row = Record<string, unknown>
@@ -190,11 +191,12 @@ export function rosterCsv(rows: Row[], groupId?: string) {
 
 @Controller('api/reader/exports')
 export class RosterExportController {
-  constructor(@Inject(ReaderState) private readonly state: ReaderState) {}
+  constructor(@Inject(ReaderState) private readonly state: ReaderState,
+              @Inject(RuntimeLogService) private readonly logs: RuntimeLogService) {}
 
   @Get('contacts')
   contacts(@Query('account_ref') reference: unknown, @Res() res: Response) {
-    this.send(reference, res)
+    this.logs.readStep('roster_contacts', () => this.send(reference, res), count => count)
   }
 
   @Get('group-members')
@@ -202,7 +204,7 @@ export class RosterExportController {
     if (typeof group !== 'string' || group.length > 256 || !/^.+@chatroom$/.test(group)) {
       throw new ReaderError(422, '群 ID 无效')
     }
-    this.send(reference, res, group)
+    this.logs.readStep('roster_members', () => this.send(reference, res, group), count => count)
   }
 
   private send(reference: unknown, res: Response, groupId?: string) {
@@ -214,6 +216,7 @@ export class RosterExportController {
     const filename = peopleFileHeader(rosterFilename(owner, rows.length, group), !!groupId)
     res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': filename, 'Cache-Control': 'no-store' })
     res.send(rosterCsv(rows, groupId))
+    return rows.length
   }
 }
 

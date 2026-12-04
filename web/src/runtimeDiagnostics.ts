@@ -20,9 +20,14 @@ export interface RuntimeLogEvent {
   provider: string | null
   delivery_id: number | null
   error_type: string | null
+  error_code?: string
+  count?: number
+  request_bytes?: number
+  response_bytes?: number
   duration_ms: number | null
   run_id?: string
   operation_id?: string
+  phase?: 'request' | 'result' | 'error'
   payload_bytes?: number
 }
 
@@ -52,13 +57,15 @@ export function diagnosticPrompt(detail: RuntimeLogDetail, pageUrl: string, json
   const trace = e.trace_id || e.http_request_id
   const rawUrls = e.payload_bytes != null && jsonUrl.includes('/runtime-logs/')
     ? [
-      '此事件原文 ' + jsonUrl + '/payload',
-      '原文存在下一页时，将 next_offset 作为 offset 继续读取。',
+      '此事件详情 ' + jsonUrl + '/payload',
+      '详情存在下一页时，将 next_offset 作为 offset 继续读取。',
     ]
     : []
   const facts = [
     e.timestamp || '时间未知', e.module, e.stage, e.event, e.summary, e.provider, e.model, e.error_type, e.business_status,
     e.http_status != null && 'HTTP ' + e.http_status,
+    e.error_code,
+    e.count != null && '处理数量 ' + e.count,
     e.duration_ms != null && e.duration_ms + ' ms',
     e.step && '步骤 ' + e.step,
     e.step_during_ms != null && '单步 ' + e.step_during_ms + ' ms',
@@ -69,7 +76,7 @@ export function diagnosticPrompt(detail: RuntimeLogDetail, pageUrl: string, json
     '事件页面 ' + pageUrl,
     '只读 JSON ' + jsonUrl,
     ...(trace ? ['同链路运行日志 ' + jsonUrl.replace(/\/[^/]+$/, '') + '?trace_id=' + encodeURIComponent(trace),
-      '同链路列表用 next_cursor 分页；只关联相同 trace_id 的请求步骤。'] : []),
+      '同链路列表用 next_cursor 分页。请关联相同 trace_id 的请求和后台步骤。'] : []),
     ...rawUrls,
     '工作台记录 ' + facts,
     ...eventReferences(e).map(ref => ref.label + ' ' + ref.value),

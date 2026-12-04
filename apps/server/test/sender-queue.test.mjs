@@ -1,24 +1,27 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import test from 'node:test'
+import { RuntimeLogService } from '../dist/runtime-logs.js'
 import { SenderJobsService } from '../dist/sender-jobs.js'
 
 async function sandbox(t, transport) {
   const temp = await realpath(tmpdir())
   const dataDir = await mkdtemp(join(temp, 'wechat-sender-test-'))
   assert.match(relative(temp, dataDir), /^wechat-sender-test-[a-z0-9]+$/i)
+  const logs = new RuntimeLogService(dataDir)
   const service = new SenderJobsService(
-    { dataDir }, {}, { status: async () => ({ connected: true }) }, { send: transport },
+    { dataDir }, {}, { status: async () => ({ connected: true }) }, { send: transport }, logs,
   )
   t.after(async () => {
-    service.onApplicationShutdown()
+    service.beforeApplicationShutdown()
+    await logs.onApplicationShutdown()
     await rm(dataDir, { recursive: true, force: true })
   })
-  return service
+  return { service, logs }
 }
 
 function job(messages) {
@@ -40,7 +43,7 @@ async function terminal(service, id) {
 
 test('uses a durable idempotent queue and resolves a validated staged attachment', async t => {
   const calls = []
-  const service = await sandbox(t, async (request, progress) => {
+  const { service } = await sandbox(t, async (request, progress) => {
     calls.push(request)
     progress('设备替身准备完成')
     return { ok: true, uncertain: false, sent: request.messages.length }
@@ -63,7 +66,7 @@ test('uses a durable idempotent queue and resolves a validated staged attachment
 
 test('blocks automatic whole-job retry when delivery may have reached the phone', async t => {
   let called = 0
-  const service = await sandbox(t, async () => {
+  const { service } = await sandbox(t, async () => {
     called++
     return { ok: false, uncertain: true, sent: 1, error: '设备结果待核对' }
   })
@@ -73,4 +76,43 @@ test('blocks automatic whole-job retry when delivery may have reached the phone'
   assert.equal(state.status, 'uncertain')
   assert.throws(() => service.retry(request.request_id), { status: 409 })
   assert.equal(called, 1)
+})
+
+test('keeps each queued sender job on its submitting trace and creates a new trace for retry', async t => {
+  const privateProgress = '设备进度包含个人名字'
+  const privateError = '设备错误包含私密详情'
+  const privateText = '测试消息正文不应写入摘要'
+  let executions = 0
+  const { service, logs } = await sandbox(t, async (_request, progress) => {
+    progress(privateProgress)
+    if (++executions === 1) return { ok: false, uncertain: false, sent: 0, error: privateError }
+    return { ok: true, uncertain: false, sent: 1 }
+  })
+  const submit = () => {
+    const request = job([{ type: 'text', text: privateText }])
+    return logs.withBusinessTrace(() => {
+      service.queue(request)
+      return { id: request.request_id, trace: logs.currentTraceId() }
+    }, { fresh: true })
+  }
+  const first = submit()
+  const next = submit()
+  assert.notEqual(first.trace, next.trace)
+  assert.equal((await terminal(service, first.id)).status, 'failed')
+  assert.equal((await terminal(service, next.id)).status, 'completed')
+  const retry = logs.withBusinessTrace(() => ({ id: service.retry(first.id).request_id, trace: logs.currentTraceId() }), { fresh: true })
+  assert.notEqual(retry.trace, first.trace)
+  assert.equal((await terminal(service, retry.id)).status, 'completed')
+  await logs.onApplicationShutdown()
+  const disk = await readFile(logs.writer.path, 'utf8')
+  assert.ok(!disk.includes(privateProgress) && !disk.includes(privateError) && !disk.includes(privateText))
+  const events = (await logs.events()).filter(event => event.event === 'sender_job')
+  for (const { id, trace } of [first, next, retry]) {
+    const matching = events.filter(event => event.job_id === id && event.trace_id === trace)
+    assert.ok(matching.some(event => event.business_status === 'queued'))
+    assert.ok(matching.some(event => event.business_status === 'running' && typeof event.step_during_ms === 'number'))
+    const final = matching.find(event => event.business_status === (id === first.id ? 'failed' : 'completed'))
+    assert.ok(final && typeof final.total_during_ms === 'number')
+  }
+  assert.ok(events.some(event => event.job_id === first.id && event.trace_id === retry.trace))
 })

@@ -235,21 +235,26 @@ function formatTime(iso: string | null) {
             <dt>日志级别</dt><dd>{{ visibleDetail.event.level.toUpperCase() }}{{ visibleDetail.event.failed ? ' · 异常' : '' }}</dd>
             <template v-if="visibleDetail.event.model"><dt>模型</dt><dd>{{ visibleDetail.event.model }}</dd></template>
             <template v-if="visibleDetail.event.error_type"><dt>错误类型</dt><dd>{{ visibleDetail.event.error_type }}</dd></template>
+            <template v-if="visibleDetail.event.error_code"><dt>错误码</dt><dd><code>{{ visibleDetail.event.error_code }}</code></dd></template>
             <template v-if="visibleDetail.event.http_status != null"><dt>HTTP 状态</dt><dd>{{ visibleDetail.event.http_status }}</dd></template>
             <template v-if="visibleDetail.event.business_status"><dt>业务状态</dt><dd>{{ visibleDetail.event.business_status }}</dd></template>
-            <template v-if="visibleDetail.event.duration_ms != null"><dt>{{ visibleDetail.event.event === 'http_request' ? 'HTTP 总耗时' : '耗时' }}</dt><dd>{{ visibleDetail.event.duration_ms }} ms</dd></template>
+            <template v-if="visibleDetail.event.count != null"><dt>处理数量</dt><dd>{{ visibleDetail.event.count }}</dd></template>
+            <template v-if="visibleDetail.event.request_bytes != null"><dt>请求正文长度</dt><dd>{{ visibleDetail.event.request_bytes }} 字节</dd></template>
+            <template v-if="visibleDetail.event.response_bytes != null"><dt>响应正文长度</dt><dd>{{ visibleDetail.event.response_bytes }} 字节</dd></template>
+            <template v-if="visibleDetail.event.duration_ms != null && visibleDetail.event.step_during_ms == null && visibleDetail.event.total_during_ms == null"><dt>耗时</dt><dd>{{ visibleDetail.event.duration_ms }} ms</dd></template>
             <template v-if="visibleDetail.event.step"><dt>读取步骤</dt><dd><code>{{ visibleDetail.event.step }}</code></dd></template>
             <template v-if="visibleDetail.event.step_during_ms != null"><dt>单步耗时</dt><dd>{{ visibleDetail.event.step_during_ms }} ms</dd></template>
             <template v-if="visibleDetail.event.total_during_ms != null"><dt>链路累计耗时</dt><dd>{{ visibleDetail.event.total_during_ms }} ms</dd></template>
             <template v-for="ref in eventReferences(visibleDetail.event)" :key="ref.label"><dt>{{ ref.label }}</dt><dd><code>{{ ref.value }}</code></dd></template>
           </dl>
           <div class="detail-links"><a :href="jsonUrl" target="_blank" rel="noopener noreferrer">打开只读 JSON ↗</a>
-            <RouterLink v-if="visibleDetail.event.trace_id || visibleDetail.event.http_request_id" :to="{ path: '/runtime-logs', query: { trace_id: visibleDetail.event.trace_id || visibleDetail.event.http_request_id } }">查看完整请求链路 →</RouterLink>
+            <RouterLink v-if="visibleDetail.event.trace_id || visibleDetail.event.http_request_id" :to="{ path: '/runtime-logs', query: { trace_id: visibleDetail.event.trace_id || visibleDetail.event.http_request_id } }">查看完整链路 →</RouterLink>
             <RouterLink v-if="visibleDetail.event.trace_id || visibleDetail.event.http_request_id" :to="{ path: '/runtime-logs', query: { source: 'business', trace_id: visibleDetail.event.trace_id || visibleDetail.event.http_request_id } }">查看链路业务记录 →</RouterLink>
-            <RouterLink v-if="visibleDetail.event.job_id" :to="{ path: '/sender-history', query: { job: visibleDetail.event.job_id } }">查看发送任务 →</RouterLink></div>
-          <section v-if="visibleDetail.event.payload_bytes != null" class="related" aria-label="业务原文">
-            <h3>业务原文</h3>
-            <button v-if="!payload" type="button" class="ghost" :disabled="payloadBusy" @click="loadPayload()">{{ payloadBusy ? '读取中…' : '查看原文' }}</button>
+            <RouterLink v-if="visibleDetail.event.job_id && !visibleDetail.event.event.startsWith('export_')" :to="{ path: '/sender-history', query: { job: visibleDetail.event.job_id } }">查看发送任务 →</RouterLink></div>
+          <section v-if="visibleDetail.event.payload_bytes != null || visibleDetail.event.phase" class="related" aria-label="业务详情">
+            <h3>业务详情</h3>
+            <p v-if="visibleDetail.event.payload_bytes == null" class="empty">这条记录仅保留摘要。</p>
+            <button v-else-if="!payload" type="button" class="ghost" :disabled="payloadBusy" @click="loadPayload()">{{ payloadBusy ? '读取中…' : '查看详情' }}</button>
             <p v-if="payloadError" class="error" role="alert">{{ payloadError }}</p>
             <template v-if="payload">
               <p><small>第 {{ payloadOffset + 1 }} 至 {{ payload.next_offset ?? payload.total_bytes }} 字节，共 {{ payload.total_bytes }} 字节</small></p>

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempDisposableSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3-multiple-ciphers'
 import { startServer } from '../dist/main.js'
+import { RuntimeLogService } from '../dist/runtime-logs.js'
 
 test('Node plugin preview follows the workbench REST contract and protects attachment scope', async t => {
   const prefix = fileURLToPath(new URL('../../../debug/plugin-http-fixture-', import.meta.url))
@@ -61,8 +62,9 @@ test('Node plugin preview follows the workbench REST contract and protects attac
   assert.equal(plugins.items.find(row => row.id === 'example_receipt').runtime, 'node')
   assert.deepEqual(plugins.issues, [])
 
+  const privateSetting = 'plugin-settings-secret-synthetic'
   const saved = await request(`user-plugins/example_receipt?${listingQuery}`, 'PUT',
-    { enabled: true, settings: { heading: '安装版回执' } })
+    { enabled: true, settings: { heading: '安装版回执', private_setting: privateSetting } })
   assert.equal(saved.status, 200)
   assert.ok((await saved.json()).enabled)
 
@@ -84,4 +86,29 @@ test('Node plugin preview follows the workbench REST contract and protects attac
   assert.match(await file.text(), /^安装版回执/)
   assert.equal((await request(`${resource}result.json?account_ref=${account}`, 'GET')).status, 404)
   assert.equal((await request(`${resource}${filePath}?account_ref=${'0'.repeat(24)}`, 'GET')).status, 409)
+
+  const trace = response.headers.get('x-trace-id')
+  const logs = `${base}/api/runtime-logs`
+  const logResponse = await fetch(`${logs}?source=business&trace_id=${trace}`)
+  assert.equal(logResponse.status, 200)
+  const { items } = await logResponse.json()
+  assert.equal(items.length, 2)
+  const requestEvent = items.find(item => item.event === 'user_plugin.preview.request')
+  const resultEvent = items.find(item => item.event === 'user_plugin.preview.result')
+  assert.equal(requestEvent.job_id, result.run_id)
+  assert.equal(resultEvent.job_id, result.run_id)
+  const payload = async event => (await (await fetch(`${logs}/${event.id}/payload`)).json()).text
+  const input = await payload(requestEvent)
+  assert.match(input, /模拟消息\n生成回执/)
+  const output = await payload(resultEvent)
+  assert.match(output, /安装版回执已生成。/)
+  assert.match(output, /生成 2 项操作/)
+  for (const text of [input, output]) {
+    assert.ok(!text.includes(result.operations[1].attachment.path))
+    assert.ok(!text.includes(privateSetting))
+  }
+  await app.get(RuntimeLogService).writer.close()
+  const persisted = readFileSync(join(profile, 'logs', 'server.log'), 'utf8')
+  assert.match(persisted, /user_plugin\.preview/)
+  assert.doesNotMatch(persisted, /安装版回执|生成回执|plugin-settings-secret-synthetic/)
 })

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, Inject, Injectable, Param, Post } from '@nestjs/common'
+import { Body, Controller, Get, HttpCode, Inject, Injectable, Optional, Param, Post } from '@nestjs/common'
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
@@ -9,6 +9,7 @@ import { delimiter, isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { serverSettings, type ServerSettings } from './reader-state.js'
 import { ReaderError, record } from './sqlcipher-reader.js'
+import { RuntimeLogService } from './runtime-logs.js'
 
 export type AdbResult = { code: number; stdout: string; bytes?: Buffer }
 type AdbOptions = { timeoutMs: number; input?: string; binary?: boolean; maxBytes?: number }
@@ -157,15 +158,42 @@ export class DeviceBridge {
     @Inject(serverSettings) private readonly settings: ServerSettings,
     @Inject(adbRunner) private readonly run: AdbRunner,
     @Inject(adbLocator) private readonly findAdb: AdbLocator,
+    @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
   ) {}
 
   private async inventory(adb: string) {
+    const startedAt = performance.now()
     try {
       const result = await this.run(adb, ['devices', '-l'], { timeoutMs: 6000 })
-      return result.code === 0 ? parseDevices(result.stdout) : []
-    } catch {
-      return []
+      if (result.code === 0) return parseDevices(result.stdout)
+      this.logs?.lifecycle({ module: '手机连接', event: 'adb_inventory', stage: '设备查询失败', status: 'failed', startedAt })
+    } catch (error) {
+      this.logs?.lifecycle({ module: '手机连接', event: 'adb_inventory', stage: '设备查询失败', startedAt, error })
     }
+    return []
+  }
+
+  private async recordWireless<T>(
+    operation: 'adb_pair' | 'adb_connect' | 'adb_restart',
+    stage: string,
+    action: () => Promise<T>,
+    count?: (result: T) => number,
+  ) {
+    const logs = this.logs
+    if (!logs) return action()
+    return logs.withBusinessTrace(async () => {
+      const startedAt = performance.now()
+      const input = { module: '手机连接', event: operation, stage, startedAt }
+      logs.lifecycle({ ...input, status: 'running' })
+      try {
+        const result = await action()
+        logs.lifecycle({ ...input, status: 'completed', count: count?.(result) })
+        return result
+      } catch (error) {
+        logs.lifecycle({ ...input, status: 'failed', error })
+        throw error
+      }
+    })
   }
 
   async devices() {
@@ -219,11 +247,15 @@ export class DeviceBridge {
   }
 
   private async services(adb: string) {
+    const startedAt = performance.now()
     try {
-      return parseServices(await this.run(adb, ['mdns', 'services'], { timeoutMs: 2000 }))
-    } catch {
-      return []
+      const result = await this.run(adb, ['mdns', 'services'], { timeoutMs: 2000 })
+      if (result.code === 0) return parseServices(result)
+      this.logs?.lifecycle({ module: '手机连接', event: 'adb_discovery', stage: '设备发现失败', status: 'failed', startedAt })
+    } catch (error) {
+      this.logs?.lifecycle({ module: '手机连接', event: 'adb_discovery', stage: '设备发现失败', startedAt, error })
     }
+    return []
   }
 
   private async discover(adb: string, host: string) {
@@ -274,16 +306,18 @@ export class DeviceBridge {
     const address = addressFromBody(body)
     const code = (body as Record<string, unknown>).code
     if (typeof code !== 'string' || !/^\d{6}$/.test(code)) throw new ReaderError(422, '配对码应为六位数字')
-    return this.exclusive(async () => this.wireless(await this.adb(), address, code))
+    return this.recordWireless('adb_pair', '配对手机',
+      () => this.exclusive(async () => this.wireless(await this.adb(), address, code)), result => result.device_count)
   }
 
   connect(body: unknown) {
     const address = addressFromBody(body)
-    return this.exclusive(async () => this.wireless(await this.adb(), address))
+    return this.recordWireless('adb_connect', '连接手机',
+      () => this.exclusive(async () => this.wireless(await this.adb(), address)), result => result.device_count)
   }
 
   restart() {
-    return this.exclusive(async () => {
+    return this.recordWireless('adb_restart', '重启 ADB', () => this.exclusive(async () => {
       const adb = await this.adb()
       try {
         await this.run(adb, ['kill-server'], { timeoutMs: 10_000 })
@@ -298,7 +332,7 @@ export class DeviceBridge {
       }
       const devices = await this.inventory(adb)
       return { connected: devices.filter(device => device.state === 'device').length === 1 }
-    })
+    }))
   }
 
   async qr() {
@@ -322,7 +356,8 @@ export class DeviceBridge {
         throw new ReaderError(410, '二维码已失效，请重新生成')
       }
       if (!found) return { status: 'waiting' as const }
-      const paired = await this.wireless(adb, found, pending.password)
+      const paired = await this.recordWireless('adb_pair', '扫码配对手机',
+        () => this.wireless(adb, found, pending.password), result => result.device_count)
       if (this.activeQr === pending) this.activeQr = undefined
       return { status: 'paired' as const, ...paired }
     })

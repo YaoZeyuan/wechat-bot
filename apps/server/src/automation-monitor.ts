@@ -12,8 +12,10 @@ import { aiChatConfiguration, createAutomationDatabase, inheritedSettings, store
 import { GroupPoller, PollingScheduler } from './automation-polling.js'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
 import { groupSummaryAttachment } from './report-previews.js'
+import { RuntimeLogService } from './runtime-logs.js'
 import { SenderJobsService } from './sender-jobs.js'
 import { ReaderError } from './sqlcipher-reader.js'
+import { runLoggedUserPlugin } from './user-plugins.js'
 
 const supportedBuiltins = new Set(['self_intro', 'group_order', 'ai_chat', 'member_review', 'chat_summary'])
 const builtinIds = ['chat_trial', 'group_order', 'member_review', 'ai_chat', 'chat_summary', 'self_intro', 'activity_stats']
@@ -135,6 +137,7 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     @Inject(ReaderState) private readonly readerState: ReaderState,
     @Inject(SenderJobsService) private readonly sender: SenderJobsService,
     @Optional() @Inject(automaticSummary) private readonly buildSummary: typeof groupSummaryAttachment = groupSummaryAttachment,
+    @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
   ) {
     this.#dataDir = settings.dataDir
     this.#db = createAutomationDatabase(settings.dataDir)
@@ -149,7 +152,9 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
         INSERT INTO reader_cursors VALUES (?, ?) ON CONFLICT(group_id) DO UPDATE SET message_id=excluded.message_id
       `).run(key, value)),
     })
-    this.#scheduler = new PollingScheduler((active, signal) => this.#runCycle(active, signal))
+    this.#scheduler = new PollingScheduler((active, signal) => this.logs
+      ? this.logs.withBusinessTrace(() => this.#runLoggedCycle(active, signal), { fresh: true })
+      : this.#runCycle(active, signal))
   }
 
   #withQueue<T>(action: (db: DatabaseSync) => T) {
@@ -187,6 +192,7 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
 
   @Put('status')
   async configure(@Body() body: unknown) {
+    const startedAt = performance.now()
     this.#init()
     if (!isSettings(body) || typeof body.enabled !== 'boolean'
       || (body.interval_seconds != null && (typeof body.interval_seconds !== 'number' || !Number.isInteger(body.interval_seconds)
@@ -206,7 +212,25 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     })
     this.#scheduler.configure(body.enabled, interval)
     if (!body.enabled) await this.#scheduler.stop()
+    this.logs?.lifecycle({ module: 'automation', event: 'automation.poll', stage: 'configure',
+      status: body.enabled ? 'enabled' : 'disabled', startedAt })
     return this.status()
+  }
+
+  async #runLoggedCycle(active: () => boolean, signal: AbortSignal) {
+    const startedAt = performance.now()
+    const previousError = this.#scheduler.status().error
+    try {
+      const succeeded = await this.#runCycle(active, signal)
+      if (succeeded && previousError) this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
+        stage: 'cycle', status: 'recovered', startedAt })
+      return succeeded
+    } catch (error) {
+      const currentError = error instanceof ReaderError ? error.message : '监听读取失败'
+      if (active() && currentError !== previousError) this.logs?.lifecycle({ module: 'automation',
+        event: 'automation.poll', stage: 'cycle', status: 'failed', startedAt, error })
+      throw error
+    }
   }
 
   async #runCycle(active: () => boolean, signal: AbortSignal) {
@@ -229,11 +253,11 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
         accountRef: reader.accountRef,
         page: (groupId: string, offset: number, limit: number) => reader.history(groupId, { offset, limit }).items,
       }
-      await this.#poller.poll(source, plan.groupId, async (event, quotes) => {
+      const dispatch: Parameters<GroupPoller['poll']>[2] = async (event, quotes) => {
         for (const { plugin, settings } of plan.user) {
           if (!stillSelected()) return
           if (plugin.manifest.triggers.includes(event.text.trim())) {
-            await this.#plugins.execute(plugin, reader.accountRef, event, settings, false)
+            await runLoggedUserPlugin(this.logs, this.#plugins, plugin, reader.accountRef, event, settings, false)
           }
         }
         if (!stillSelected()) return
@@ -256,7 +280,19 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
           }, event, order.admin_ids.map(String), Date.now() / 1_000)
           if (text !== null && stillSelected()) this.#queueText(reader, event, 'group_order', text, suppressSend)
         }
-      }, { botId: bot, active: stillSelected })
+      }
+      const startedAt = performance.now()
+      const count = await this.#poller.poll(source, plan.groupId, (event, quotes) => this.logs
+        ? this.logs.withBusinessTrace(() => dispatch(event, quotes), { fresh: true })
+        : dispatch(event, quotes), {
+        botId: bot, active: stillSelected,
+        onRead: (startedAt, count) => this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
+          stage: 'read_history', status: 'completed', startedAt, count }),
+        onReset: () => this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
+          stage: 'cursor', status: 'reset', startedAt }),
+      })
+      if (count) this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
+        stage: 'process_messages', status: 'completed', startedAt, count })
     }
     return plans.length > 0 && stillSelected()
   }
@@ -293,8 +329,12 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
         const name = event.author?.remark || event.author?.username || event.author?.group_nickname || ''
         let text: string
         try {
-          const reply = await completeModel(route, route.model, route.provider, formatQuestion(question, name, quotes ?? []),
-            plan.chat.system, { signal })
+          const prompt = formatQuestion(question, name, quotes ?? [])
+          const systemPrompt = plan.chat.system
+          const complete = () => completeModel(route, route.model, route.provider, prompt, systemPrompt, { signal })
+          const reply = await (this.logs ? this.logs.model({
+            source: 'ai_chat', jobId: id, provider: route.provider, model: route.model.id, prompt, systemPrompt,
+          }, complete) : complete())
           text = `${reply.answer}\n\n🕛模型:${reply.model}; 耗时${Math.round(reply.seconds)} 秒`
         } catch (error) {
           if (!(error instanceof ChatError)) throw error
@@ -321,7 +361,10 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     try {
       message = await replyToReview(source, prompt => {
         signal.throwIfAborted()
-        return completeModel(model, { id: model.model, thinking }, model.provider, prompt, '', { signal })
+        const complete = () => completeModel(model, { id: model.model, thinking }, model.provider, prompt, '', { signal })
+        return this.logs ? this.logs.model({
+          source: 'member_review', jobId: id, provider: model.provider, model: model.model, prompt,
+        }, complete) : complete()
       }, event, id, command, settings)
     } catch (error) {
       if (!active()) return
@@ -343,8 +386,21 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     const message = typeof reply === 'string' ? { type: 'text', text: reply } : reply
     const job = this.#delivery(reader, event, plugin, [{ ...message, mentions: 'mentions' in message
       ? message.mentions?.map(member => ({ ...member, remark: member.remark ?? undefined })) : [] }], suppressSend)
-    if (generationFailure) this.sender.recordGenerationFailure(job, plugin, generationFailure)
-    else this.sender.queue(job, plugin)
+    this.#queueJob(job, plugin, generationFailure)
+  }
+
+  #queueJob(job: { request_id: string }, plugin: string, generationFailure?: string) {
+    const startedAt = performance.now()
+    const details = { module: plugin, event: 'automation.dispatch', jobId: job.request_id, startedAt }
+    try {
+      if (generationFailure) this.sender.recordGenerationFailure(job, plugin, generationFailure)
+      else this.sender.queue(job, plugin)
+      this.logs?.lifecycle({ ...details, stage: generationFailure ? 'generate_reply' : 'queue_reply',
+        status: generationFailure ? 'failed' : 'queued' })
+    } catch (error) {
+      this.logs?.lifecycle({ ...details, stage: 'queue_reply', status: 'failed', error })
+      throw error
+    }
   }
 
   async #summaryReply(reader: ChatReader, event: UserPluginEvent, active: () => boolean, signal: AbortSignal, suppressSend: boolean) {
@@ -364,10 +420,13 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
       if (done()) this.#queueText(reader, event, plugin, '最小梳理50条，请检查后重试', suppressSend)
       return
     }
+    const startedAt = performance.now()
     try {
-      const report = await this.buildSummary(reader, this.#dataDir, event, signal)
+      const report = await this.buildSummary(reader, this.#dataDir, event, signal, { logs: this.logs, jobId: id })
       if (!report || !done()) return
       this.sender.stageGeneratedPdf(id, report.filename, report.bytes)
+      this.logs?.lifecycle({ module: plugin, event: 'automation.dispatch', stage: 'stage_pdf',
+        status: 'completed', jobId: id, startedAt })
     } catch (error) {
       if (done()) {
         const reason = error instanceof ChatError || error instanceof RangeError || error instanceof ReaderError
@@ -376,7 +435,7 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
       }
       return
     }
-    this.sender.queue(this.#delivery(reader, event, plugin, [{ type: 'file', asset_id: id }], suppressSend), plugin)
+    this.#queueJob(this.#delivery(reader, event, plugin, [{ type: 'file', asset_id: id }], suppressSend), plugin)
   }
 
   #delivery(reader: ChatReader, event: UserPluginEvent, plugin: string, messages: unknown[], suppressSend: boolean) {

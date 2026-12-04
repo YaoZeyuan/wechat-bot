@@ -11,7 +11,7 @@ import type { Response } from 'express'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
 import { ReaderError, record } from './sqlcipher-reader.js'
 import { boundedText } from './history-query.js'
-import type { ChatWorkerInput } from './chat-export-worker.js'
+import type { ChatExportStep, ChatWorkerInput } from './chat-export-worker.js'
 import { RuntimeLogService } from './runtime-logs.js'
 
 type ExportStatus = 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
@@ -24,10 +24,24 @@ type Job = {
   first_date?: string; last_date?: string
   image_progress?: object
 }
-type WorkerMessage = {
+type WorkerResult = {
   type: 'progress' | 'complete' | 'error'; count?: number; missing_media?: number; image_progress?: object
   first_date?: string; last_date?: string; message?: string
 }
+const CHAT_EXPORT_STEPS: Record<ChatExportStep['step'], string> = {
+  prepare: '准备导出工作线程',
+  read_decode: '查询与解码消息批次',
+  media_metadata: '批量读取媒体索引',
+  media_files: '处理图片、头像与卡片',
+  render_write: '渲染与写入消息批次',
+  write_output: '合并文本文件',
+  archive: '压缩 HTML 归档',
+}
+const MOMENTS_PHASES = {
+  scanning: '查询动态与检查图片缓存',
+  downloading: '下载朋友圈图片',
+  done: '渲染与压缩朋友圈归档',
+} as const
 const ROOT = 'exports'
 const DATE = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 const units = { day: 0, week: 0, month: 1, quarter: 3, halfyear: 6, year: 12 } as const
@@ -150,8 +164,11 @@ export class ChatExportService implements OnApplicationShutdown {
         const job = JSON.parse(String(row.metadata)) as Job
         if (job.status === 'queued') continue
         const artifact = this.output(job)
-        if (job.status === 'running' && existsSync(artifact)) this.save({ ...job, path: artifact, status: 'completed' })
-        else this.save({ ...job, status: job.status === 'cancelling' ? 'cancelled' : 'failed', error: '上次导出中断，可重新发起。' })
+        const recovered: Job = job.status === 'running' && existsSync(artifact)
+          ? { ...job, path: artifact, status: 'completed' }
+          : { ...job, status: job.status === 'cancelling' ? 'cancelled' : 'failed', error: '上次导出中断，可重新发起。' }
+        this.save(recovered)
+        this.logStep(job, '恢复上次导出', { status: recovered.status, count: job.count })
       }
       if (prior.some(row => (JSON.parse(String(row.metadata)) as Job).status === 'queued')) this.schedule()
       return db
@@ -179,6 +196,35 @@ export class ChatExportService implements OnApplicationShutdown {
   private transition(job: Job, status: Exclude<ExportStatus, 'cancelling'>) {
     this.save({ ...job, status })
     this.logs.exportJob(job.request_id, job.id, job.kind, status, job.created_at)
+  }
+
+  private logStep(job: Job, stage: string, step: {
+    status?: string; startedAt?: number; durationMs?: number; count?: number; error?: unknown
+  } = {}) {
+    if (!job.request_id) return
+    const duration = step.durationMs ?? (step.startedAt === undefined ? undefined : performance.now() - step.startedAt)
+    this.logs.lifecycle({
+      ...step, module: job.kind === 'moments' ? '朋友圈导出' : '聊天导出',
+      event: 'export_step', stage, jobId: job.id, traceId: job.request_id,
+      durationMs: duration, totalDurationMs: Math.max(duration ?? 0, Date.now() - Date.parse(job.created_at)),
+    })
+  }
+
+  private publish(job: Job, result: WorkerResult, partial: string, target: string) {
+    const startedAt = performance.now()
+    let moved = false
+    try {
+      renameSync(partial, target)
+      moved = true
+      this.transition({ ...job, path: target, count: result.count ?? job.count,
+        total_count: result.count ?? job.count, missing_media: result.missing_media ?? 0,
+        first_date: result.first_date, last_date: result.last_date }, 'completed')
+      this.logStep(job, '发布导出文件', { startedAt, count: result.count })
+    } catch (error) {
+      this.logStep(job, '发布导出文件', { startedAt, error })
+      // If the file moved successfully, startup recovery can reconcile the job index.
+      if (!moved) this.transition({ ...job, error: endOfError(error) }, 'failed')
+    }
   }
 
   private get(id: string, account?: string) {
@@ -239,6 +285,7 @@ export class ChatExportService implements OnApplicationShutdown {
     } else if (job.status === 'running' && this.#active?.id === id) {
       job.status = 'cancelling'
       this.save(job)
+      this.logStep(job, '请求停止工作线程', { status: 'cancelling', count: job.count })
       await this.#active.worker.terminate()
       return visibleJob(this.get(id, account))
     }
@@ -282,8 +329,10 @@ export class ChatExportService implements OnApplicationShutdown {
       if (this.#closed || this.#active) return
       try {
         this.startNext()
-      } catch {
-        // Endpoints report storage failures independently. No background attempt should crash the UI.
+      } catch (error) {
+        this.logs.withBusinessTrace(() => this.logs.lifecycle({
+          module: '导出', event: 'export_scheduler', stage: '读取导出队列', error,
+        }), { fresh: true })
       }
     })
   }
@@ -292,6 +341,7 @@ export class ChatExportService implements OnApplicationShutdown {
     const row = this.index().prepare("SELECT metadata FROM jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1").get()
     if (!row) return
     const job = JSON.parse(String(row.metadata)) as Job
+    const started = performance.now()
     try {
       const target = this.output(job)
       const folder = join(target, '..')
@@ -309,30 +359,61 @@ export class ChatExportService implements OnApplicationShutdown {
       const script = job.kind === 'moments' ? './moments-export-worker.js' : './chat-export-worker.js'
       const worker = new Worker(new URL(script, import.meta.url), { workerData: input })
       this.#active = { worker, id: job.id }
-      let result: WorkerMessage | undefined
-      worker.on('message', (message: WorkerMessage) => {
+      let result: WorkerResult | undefined
+      let momentsPhase: keyof typeof MOMENTS_PHASES = 'scanning'
+      let momentsStarted = performance.now()
+      let momentsCount = 0
+      const logMomentsPhase = (status: string) => this.logStep(job,
+        job.format === 'markdown' ? '查询动态与写入 Markdown' : MOMENTS_PHASES[momentsPhase],
+        { status, startedAt: momentsStarted, count: momentsCount })
+      this.logStep(job, '启动导出工作线程', { startedAt: started })
+      worker.on('message', (message: WorkerResult | ChatExportStep) => {
+        if (message.type === 'step') {
+          this.logStep(job, CHAT_EXPORT_STEPS[message.step], {
+            durationMs: message.durationMs, count: message.count, status: message.failed ? 'failed' : 'completed',
+          })
+          return
+        }
         if (message.type !== 'progress') {
           result = message
           return
         }
+        if (job.kind === 'moments') {
+          const progress = record(message.image_progress) ? message.image_progress : undefined
+          const phase = progress?.phase
+          const finishedImages = ['cached', 'unavailable', 'downloaded', 'failed', 'reused'].reduce((total, key) => {
+            const value = progress?.[key]
+            return typeof value === 'number' ? total + value : total
+          }, 0)
+          if ((phase === 'downloading' || phase === 'done') && phase !== momentsPhase) {
+            momentsCount = momentsPhase === 'downloading' ? finishedImages : message.count ?? momentsCount
+            logMomentsPhase('completed')
+            momentsPhase = phase
+            momentsStarted = performance.now()
+          }
+          momentsCount = momentsPhase === 'downloading' ? finishedImages : message.count ?? momentsCount
+        }
         try {
           const live = this.get(job.id)
           if (live.status === 'running') this.save({ ...live, count: message.count ?? live.count, image_progress: message.image_progress })
-        } catch {
+        } catch (error) {
+          this.logStep(job, '保存导出进度', { error })
           void worker.terminate()
         }
       })
-      worker.on('error', () => { result = { type: 'error' } })
+      worker.on('error', error => {
+        this.logStep(job, '导出工作线程异常', { error })
+        result = { type: 'error' }
+      })
       worker.on('exit', () => {
         try {
           const live = this.get(job.id)
+          if (job.kind === 'moments') logMomentsPhase(live.status === 'cancelling'
+            ? 'cancelled' : result?.type === 'complete' ? 'completed' : 'failed')
           if (live.status === 'cancelling') {
             this.transition(live, 'cancelled')
-          } else if (result?.type === 'complete' && existsSync(partial)) {
-            renameSync(partial, target)
-            this.transition({ ...live, path: target, count: result.count ?? live.count,
-              total_count: result.count ?? live.count, missing_media: result.missing_media ?? 0,
-              first_date: result.first_date, last_date: result.last_date }, 'completed')
+          } else if (result?.type === 'complete') {
+            this.publish(live, result, partial, target)
           } else {
             this.transition({ ...live, error: result?.message || '导出任务中断，可重新发起。' }, 'failed')
           }
@@ -341,14 +422,15 @@ export class ChatExportService implements OnApplicationShutdown {
             rmSync(partial, { force: true })
             if (existsSync(scratch) && realpathSync(scratch) === scratch) rmSync(scratch, { recursive: true, force: true })
           }
-        } catch {
-          // Recovery on startup reconciles the index with any completed output.
+        } catch (error) {
+          this.logStep(job, '结束导出与清理临时文件', { error })
         } finally {
           this.#active = undefined
           this.schedule()
         }
       })
     } catch (error) {
+      this.logStep(job, '启动导出工作线程', { startedAt: started, error })
       this.transition({ ...job, error: endOfError(error) }, 'failed')
       this.schedule()
     }

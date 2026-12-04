@@ -89,17 +89,18 @@ export class ReaderController {
 
   @Get('reader/history/details')
   details(@Query('session_id') sessionId: unknown, @Query('account_ref') accountRef: unknown) {
-    return this.state.selected(ref(accountRef)).conversation(boundedText(sessionId, '会话 ID', 256))
+    return this.logs.readStep('conversation_details', () =>
+      this.state.selected(ref(accountRef)).conversation(boundedText(sessionId, '会话 ID', 256)))
   }
 
   @Get('reader/history/conversations')
   conversations(@Query() query: Record<string, unknown>) {
     const kind = query.kind ?? 'all'
     if (kind !== 'all' && kind !== 'private' && kind !== 'group') throw new ReaderError(422, '会话类型无效')
-    return this.state.selected(ref(query.account_ref)).conversations(
+    return this.logs.readStep('conversation_list', () => this.state.selected(ref(query.account_ref)).conversations(
       boundedText(query.q ?? '', '搜索词', 100, true), kind, numberQuery(query.offset, 0, '偏移量', 0, 100000),
       numberQuery(query.limit, 50, '每页条数', 1, 100),
-    )
+    ), result => result.items.length)
   }
 
   @Get('reader/groups')
@@ -124,12 +125,9 @@ export class ReaderController {
     if (!account && Object.values(filters).some(value => value !== undefined)) {
       throw new ReaderError(422, '筛选消息时必须指定账号引用')
     }
-    const selectionStarted = performance.now()
-    const reader = this.state.selected(account)
-    this.logs.step('account_source', selectionStarted)
+    const reader = this.logs.readStep('account_source', () => this.state.selected(account))
     const sessionId = boundedText(query.session_id, '会话 ID', 256)
-    const queryStarted = performance.now()
-    const result = queryHistory(reader, {
+    const result = this.logs.readStep('message_query', () => queryHistory(reader, {
       sessionId,
       limit: numberQuery(query.limit, 200, '每页条数', 1, 200),
       offset: account ? 0 : numberQuery(query.offset, 0, '偏移量', 0, 100000),
@@ -138,11 +136,9 @@ export class ReaderController {
       end: filters.end == null ? undefined : boundedInt(filters.end, '结束时间', 0, MAX_TIMESTAMP, true),
       cursor: filters.cursor == null ? undefined : boundedText(filters.cursor, '分页游标', MAX_CURSOR),
       measure: (step, started) => this.logs.step(step, started),
-    })
-    this.logs.step('message_query', queryStarted)
-    const mediaStarted = performance.now()
-    const items = result.items.map(item => messageMedia(item, reader.accountRef, sessionId, item.messageId))
-    this.logs.step('media', mediaStarted)
+    }), result => result.items.length)
+    const items = this.logs.readStep('media', () =>
+      result.items.map(item => messageMedia(item, reader.accountRef, sessionId, item.messageId)))
     return { ...result, warnings: [], items }
   }
 
