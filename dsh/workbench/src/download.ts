@@ -9,6 +9,7 @@ const FILE_TYPES = {
   txt: { extension: 'txt', mediaType: 'text/plain; charset=utf-8' },
   html: { extension: 'zip', mediaType: 'application/zip' },
   markdown: { extension: 'md', mediaType: 'text/markdown; charset=utf-8' },
+  csv: { extension: 'csv', mediaType: 'text/csv; charset=utf-8' },
 } as const
 
 type ExportFormat = keyof typeof FILE_TYPES
@@ -17,6 +18,7 @@ type ExportItem = {
   title: string
   format: ExportFormat
   extension: typeof FILE_TYPES[ExportFormat]['extension']
+  filename?: string
 }
 
 function unavailable(status: number, message: string) {
@@ -98,7 +100,10 @@ function completedItem(value: unknown): ExportItem | undefined {
   }
   const format = value.format as ExportFormat
   const title = typeof value.session_name === 'string' ? value.session_name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
-  return { id: value.id, title: title.slice(0, 120) || '聊天记录', format, extension: FILE_TYPES[format].extension }
+  const filename = format === 'csv' && typeof value.download_name === 'string' && value.download_name.length <= 255
+    && /^[^<>:"/\\|?*\u0000-\u001f\u007f]+\.csv$/iu.test(value.download_name) ? value.download_name : undefined
+  return { id: value.id, title: title.slice(0, 120) || '导出文件', format, extension: FILE_TYPES[format].extension,
+    ...(filename ? { filename } : {}) }
 }
 
 export async function listExports(origin: string, signal?: AbortSignal): Promise<{ items: ExportItem[] }> {
@@ -148,11 +153,11 @@ export async function sendExport(origin: string, id: string, request: IncomingMe
       throw unavailable(502, '微信工作台返回了无法领取的文件格式。')
     }
     const disposition = upstream.headers['content-disposition']
-    const attach = /^attachment; filename="wechat-(?:chat|moments)\.(?:txt|md|zip)"(?:; filename\*=UTF-8''[A-Za-z0-9_.~%-]+)?$/
+    const attach = /^attachment; filename="wechat-(?:chat|moments|roster)\.(txt|md|zip|csv)"(?:; filename\*=UTF-8''[A-Za-z0-9_.~%-]+)?$/
     const size = upstream.headers['content-length']
     response.writeHead(200, {
       'Content-Type': mediaType,
-      'Content-Disposition': disposition && disposition.length <= 1_600 && attach.test(disposition)
+      'Content-Disposition': disposition && disposition.length <= 1_600 && attach.exec(disposition)?.[1] === item.extension
         ? disposition : `attachment; filename="wechat-export.${item.extension}"`,
       'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff',

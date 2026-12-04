@@ -26,7 +26,10 @@ function json(response, data, status = 200) {
   response.end(JSON.stringify(data))
 }
 
-async function upstreamFixture(t, { selected = { account_ref: account }, redirect = false } = {}) {
+async function upstreamFixture(t, {
+  selected = { account_ref: account }, redirect = false, exportJob = ready,
+  extension = 'zip', csv = false, contents = docs, attachment = disposition,
+} = {}) {
   let transfers = 0
   const origin = await listening(t, (request, response) => {
     const url = new URL(request.url, 'http://127.0.0.1')
@@ -46,18 +49,18 @@ async function upstreamFixture(t, { selected = { account_ref: account }, redirec
     }
     const base = '/api/reader/exports/chat'
     if (url.pathname === base) {
-      json(response, [ready, { id: waitingId, status: 'running', format: 'txt' }])
+      json(response, [exportJob, { id: waitingId, status: 'running', format: 'txt' }])
     } else if (url.pathname === base + '/' + readyId) {
-      json(response, ready)
+      json(response, exportJob)
     } else if (url.pathname === base + '/' + waitingId) {
       json(response, { id: waitingId, status: 'running', format: 'txt' })
-    } else if (url.pathname === base + '/' + readyId + '/zip') {
+    } else if (url.pathname === base + '/' + readyId + '/' + extension) {
       transfers++
       response.writeHead(200, {
-        'Content-Type': 'application/zip', 'Content-Disposition': disposition,
-        'Content-Length': docs.length, 'X-Private-Upstream-Header': 'private-header',
+        'Content-Type': csv ? 'text/csv; charset=utf-8' : 'application/zip', 'Content-Disposition': attachment,
+        'Content-Length': contents.length, 'X-Private-Upstream-Header': 'private-header',
       })
-      response.end(docs)
+      response.end(contents)
     } else {
       json(response, { message: 'private metadata' }, 404)
     }
@@ -105,6 +108,23 @@ test('relays original binary bytes and filenames for the current account only', 
   const wrongMethod = await fetch(relay + '/' + readyId, { method: 'POST' })
   assert.equal(wrongMethod.status, 405)
   assert.equal(server.transfers(), 1)
+})
+
+test('relays a roster CSV with its original Save As filename and BOM', async t => {
+  const filename = '测试群-成员导出-共1人-导出时间-2026-12-04.csv'
+  const attachment = `attachment; filename="wechat-roster.csv"; filename*=UTF-8''${encodeURIComponent(filename)}`
+  const contents = Buffer.from('\ufeff"群 ID","群昵称"\r\n')
+  const exportJob = { ...ready, format: 'csv', session_name: '测试群', download_name: filename }
+  const server = await upstreamFixture(t, { exportJob, extension: 'csv', csv: true, contents, attachment })
+  assert.deepEqual(await listExports(server.origin), { items: [
+    { id: readyId, title: '测试群', format: 'csv', extension: 'csv', filename },
+  ] })
+  const relay = await relayFixture(t, server.origin)
+  const response = await fetch(relay + '/' + readyId)
+  assert.equal(response.status, 200)
+  assert.equal(response.headers.get('content-disposition'), attachment)
+  assert.equal(response.headers.get('content-type'), 'text/csv; charset=utf-8')
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), contents)
 })
 
 test('rejects unsupported origins and upstream redirects without fetching their targets', async t => {

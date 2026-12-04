@@ -2,7 +2,20 @@
 
 **项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot-hazel.vercel.app/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
 
-## Windows 桌面版迁移预览
+## 在 DSH 中使用微信工作台
+
+准备 Windows x64、DSH Desktop、Node.js 24.14 或更新的 24.x，以及仓库指定的 pnpm 11.25.0。在仓库根目录构建可直接加载的插件目录。
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm build:dsh
+```
+
+在 DSH 的「插件 → 添加插件」中选中 [微信工作台插件](dsh/workbench)。打开侧栏底部的「微信工作台」，点击「启动服务」和「打开内嵌工作台」。在内嵌页面查看聊天、朋友圈或发起导出。文件生成后，可回到插件面板的「导出取件」保存。服务默认监听 `127.0.0.1:8000`，MCP 地址为 `http://127.0.0.1:8000/mcp`。
+
+需要审判、对话或群友档案时，可在同一 DSH 配置中另外加载 [群聊 Agent 插件](dsh/group-chat)。更新已有安装时，先在面板停止服务，再构建并重载插件。 [DSH 迁移与验收](plan/任务列表/任务8-DSH插件托管微信工作台/任务8-完整迁移与验收.md)
+
+## 独立 Windows 桌面版
 
 从仓库根目录运行以下命令。开发环境需要 Node 24.14 或更新的 24.x 和根目录锁定的 pnpm 11.25。Windows 安装包自带运行时。
 
@@ -15,7 +28,11 @@ pnpm package:win
 
 x64 安装包生成在 `apps/desktop/artifacts/`。Windows 微信登录后，从「账号与读取」准备数据，单账号自动选中，多账号可选择。密钥验证通过后按账号保存在本机，后续复用，也支持导入已有逐库清单。数据目录可用 `WECHAT_DATA_DIR` 指定。本机 MCP 默认地址为 `http://127.0.0.1:8000/mcp`。旧版服务占用该端口时，先结束旧版，或在启动前用 `WECHAT_BOT_PORT` 指定其他端口。旧配置可按[演练说明](apps/desktop/README.md)用离线备份验证。
 
-桌面版正分阶段迁移。验收范围及剩余事项见[任务 7](plan/任务列表/任务7-整体迁移为ts与electron方便分发/任务7-实施与验收计划.md)。下文保留 Python 版的操作说明，用于迁移对照。
+独立桌面版的验收基线见[任务 7](plan/任务列表/任务7-整体迁移为ts与electron方便分发/任务7-实施与验收计划.md)。
+
+## Python 版运行说明
+
+以下内容对应旧版服务，可用于核对旧配置和运行流程。
 
 > [!CAUTION]
 > **一定会被封号！**

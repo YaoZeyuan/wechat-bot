@@ -17,6 +17,7 @@ type Authorize = (request: IncomingMessage) => 401 | 403 | undefined
 type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status'>
 type Context = {
   connection: { requestRejection: Authorize }
+  provide(name: 'wechatWorkbench', value: Pick<Service, 'status'>): void
   webServer: {
     register(route: { kind: 'prefix'; path: string; handler: Handler }): () => void
   }
@@ -145,6 +146,7 @@ export function apply(ctx: Context, config: Config = {}) {
   }
   const pluginDirectory = fileURLToPath(new URL('../', import.meta.url))
   const service = new WorkbenchService({ ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir })
+  ctx.provide('wechatWorkbench', { status: () => service.status() })
   ctx.effect(() => {
     const unregister = ctx.webServer.register({
       kind: 'prefix', path: PATH, handler: createWorkbenchRoute(service, request => ctx.connection.requestRejection(request)),

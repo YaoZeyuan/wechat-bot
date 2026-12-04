@@ -120,23 +120,24 @@ test('panel opens the marked DSH browser tab only after the service starts', asy
   assert.equal(button(renderer.view(), '打开内嵌工作台').props.disabled, true)
 })
 
-test('panel loads completed exports automatically and hands a TXT to DSH Desktop Save As', async (t) => {
+test('panel loads completed exports automatically and keeps CSV filenames in DSH Desktop Save As', async (t) => {
   const downloaded = []
   const exportId = 'a'.repeat(32)
+  const filename = '本机账号-联系人-共1人-导出时间-2026-12-04.csv'
   const renderer = session(
     async (path) => {
       if (path === '/wechat-workbench/status') return Response.json(running)
       if (path === '/wechat-workbench/exports') {
-        return Response.json({ items: [{ id: exportId, title: '会话导出', format: 'txt', extension: 'txt' }] })
+        return Response.json({ items: [{ id: exportId, title: '联系人', format: 'csv', extension: 'csv', filename }] })
       }
       assert.equal(String(path), 'dsh-app://app/wechat-workbench/exports/' + exportId + '/download')
-      return new Response('export bytes', { headers: { 'content-type': 'text/plain' } })
+      return new Response('export bytes', { headers: { 'content-type': 'text/csv' } })
     },
     {
       canSaveAs: true,
       async save(source, mode) {
         downloaded.push(mode, source.name, await (await source.read(new AbortController().signal)).text())
-        return { status: 'saved', path: 'test.txt' }
+        return { status: 'saved', path: 'test.csv' }
       },
     },
   )
@@ -147,6 +148,6 @@ test('panel loads completed exports automatically and hands a TXT to DSH Desktop
   await turn()
   button(renderer.view(), '保存文件').props.onClick()
   await turn()
-  assert.deepEqual(downloaded, ['saveAs', '会话导出.txt', 'export bytes'])
+  assert.deepEqual(downloaded, ['saveAs', filename, 'export bytes'])
   assert.match(text(renderer.view()), /文件已保存/)
 })

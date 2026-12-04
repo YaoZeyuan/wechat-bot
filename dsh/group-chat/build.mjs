@@ -47,7 +47,7 @@ if (!checkingOnly) {
     await copyFile(new URL(`./web/${file}`, import.meta.url), new URL(file, output))
   }
   await copyFile(
-    new URL('../../server/plugin/chat_trial/default_rules.txt', import.meta.url),
+    new URL('./resource/default_rules.txt', import.meta.url),
     new URL('./dist/default_rules.txt', import.meta.url),
   )
   await copyFile(

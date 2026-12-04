@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { HistoryClient, ReaderError } from './mcp.js'
@@ -20,6 +22,14 @@ const dayMs = 86_400_000
 const inlineImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp'])
 const MAX_TRACE_DETAIL_LENGTH = 2_000_000
 const MAX_RECENT_RUNS = 12
+
+function defaultDataRoot(desktop: boolean) {
+  if (!desktop) return dataDirectory
+  const appData = join(process.env.LOCALAPPDATA || join(homedir(), '.local', 'share'), 'wechat-bot', 'dsh-group-chat')
+  const sourcePlugin = existsSync(new URL('../src/host.ts', import.meta.url))
+  if (!existsSync(appData) && sourcePlugin && existsSync(dataDirectory)) return dataDirectory
+  return appData
+}
 
 function checkBinding({ accountRef, groupId, source }: {
   accountRef?: unknown; groupId?: unknown; source?: unknown
@@ -281,24 +291,50 @@ async function readPreferences(dataRoot: string): Promise<LocalPreferences | nul
 
 export interface DebugOptions {
   generate: Generate
+  desktop?: boolean
   dataRoot?: string
   realBaseUrl?: string
-  fixtureBaseUrl?: string
+  workbenchStatus?: () => WorkbenchStatus | undefined
+  fixtureBaseUrl?: string | false
   fetchImpl?: typeof fetch
+}
+
+export interface WorkbenchStatus {
+  status: string
+  url?: string
 }
 
 export function createGroupChatDebug({
   generate,
-  dataRoot = process.env.WECHAT_DSH_DATA_DIR || dataDirectory,
-  realBaseUrl = process.env.WECHAT_DSH_READER_URL || 'http://127.0.0.1:8000',
-  fixtureBaseUrl = process.env.WECHAT_DSH_FIXTURE_URL || 'http://127.0.0.1:8149',
+  desktop = false,
+  dataRoot = process.env.WECHAT_DSH_DATA_DIR || defaultDataRoot(desktop),
+  realBaseUrl = process.env.WECHAT_DSH_READER_URL,
+  workbenchStatus,
+  fixtureBaseUrl = process.env.WECHAT_DSH_FIXTURE_URL || (desktop ? false : 'http://127.0.0.1:8149'),
   fetchImpl = globalThis.fetch,
 }: DebugOptions) {
   const plugins = new Map<string, FeatureDefinition>()
   const recentRuns = new Map<string, RunRecord>()
-  const clients = {
-    fixture: new HistoryClient(fixtureBaseUrl, fetchImpl),
-    real: new HistoryClient(realBaseUrl, fetchImpl),
+  const fixture = fixtureBaseUrl ? new HistoryClient(fixtureBaseUrl, fetchImpl) : undefined
+  let real: { address: string; client: HistoryClient } | undefined
+
+  function clientFor(source: GroupBinding['source']): HistoryClient {
+    if (source === 'fixture') {
+      if (!fixture) throw new ReaderError('当前未启用合成群服务', 409)
+      return fixture
+    }
+    let address = realBaseUrl
+    if (!address && (workbenchStatus || desktop)) {
+      const state = workbenchStatus?.()
+      if (state?.status !== 'running' || !state.url) {
+        real = undefined
+        throw new ReaderError('请在微信工作台启动本机服务', 409)
+      }
+      address = state.url
+    }
+    address ||= 'http://127.0.0.1:8000'
+    if (real?.address !== address) real = { address, client: new HistoryClient(address, fetchImpl) }
+    return real.client
   }
 
   return {
@@ -311,25 +347,29 @@ export function createGroupChatDebug({
       return { items: [...plugins.values()].map(({ id, title }) => ({ id, title })) }
     },
     async groups(q = '', { preferDefaults = false } = {}) {
-      const sources = ['fixture', 'real'] as const
+      const sources: GroupBinding['source'][] = fixture ? ['fixture', 'real'] : ['real']
       const [results, preferences] = await Promise.all([
-        Promise.allSettled(sources.map(source => clients[source].groups(q))),
+        Promise.allSettled(sources.map(async source => {
+          const client = clientFor(source)
+          return { client, groups: await client.groups(q) }
+        })),
         preferDefaults && !q ? readPreferences(dataRoot) : null,
       ])
       const items: GroupSummary[] = []
       const warnings: string[] = []
       results.forEach((result, index) => {
         const source = sources[index]
-        if (result.status === 'fulfilled') items.push(...result.value.map(group => ({ ...group, source })))
+        if (result.status === 'fulfilled') items.push(...result.value.groups.map(group => ({ ...group, source })))
         else warnings.push(`${source === 'real' ? '真实群' : '合成群'}：${errorDetails(result.reason).message}`)
       })
-      if (!preferences || results[sources.indexOf('real')].status === 'rejected') return { items, warnings }
+      const realResult = results[sources.indexOf('real')]
+      if (!preferences || realResult.status === 'rejected') return { items, warnings }
       const { groupId, groupName, memberId, memberName } = preferences
       const matchGroup = (group: { id: string; name: string }) => groupId ? group.id === groupId : group.name === groupName
       const listed = groupId ? items.find(group => group.source === 'real' && matchGroup(group)) : null
       const candidates = listed
         ? [listed]
-        : (await clients.real.groups(groupId || groupName || '').catch(() => [])).filter(matchGroup)
+        : (await realResult.value.client.groups(groupId || groupName || '').catch(() => [])).filter(matchGroup)
       if (candidates.length !== 1) return { items, warnings }
       const group: GroupSummary = { ...candidates[0], source: 'real' }
       if (items.some(item => item.source === 'real' && item.accountRef !== group.accountRef)) return { items, warnings }
@@ -343,7 +383,7 @@ export function createGroupChatDebug({
     },
     async members(parameters: Parameters<typeof checkBinding>[0]) {
       const binding = checkBinding(parameters)
-      return { items: await clients[binding.source].members(binding), botId }
+      return { items: await clientFor(binding.source).members(binding), botId }
     },
     async run(body: Record<string, unknown>) {
       const plugin = typeof body?.mode === 'string' ? plugins.get(body.mode) : undefined
@@ -354,7 +394,7 @@ export function createGroupChatDebug({
         || !Array.isArray(mentions) || mentions.some(id => typeof id !== 'string')) {
         throw new ReaderError('请选择发言人并输入要验证的消息', 422)
       }
-      const client = clients[binding.source]
+      const client = clientFor(binding.source)
       const runId = randomUUID()
       const startedAt = Date.now()
       const log = journal(dataRoot, runId)

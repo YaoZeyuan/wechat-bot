@@ -1,9 +1,10 @@
-import { Controller, Get, Inject, Query, Res } from '@nestjs/common'
+import { Body, Controller, Get, Inject, Post, Query, Res } from '@nestjs/common'
 import type { Response } from 'express'
 import { ReaderState } from '../reader/reader-state.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import type { SqlcipherReader } from '../reader/sqlcipher-reader.js'
-import { ReaderError } from '../shared/input.js'
+import { ReaderError, record } from '../shared/input.js'
+import { ChatExportService } from './chat-exports.js'
 
 type Row = Record<string, unknown>
 const CSV_FIELDS = ['id', 'name', 'remark', 'original_name', 'wechat_id'] as const
@@ -193,7 +194,8 @@ export function rosterCsv(rows: Row[], groupId?: string) {
 @Controller('api/reader/exports')
 export class RosterExportController {
   constructor(@Inject(ReaderState) private readonly state: ReaderState,
-              @Inject(RuntimeLogService) private readonly logs: RuntimeLogService) {}
+              @Inject(RuntimeLogService) private readonly logs: RuntimeLogService,
+              @Inject(ChatExportService) private readonly exports: ChatExportService) {}
 
   @Get('contacts')
   contacts(@Query('account_ref') reference: unknown, @Res() res: Response) {
@@ -202,22 +204,42 @@ export class RosterExportController {
 
   @Get('group-members')
   members(@Query('account_ref') reference: unknown, @Query('group_id') group: unknown, @Res() res: Response) {
-    if (typeof group !== 'string' || group.length > 256 || !/^.+@chatroom$/.test(group)) {
-      throw new ReaderError(422, '群 ID 无效')
-    }
-    this.logs.readStep('roster_members', () => this.send(reference, res, group), count => count)
+    this.logs.readStep('roster_members', () => this.send(reference, res, this.groupId(group)), count => count)
   }
 
-  private send(reference: unknown, res: Response, groupId?: string) {
+  @Post('roster')
+  create(@Body() body: unknown, @Res({ passthrough: true }) response: Response) {
+    if (!record(body)) throw new ReaderError(422, '导出参数无效')
+    const groupId = body.group_id === undefined ? undefined : this.groupId(body.group_id)
+    const item = this.logs.readStep(groupId ? 'roster_members' : 'roster_contacts', () => this.prepare(body.account_ref, groupId), item => item.count)
+    return this.exports.createRoster(body.account_ref, item, String(response.getHeader('X-Trace-ID') ?? ''))
+  }
+
+  private groupId(value: unknown) {
+    if (typeof value !== 'string' || value.length > 256 || !/^.+@chatroom$/.test(value)) {
+      throw new ReaderError(422, '群 ID 无效')
+    }
+    return value
+  }
+
+  private prepare(reference: unknown, groupId?: string) {
     if (typeof reference !== 'string' || !/^[0-9a-f]{24}$/.test(reference)) throw new ReaderError(422, '账号引用无效')
     const reader = this.state.selected(reference)
     const rows = groupId ? reader.groupMembers(groupId) : profiles(reader)
     const group = groupId ? { id: groupId, name: reader.conversation(groupId).original_name } : undefined
     const owner = reader.conversation(reader.account).original_name || reader.account
-    const filename = peopleFileHeader(rosterFilename(owner, rows.length, group), !!groupId)
+    const title = group ? group.name || group.id : '联系人'
+    const createdAt = new Date()
+    return { groupId, title, count: rows.length, filename: rosterFilename(owner, rows.length, group, createdAt),
+      csv: rosterCsv(rows, groupId), createdAt }
+  }
+
+  private send(reference: unknown, res: Response, groupId?: string) {
+    const item = this.prepare(reference, groupId)
+    const filename = peopleFileHeader(item.filename, !!groupId)
     res.set({ 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': filename, 'Cache-Control': 'no-store' })
-    res.send(rosterCsv(rows, groupId))
-    return rows.length
+    res.send(item.csv)
+    return item.count
   }
 }
 

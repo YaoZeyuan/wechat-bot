@@ -1,11 +1,11 @@
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { errorDetails } from './contracts.js'
-import { createGroupChatDebug, type DebugOptions } from './debug.js'
+import { createGroupChatDebug, type DebugOptions, type WorkbenchStatus } from './debug.js'
 import { createDshGenerator, DEBUG_SESSION_PREFIX, type DshRuntime } from './runtime.js'
 
 export const name = 'wechat-group-chat-host'
-export const inject = ['webServer', 'agents', 'agentDefaultModel', 'commands', 'sessionLogDeepSeek']
+export const inject = ['webServer', 'connection', 'agents', 'agentDefaultModel', 'commands', 'sessionLogDeepSeek']
 
 const BASE_PATH = '/group-chat'
 const PAGES = new Set(['trial', 'dialogue', 'memory'])
@@ -19,6 +19,7 @@ const LOCAL_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i
 
 type GroupChatDebug = ReturnType<typeof createGroupChatDebug>
 type RouteHandler = (request: IncomingMessage, response: ServerResponse) => Promise<void>
+type Authorize = (request: IncomingMessage) => 401 | 403 | undefined
 type HostConfig = Pick<DebugOptions, 'dataRoot' | 'realBaseUrl' | 'fixtureBaseUrl'>
 type AvailableSessions = (ids: string[]) => Promise<string[]>
 
@@ -34,6 +35,7 @@ interface HostContext extends DshRuntime {
   provide(service: 'groupChatDebug', value: GroupChatDebug): void
   effect(setup: () => () => void | Promise<void>): void
   commands: CommandRegistry
+  connection: { requestRejection: Authorize }
   sessionLogDeepSeek: {
     registerExclusion(exclude: (request: { sessionId: string }) => boolean): () => Promise<void>
   }
@@ -52,6 +54,9 @@ function checkLocalRequest(request: IncomingMessage): void {
   const peer = request.socket?.remoteAddress?.replace(/^::ffff:/, '')
   if (!LOCAL_HOST.test(host) || (peer !== '127.0.0.1' && peer !== '::1')) {
     throw httpError(403, '群聊调试只接受本机访问')
+  }
+  if (request.headers['sec-fetch-site'] === 'cross-site') {
+    throw httpError(403, '请从本机 DSH 的同源验证页面访问')
   }
   if (!request.headers.origin) return
   const origin = URL.parse(request.headers.origin)
@@ -109,13 +114,15 @@ async function sendAsset(response: ServerResponse, file: string, method: string)
   response.end(method === 'HEAD' ? undefined : content)
 }
 
-export function createGroupChatRoute(debug: GroupChatDebug, availableSessions?: AvailableSessions): RouteHandler {
+export function createGroupChatRoute(debug: GroupChatDebug, authorize: Authorize, availableSessions?: AvailableSessions): RouteHandler {
   async function withNativeSessions<T extends { dshSessions: string[] }>(run: T) {
     return availableSessions ? { ...run, nativeSessionIds: await availableSessions(run.dshSessions) } : run
   }
   return async (request, response) => {
     try {
       checkLocalRequest(request)
+      const rejection = authorize(request)
+      if (rejection) throw httpError(rejection, '请在已连接的 DSH 中打开群聊验证')
       const url = readUrl(request)
       const path = url.pathname.slice(BASE_PATH.length)
       const method = request.method
@@ -200,8 +207,10 @@ export function apply(ctx: HostContext, config: HostConfig = {}) {
     : undefined
   const debug = createGroupChatDebug({
     generate: createDshGenerator(ctx),
+    desktop: profile?.name === 'desktop',
     dataRoot: config.dataRoot,
     realBaseUrl: config.realBaseUrl,
+    workbenchStatus: () => (ctx.get('wechatWorkbench') as { status(): WorkbenchStatus } | undefined)?.status(),
     fixtureBaseUrl: config.fixtureBaseUrl,
   })
   ctx.effect(() => ctx.sessionLogDeepSeek.registerExclusion(({ sessionId }) => sessionId.startsWith(DEBUG_SESSION_PREFIX)))
@@ -210,7 +219,7 @@ export function apply(ctx: HostContext, config: HostConfig = {}) {
     kind: 'prefix',
     path: BASE_PATH,
     auth: 'required',
-    handler: createGroupChatRoute(debug, availableSessions),
+    handler: createGroupChatRoute(debug, request => ctx.connection.requestRejection(request), availableSessions),
   }))
   ctx.effect(() => ctx.commands.register({
     name: 'group-chat',

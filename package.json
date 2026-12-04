@@ -11,7 +11,7 @@
     "dev:docs": "pnpm --filter wechat-bot-docs dev",
     "build": "pnpm -r --if-present run build",
     "build:desktop": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter @wechat-bot/desktop run build",
-    "build:dsh": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter dsh-wechat-workbench run build",
+    "build:dsh": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter dsh-wechat-workbench --filter dsh-wechat-group-chat run build",
     "package:dsh": "pnpm build:dsh && pnpm --filter dsh-wechat-workbench package:plugin",
     "test": "pnpm -r --if-present run test",
     "setup:electron": "pnpm --filter @wechat-bot/desktop exec install-electron",

@@ -26,17 +26,24 @@ test('resolves assembled plugin resources and honors an explicit runtime directo
   assert.equal(workbenchRuntime(source, plugin).webDist, join(plugin, 'web'))
 })
 
-test('registers a DSH control route without starting the service', async () => {
+test('exposes read-only service discovery and registers the control route without starting it', async () => {
   let route
   let released = false
   let shutdown
+  let capability
   apply({
     connection: { requestRejection: () => 401 },
+    provide(name, value) {
+      assert.equal(name, 'wechatWorkbench')
+      capability = value
+    },
     effect(setup) { shutdown = setup() },
     webServer: { register(value) { route = value; return () => { released = true } } },
   })
   assert.equal(route.path, '/wechat-workbench')
   assert.equal(typeof route.handler, 'function')
+  assert.deepEqual(Object.keys(capability), ['status'])
+  assert.deepEqual(capability.status(), { status: 'stopped', requestedPort: 8000, checks: { listenerReady: false } })
   await shutdown()
   assert.equal(released, true)
 })

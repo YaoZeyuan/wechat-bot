@@ -10,6 +10,8 @@ description: 查询两项本机只读 MCP 工具的参数、分页、返回值�
 
 默认服务地址是 `http://127.0.0.1:8000/mcp`，传输方式为 Streamable HTTP。请求使用 `POST`、`Content-Type: application/json` 和 JSON-RPC 2.0，每个响应直接返回 JSON。用浏览器地址栏打开会发出 `GET` 并得到 HTTP `405`。
 
+通过 DSH 使用时，先在「微信工作台」面板启动服务。如果更改了监听端口，将面板显示的本机地址加上 `/mcp`。同一 DSH 配置里的群聊 Agent 插件会自动使用工作台当前端口。
+
 | 客户端动作 | 请求方法 | 返回 |
 | --- | --- | --- |
 | 协商协议 | `initialize` | `protocolVersion`、`capabilities` 和 `serverInfo` |

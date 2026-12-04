@@ -11,8 +11,9 @@ interface WechatWorkbenchSnapshot {
 interface WechatWorkbenchExport {
   id: string
   title: string
-  format: 'TXT' | 'HTML · ZIP' | 'Markdown'
-  extension: 'txt' | 'zip' | 'md'
+  format: 'TXT' | 'HTML · ZIP' | 'Markdown' | 'CSV'
+  extension: 'txt' | 'zip' | 'md' | 'csv'
+  filename?: string
 }
 
 interface WechatWorkbenchContext {
@@ -64,6 +65,7 @@ const wechatWorkbenchFormats = {
   txt: { format: 'TXT', extension: 'txt' },
   html: { format: 'HTML · ZIP', extension: 'zip' },
   markdown: { format: 'Markdown', extension: 'md' },
+  csv: { format: 'CSV', extension: 'csv' },
 } as const
 
 function wechatWorkbenchRecord(value: unknown): Record<string, unknown> | undefined {
@@ -123,7 +125,8 @@ function wechatWorkbenchExports(value: unknown): WechatWorkbenchExport[] {
         || !Object.hasOwn(wechatWorkbenchFormats, record.format)) return []
     const format = wechatWorkbenchFormats[record.format as keyof typeof wechatWorkbenchFormats]
     if (record.extension !== format.extension) return []
-    return [{ id: record.id, title: record.title, ...format }]
+    return [{ id: record.id, title: record.title, ...format,
+      filename: format.extension === 'csv' && typeof record.filename === 'string' ? record.filename : undefined }]
   })
 }
 
@@ -335,7 +338,7 @@ wechatWorkbenchLoader.load({
             setExportNotice(undefined)
             try {
               const download = new URL(wechatWorkbenchPath + '/exports/' + encodeURIComponent(item.id) + '/download', window.location.href)
-              const name = item.title.replace(new RegExp('\\.' + item.extension + '$', 'i'), '') + '.' + item.extension
+              const name = item.filename ?? item.title.replace(new RegExp('\\.' + item.extension + '$', 'i'), '') + '.' + item.extension
               const result = await context.fileActions.save({
                 url: download.href,
                 name,

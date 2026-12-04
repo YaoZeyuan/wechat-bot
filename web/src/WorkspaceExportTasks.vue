@@ -3,7 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { dshExportGuidance, isDshWorkbench } from './dshWorkbench'
 import WorkspaceExportStatus from './WorkspaceExportStatus.vue'
 import TroubleshootingLink from './TroubleshootingLink.vue'
-import { ExportRequestError, isChatExportPending, listChatExports, type ChatExport } from './workspaceExports'
+import { exportFileTypes, ExportRequestError, isChatExportPending, listChatExports, type ChatExport } from './workspaceExports'
 
 const props = defineProps<{ accountRef: string; jobId?: string; area?: 'history-export' | 'moments-export' }>()
 defineEmits<{ close: [] }>()
@@ -86,7 +86,7 @@ onMounted(refresh)
       <li v-for="job in jobs" :key="job.id" class="task-item" :class="{ located: job.id === jobId }" :data-job="job.id" tabindex="-1">
         <div class="task-title">
           <strong>{{ job.session_name || job.session_id }}</strong>
-          <span>{{ job.format === 'html' ? (job.kind === 'moments' ? 'HTML · ZIP' : '离线 HTML · ZIP') : (job.format === 'markdown' ? 'Markdown' : 'TXT') }}</span>
+          <span>{{ job.format === 'html' ? (job.kind === 'moments' ? 'HTML · ZIP' : '离线 HTML · ZIP') : exportFileTypes[job.format].label }}</span>
         </div>
         <p class="task-meta">{{ job.scope }} · <time :datetime="job.created_at">{{ dateFormat.format(new Date(job.created_at)) }}</time></p>
         <WorkspaceExportStatus :job="job" :account-ref="accountRef" @updated="updateJob" />

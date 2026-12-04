@@ -3,8 +3,8 @@ import {
   type OnApplicationShutdown,
 } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs'
-import { basename, isAbsolute, join, relative, sep } from 'node:path'
+import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { Response } from 'express'
@@ -17,13 +17,13 @@ import { RuntimeLogService } from '../observability/runtime-logs.js'
 type ExportStatus = 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
 type Format = 'txt' | 'html' | 'markdown'
 type Job = {
-  id: string; account_ref: string; kind: 'chat' | 'moments'; format: Format
+  id: string; account_ref: string
   session_id: string; session_name: string; scope: string; created_at: string
   status: ExportStatus; count: number; total_count: number | null; missing_media: number
   startSeconds?: number; endSeconds?: number; error?: string; path?: string; request_id?: string
   first_date?: string; last_date?: string
   image_progress?: object
-}
+} & ({ kind: 'chat' | 'moments'; format: Format } | { kind: 'roster'; format: 'csv'; download_name: string })
 type WorkerResult = {
   type: 'progress' | 'complete' | 'error'; count?: number; missing_media?: number; image_progress?: object
   first_date?: string; last_date?: string; message?: string
@@ -45,10 +45,11 @@ const MOMENTS_PHASES = {
 const ROOT = 'exports'
 const DATE = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 const units = { day: 0, week: 0, month: 1, quarter: 3, halfyear: 6, year: 12 } as const
-const FILES: Record<Format, { mime: string; extension: string }> = {
+const FILES: Record<Job['format'], { mime: string; extension: string }> = {
   txt: { mime: 'text/plain; charset=utf-8', extension: 'txt' },
   html: { mime: 'application/zip', extension: 'zip' },
   markdown: { mime: 'text/markdown; charset=utf-8', extension: 'md' },
+  csv: { mime: 'text/csv; charset=utf-8', extension: 'csv' },
 }
 const ACTIVE = "status IN ('queued','running','cancelling')"
 
@@ -122,7 +123,7 @@ function validName(value: string) {
   }).join('').replace(/^[ .]+|[ .]+$/g, '')
 }
 
-function filenameHeader(name: string, kind: Job['kind'], format: Format) {
+function filenameHeader(name: string, kind: Job['kind'], format: Job['format']) {
   const extension = FILES[format].extension
   const encoded = encodeURIComponent(name).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16))
   return `attachment; filename="wechat-${kind}.${extension}"; filename*=UTF-8''${encoded}`
@@ -182,7 +183,7 @@ export class ChatExportService implements OnApplicationShutdown {
   private output(job: Job) {
     const day = job.created_at.slice(0, 10).replaceAll('-', '')
     if (!/^\d{8}$/.test(day)) throw new ReaderError(503, '导出任务日期无效')
-    const archive = job.kind === 'chat' ? (job.format === 'html' ? 'wechat-chat.zip' : 'chat.txt')
+    const archive = job.kind === 'roster' ? 'roster.csv' : job.kind === 'chat' ? (job.format === 'html' ? 'wechat-chat.zip' : 'chat.txt')
       : job.format === 'html' ? 'wechat-moments.zip' : 'moments.md'
     return join(this.#root, day + '-' + jobId(job.id), archive)
   }
@@ -204,7 +205,7 @@ export class ChatExportService implements OnApplicationShutdown {
     if (!job.request_id) return
     const duration = step.durationMs ?? (step.startedAt === undefined ? undefined : performance.now() - step.startedAt)
     this.logs.lifecycle({
-      ...step, module: job.kind === 'moments' ? '朋友圈导出' : '聊天导出',
+      ...step, module: job.kind === 'roster' ? '名单导出' : job.kind === 'moments' ? '朋友圈导出' : '聊天导出',
       event: 'export_step', stage, jobId: job.id, traceId: job.request_id,
       durationMs: duration, totalDurationMs: Math.max(duration ?? 0, Date.now() - Date.parse(job.created_at)),
     })
@@ -233,7 +234,7 @@ export class ChatExportService implements OnApplicationShutdown {
     return JSON.parse(String(row.metadata)) as Job
   }
 
-  create(kind: Job['kind'], body: unknown, traceId?: string) {
+  create(kind: 'chat' | 'moments', body: unknown, traceId?: string) {
     if (!record(body)) throw new ReaderError(422, '导出参数无效')
     const ref = accountRef(body.account_ref)
     const format = body.format
@@ -260,6 +261,36 @@ export class ChatExportService implements OnApplicationShutdown {
     this.transition(job, 'queued')
     this.schedule()
     return visibleJob(job)
+  }
+
+  createRoster(reference: unknown, roster: {
+    groupId?: string; title: string; filename: string; count: number; csv: string; createdAt: Date
+  }, traceId?: string) {
+    if (this.#closed) throw new ReaderError(503, '服务正在退出')
+    const account = accountRef(reference)
+    const iso = new Date(roster.createdAt.getTime() + 8 * 3600 * 1000).toISOString().replace('Z', '+08:00')
+    const job: Job = {
+      id: randomUUID().replaceAll('-', ''), account_ref: account, kind: 'roster', format: 'csv', download_name: roster.filename,
+      session_id: roster.groupId ?? '', session_name: roster.title, scope: roster.groupId ? '群成员' : '联系人',
+      created_at: iso, request_id: traceId, status: 'running', count: roster.count, total_count: roster.count, missing_media: 0,
+    }
+    this.transition(job, 'running')
+    const target = this.output(job)
+    const folder = dirname(target)
+    const partial = target + '.partial'
+    try {
+      mkdirSync(folder)
+      if (!allowedChild(realpathSync(this.#root), realpathSync(folder))) throw new ReaderError(503, '导出目录无效')
+      writeFileSync(partial, roster.csv, { flag: 'wx' })
+    } catch (error) {
+      this.logStep(job, '写入名单文件', { error })
+      this.transition({ ...job, error: endOfError(error) }, 'failed')
+      throw new ReaderError(503, endOfError(error))
+    }
+    this.publish(job, { type: 'complete', count: roster.count }, partial, target)
+    const saved = this.get(job.id, account)
+    if (saved.status !== 'completed') throw new ReaderError(503, saved.error || '名单暂未能发布，请稍后重试。')
+    return visibleJob(saved)
   }
 
   list(reference: unknown) {
@@ -304,18 +335,21 @@ export class ChatExportService implements OnApplicationShutdown {
     try {
       file = realpathSync(job.path)
       const root = realpathSync(this.#root)
-      if (!allowedChild(root, file) || !statSync(file).isFile() || !['chat.txt', 'moments.md', 'wechat-chat.zip', 'wechat-moments.zip'].includes(basename(file))) {
+      if (!allowedChild(root, file) || !statSync(file).isFile() || basename(file) !== basename(this.output(job))) {
         throw new Error()
       }
     } catch {
       throw new ReaderError(404, '导出文件已移走或不可读取')
     }
-    const owner = validName(reader.conversation(reader.account).original_name || reader.account) || '当前账号'
-    const title = validName(job.session_name) || '聊天记录'
-    const days = [...job.scope.matchAll(/\d{4}-\d{2}-\d{2}/g)].map(match => match[0])
-    const range = days.length === 2 ? days.join('~') : job.first_date && job.last_date
-      ? job.first_date + '~' + job.last_date : '全部记录'
-    const filename = `${owner}-${title}-${range}-${job.created_at.slice(0, 10)}.${info.extension}`
+    let filename = job.kind === 'roster' ? job.download_name : ''
+    if (job.kind !== 'roster') {
+      const owner = validName(reader.conversation(reader.account).original_name || reader.account) || '当前账号'
+      const title = validName(job.session_name) || '聊天记录'
+      const days = [...job.scope.matchAll(/\d{4}-\d{2}-\d{2}/g)].map(match => match[0])
+      const range = days.length === 2 ? days.join('~') : job.first_date && job.last_date
+        ? job.first_date + '~' + job.last_date : '全部记录'
+      filename = `${owner}-${title}-${range}-${job.created_at.slice(0, 10)}.${info.extension}`
+    }
     res.set({ 'Content-Type': info.mime, 'Content-Disposition': filenameHeader(filename, job.kind, job.format),
       'Cache-Control': 'no-store' })
     return res.sendFile(file)
@@ -343,6 +377,7 @@ export class ChatExportService implements OnApplicationShutdown {
     const job = JSON.parse(String(row.metadata)) as Job
     const started = performance.now()
     try {
+      if (job.kind === 'roster') throw new ReaderError(503, '名单导出中断，可重新发起。')
       const target = this.output(job)
       const folder = join(target, '..')
       mkdirSync(folder, { recursive: true })
@@ -469,7 +504,7 @@ export class ChatExportController {
   @HttpCode(200)
   cancel(@Param('id') id: string, @Query('account_ref') ref: unknown) { return this.exports.cancel(ref, id) }
 
-  @Get(['chat/:id/txt', 'chat/:id/md', 'chat/:id/zip'])
+  @Get(['chat/:id/txt', 'chat/:id/md', 'chat/:id/zip', 'chat/:id/csv'])
   download(@Param('id') id: string, @Query('account_ref') ref: unknown, @Res() res: Response) {
     const extension = res.req.path.split('/').at(-1) ?? ''
     return this.exports.download(ref, id, extension, res)

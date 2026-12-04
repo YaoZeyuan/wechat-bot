@@ -75,6 +75,27 @@ test('DSH launch marker is removed from the address and retained only in the cur
   assert.equal(browser.isDshWorkbench, false)
 })
 
+test('DSH roster submission queues a ready CSV for the current account and optional group', async () => {
+  const requests = []
+  const account = 'a'.repeat(24)
+  const signal = new AbortController().signal
+  const api = load('workspaceExports', { './api': { readerImageUrl: value => value } }, {
+    fetch: async (url, request) => {
+      requests.push([url, request])
+      return Response.json({ id: 'b'.repeat(32), kind: 'roster', status: 'completed', format: 'csv' })
+    },
+  })
+  for (const group of [undefined, 'fixture@chatroom']) {
+    const job = await api.submitRosterExport(account, group, signal)
+    const [url, request] = requests.at(-1)
+    assert.equal(url, '/api/reader/exports/roster')
+    assert.equal(request.method, 'POST')
+    assert.equal(request.signal, signal)
+    assert.deepEqual(JSON.parse(request.body), { account_ref: account, ...(group ? { group_id: group } : {}) })
+    assert.equal(api.exportDownloadUrl(job, account), '/api/reader/exports/chat/' + job.id + '/csv?account_ref=' + account)
+  }
+})
+
 for (const [format, kind] of [['txt', 'chat'], ['html', 'moments']]) {
   test('DSH 完成 ' + format + ' 导出后保留可领取任务，跳过内嵌自动下载', async () => {
     const h = harness(format, kind, true)

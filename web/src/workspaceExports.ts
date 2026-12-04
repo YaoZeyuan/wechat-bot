@@ -23,14 +23,14 @@ type MomentsImageProgress = {
 
 export interface ChatExport {
   id: string
-  kind?: 'chat' | 'moments'
+  kind?: 'chat' | 'moments' | 'roster'
   session_id: string
   session_name: string
   scope: string
   created_at: string
   request_id?: string
   run_id?: string
-  format: ExportFormat
+  format: ExportFormat | 'csv'
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
   can_cancel?: boolean
   count: number
@@ -156,11 +156,22 @@ export const exportFileTypes = {
   markdown: { suffix: 'md', label: 'Markdown' },
   html: { suffix: 'zip', label: 'ZIP' },
   txt: { suffix: 'txt', label: 'TXT' },
+  csv: { suffix: 'csv', label: 'CSV' },
 }
 
 export function exportDownloadUrl(job: Pick<ChatExport, 'id' | 'format'>, account: string) {
   const query = new URLSearchParams({ account_ref: account })
   return readerImageUrl('/api/reader/exports/chat/' + encodeURIComponent(job.id) + '/' + exportFileTypes[job.format].suffix + '?' + query)
+}
+
+export async function submitRosterExport(account: string, group: string | undefined, signal: AbortSignal) {
+  const response = await exportResponse('roster', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+    body: JSON.stringify({ account_ref: account, ...(group ? { group_id: group } : {}) }),
+  })
+  const job: ChatExport = await response.json()
+  if (job.status !== 'completed' || job.format !== 'csv') throw new Error('名单导出尚未完成。')
+  return job
 }
 
 function rosterFilename(response: Response, group?: string) {

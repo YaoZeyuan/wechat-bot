@@ -50,13 +50,20 @@ try {
   const payload = join(stage, 'plugin')
   const runtime = join(payload, 'runtime')
   const server = join(runtime, 'server')
-  await mkdir(join(runtime, 'plugins'), { recursive: true })
+  const example = join(workspace, 'plugins', 'example_receipt')
+  const bundledExample = join(runtime, 'plugins', 'example_receipt')
+  const notices = join(runtime, 'notices')
+  await Promise.all([mkdir(bundledExample, { recursive: true }), mkdir(notices, { recursive: true })])
   await Promise.all([
     cp(join(plugin, 'dist'), join(payload, 'dist'), { recursive: true }),
     cp(join(plugin, 'cordis.patch.yml'), join(payload, 'cordis.patch.yml')),
     cp(join(workspace, 'web', 'dist'), join(runtime, 'web'), { recursive: true }),
     cp(join(deployed, 'dist'), join(server, 'dist'), { recursive: true }),
     cp(join(deployed, 'assets'), join(server, 'assets'), { recursive: true }),
+    cp(join(example, 'plugin.node.json'), join(bundledExample, 'plugin.json')),
+    cp(join(example, 'run.mts'), join(bundledExample, 'run.mts')),
+    cp(join(workspace, 'LICENSE'), join(notices, 'wechat-bot-LICENSE.txt')),
+    cp(join(workspace, 'docs', 'third-party'), join(notices, 'third-party'), { recursive: true }),
   ])
   await writeFile(join(server, 'package.json'), JSON.stringify({ type: 'module' }) + '\n')
   const modules = join(deployed, 'node_modules')

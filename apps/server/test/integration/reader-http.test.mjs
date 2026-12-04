@@ -30,9 +30,9 @@ async function buildFixture(parent) {
   const manifest = new Map()
   for (const [filename, setup] of [
     ['contact/contact.db', db => {
-      db.exec(`CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, nick_name TEXT, remark TEXT, alias TEXT);
-        INSERT INTO contact VALUES (1, 'fixture-owner', '本机账号', '', ''), (2, 'fixture-member', '成员', '备注', ''),
-        (3, '${group}', '测试群', '', '');
+      db.exec(`CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, nick_name TEXT, remark TEXT, alias TEXT, local_type INTEGER);
+        INSERT INTO contact VALUES (1, 'fixture-owner', '本机账号', '', '', 1), (2, 'fixture-member', '成员', '备注', '', 1),
+        (3, '${group}', '测试群', '', '', 1);
         CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT);
         INSERT INTO chat_room VALUES (1, '${group}');
         CREATE TABLE chatroom_member (room_id INTEGER, member_id INTEGER);
@@ -338,8 +338,37 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   const momentExport = await exportAndDownload('moments', 'markdown', 'md')
   assert.equal(momentExport.task.count, 2)
   assert.match(await momentExport.file.text(), /# 2026-03/)
+  const rosterScope = new URLSearchParams({ account_ref: selected.account_ref })
+  const submitRoster = groupId => fetch(endpoint + '/roster', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ account_ref: selected.account_ref, ...(groupId ? { group_id: groupId } : {}) }),
+  })
+  const savedRosters = []
+  for (const groupId of [undefined, group]) {
+    const response = await submitRoster(groupId)
+    const job = await response.json()
+    assert.equal(response.status, 201, JSON.stringify(job))
+    assert.equal(job.status, 'completed')
+    assert.equal(job.kind, 'roster')
+    assert.equal(job.count, groupId ? 2 : 1)
+    assert.match(job.download_name, groupId ? /测试群.*成员导出-共2人.*\.csv$/ : /联系人-共1人.*\.csv$/)
+    const file = await fetch(`${endpoint}/chat/${job.id}/csv?${rosterScope}`)
+    assert.equal(file.status, 200)
+    const browserScope = new URLSearchParams(rosterScope)
+    if (groupId) browserScope.set('group_id', groupId)
+    const browserExport = await fetch(`${endpoint}/${groupId ? 'group-members' : 'contacts'}?${browserScope}`)
+    assert.equal(browserExport.status, 200)
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(await browserExport.arrayBuffer()))
+    assert.equal((await fetch(`${endpoint}/chat/${job.id}/txt?${rosterScope}`)).status, 404)
+    const otherAccount = new URLSearchParams({ account_ref: 'f'.repeat(24) })
+    assert.equal((await fetch(`${endpoint}/chat/${job.id}/csv?${otherAccount}`)).status, 409)
+    savedRosters.push(job.id)
+  }
+  assert.equal((await submitRoster('not-a-group')).status, 422)
   await instance.app.close()
   instance = await boot(data, webDist)
+  const restoredExports = await (await fetch(`${instance.base}/api/reader/exports/chat?${rosterScope}`)).json()
+  for (const id of savedRosters) assert.ok(restoredExports.some(job => job.id === id && job.status === 'completed'))
   const historyLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${messageTrace}`)).json()
   assert.deepEqual(historyLogs.items.filter(item => item.step).map(item => item.step).sort(),
     ['account_source', 'media', 'message_query', 'sender_profiles', 'shard_query_decode'])

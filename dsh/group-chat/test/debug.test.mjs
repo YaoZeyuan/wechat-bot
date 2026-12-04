@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { join, resolve, sep } from 'node:path'
 import { test } from 'node:test'
 import { createGroupChatDebug } from '../dist/debug.js'
+import { createGroupChatRoute } from '../dist/host.js'
 import { HistoryClient } from '../dist/mcp.js'
 
 const accountRef = '1'.repeat(24)
@@ -61,6 +62,111 @@ test('MCP 握手、工具列表与服务器错误', async () => {
   assert.throws(() => new HistoryClient('https://example.invalid'), /本机回环/)
 })
 
+test('同一 DSH 配置按需使用工作台实际端口，停机时不查询也不调用模型', async () => {
+  let status
+  let generated = 0
+  const requests = []
+  const fixture = readerFixture()
+  const debug = createGroupChatDebug({
+    realBaseUrl: '',
+    fixtureBaseUrl: 'http://127.0.0.1:8149',
+    workbenchStatus: () => status,
+    generate: async () => { generated++; return { text: '' } },
+    async fetchImpl(url, options) {
+      requests.push(url.port)
+      return fixture.fetchImpl(url, options)
+    },
+  })
+  debug.register({ id: 'trial', title: '审判', async run({ generate }) { await generate({ prompt: '测试' }); return { status: 'ok' } } })
+  const realBinding = { ...binding, source: 'real' }
+
+  const unavailable = await debug.groups()
+  assert.match(unavailable.warnings.join(' '), /请在微信工作台启动本机服务/)
+  assert.ok(unavailable.items.every(group => group.source === 'fixture'))
+  assert.deepEqual(requests, ['8149', '8149'])
+  requests.length = 0
+
+  status = { status: 'running', url: 'http://127.0.0.1:19342' }
+  assert.ok((await debug.groups()).items.some(group => group.source === 'real'))
+  assert.ok(requests.includes('19342'))
+  requests.length = 0
+
+  status = { status: 'running', url: 'http://127.0.0.1:23147' }
+  assert.ok((await debug.members(realBinding)).items.length)
+  assert.deepEqual(requests, ['23147'])
+
+  status = { status: 'stopped' }
+  requests.length = 0
+  await assert.rejects(debug.members(realBinding), { status: 409, message: '请在微信工作台启动本机服务' })
+  await assert.rejects(debug.run({ ...realBinding, mode: 'trial', senderId: memberId, text: '审判' }), { status: 409 })
+  assert.deepEqual(requests, [])
+  assert.equal(generated, 0)
+})
+
+test('独立验证显式指定读端时使用配置地址', async () => {
+  let endpoint
+  const fixture = readerFixture()
+  const debug = createGroupChatDebug({
+    realBaseUrl: 'http://127.0.0.1:21916',
+    workbenchStatus: () => ({ status: 'stopped' }),
+    async fetchImpl(url, options) {
+      endpoint = url.origin
+      return fixture.fetchImpl(url, options)
+    },
+  })
+  assert.ok((await debug.members({ ...binding, source: 'real' })).items.length)
+  assert.equal(endpoint, 'http://127.0.0.1:21916')
+})
+
+test('桌面验证可只使用当前工作台，跳过合成群和默认端口', async () => {
+  let status
+  const ports = []
+  const fixture = readerFixture()
+  const debug = createGroupChatDebug({
+    desktop: true,
+    realBaseUrl: '',
+    fixtureBaseUrl: false,
+    workbenchStatus: () => status,
+    async fetchImpl(url, options) {
+      ports.push(url.port)
+      return fixture.fetchImpl(url, options)
+    },
+  })
+  const initial = await debug.groups()
+  assert.deepEqual(initial, { items: [], warnings: ['真实群：请在微信工作台启动本机服务'] })
+  assert.deepEqual(ports, [])
+
+  status = { status: 'running', url: 'http://127.0.0.1:19342' }
+  const result = await debug.groups()
+  assert.ok(result.items.length)
+  assert.ok(result.items.every(item => item.source === 'real'))
+  assert.deepEqual(ports, ['19342', '19342'])
+})
+
+test('群聊路由在读取数据前核对来源与 DSH 会话', async () => {
+  let reads = 0
+  const route = createGroupChatRoute({
+    modules() { reads++; return { items: [] } },
+  }, request => request.headers['x-fixture-auth'] === 'true' ? undefined : 401)
+  async function request(headers = {}) {
+    let status
+    let body
+    await route({
+      url: '/group-chat/api/modules', method: 'GET', headers: { host: '127.0.0.1:8000', ...headers },
+      socket: { remoteAddress: '127.0.0.1' },
+    }, {
+      writeHead(value) { status = value },
+      end(value) { body = JSON.parse(value) },
+    })
+    return { status, body }
+  }
+  assert.equal((await request()).status, 401)
+  assert.equal((await request({ 'x-fixture-auth': 'true', 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal(reads, 0)
+  assert.deepEqual(await request({ 'x-fixture-auth': 'true' }), { status: 200, body: { items: [] } })
+  assert.equal(reads, 1)
+})
+
 test('本机默认群可跨列表分页查找，只匹配真实来源并让普通搜索保持独立', async t => {
   const scratchRoot = resolve('local-data')
   const dataRoot = await mkdtemp(join(scratchRoot, 'dsh-default-test-'))
@@ -73,6 +179,8 @@ test('本机默认群可跨列表分页查找，只匹配真实来源并让普�
   const queries = []
   const debug = createGroupChatDebug({
     dataRoot,
+    realBaseUrl: 'http://127.0.0.1:8000',
+    fixtureBaseUrl: 'http://127.0.0.1:8149',
     async fetchImpl(url) {
       const real = url.port === '8000'
       if (url.pathname.endsWith('/local-accounts')) {

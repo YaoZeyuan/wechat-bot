@@ -530,7 +530,7 @@ export class RuntimeLogService implements OnApplicationShutdown {
     }
   }
 
-  exportJob(id: string | undefined, jobId: string, kind: 'chat' | 'moments', state: ExportStage, createdAt: string) {
+  exportJob(id: string | undefined, jobId: string, kind: 'chat' | 'moments' | 'roster', state: ExportStage, createdAt: string) {
     if (!id || !/^[0-9a-f]{32}$/.test(id)) return
     const duration = Math.max(0, Date.now() - Date.parse(createdAt))
     this.writer.record(Object.assign(traceFields(id), {
