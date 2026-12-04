@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { access, mkdir, realpath, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { NativeSaveBridge } from './native-save.js'
 
 type Status = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
 
@@ -26,6 +27,7 @@ interface WorkbenchOptions {
 
 interface OwnedChild {
   process: ChildProcess
+  nativeSave: NativeSaveBridge
   closed: Promise<void>
   exited: boolean
 }
@@ -153,6 +155,10 @@ export class WorkbenchService {
     return { ...this.#snapshot, checks: { ...this.#snapshot.checks } }
   }
 
+  nativeSave() {
+    return this.#snapshot.status === 'running' ? this.#child?.nativeSave : undefined
+  }
+
   start(port?: number): Promise<WorkbenchSnapshot> {
     if (this.#disposed) return Promise.reject(new Error('微信工作台插件已卸载。'))
     if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
@@ -193,6 +199,7 @@ export class WorkbenchService {
 
   #launch(entry: string, requestedPort: number, lease: DatabaseSync): OwnedChild {
     const { webDist, dataDir, pluginsDir, execPath } = this.#options
+    const nativeSave = new NativeSaveBridge()
     const process = fork(entry, [], {
       cwd: dirname(entry),
       execPath: execPath ?? globalThis.process.execPath,
@@ -203,6 +210,7 @@ export class WorkbenchService {
         ...globalThis.process.env,
         ...(globalThis.process.versions.electron ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
         WECHAT_BOT_DSH_PARENT_PID: String(globalThis.process.pid),
+        WECHAT_BOT_DSH_SAVE_GRANT: nativeSave.grant,
         WECHAT_BOT_DATA_DIR: dataDir,
         WECHAT_BOT_WEB_DIST: webDist,
         ...(pluginsDir ? { WECHAT_BOT_BUNDLED_PLUGINS_DIR: pluginsDir } : {}),
@@ -211,6 +219,7 @@ export class WorkbenchService {
     })
     const child: OwnedChild = {
       process,
+      nativeSave,
       exited: false,
       closed: new Promise(resolveClosed => {
         process.once('close', () => {
@@ -228,6 +237,9 @@ export class WorkbenchService {
     }
     // ChildProcess emits errors as well as close on spawn failure.
     process.on('error', () => undefined)
+    process.on('message', message => nativeSave.receive(message, result => {
+      if (process.connected) process.send(result, () => undefined)
+    }))
     this.#child = child
     return child
   }

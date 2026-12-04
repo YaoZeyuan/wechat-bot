@@ -13,6 +13,14 @@ import { parseMoment } from '../../dist/moments/moments.js'
 const account = '1234567890abcdef12345678'
 const origin = 'https://shmmsns.qpic.cn/mmsns/MomentsSynthetic0ImageId/0'
 const sample = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
+const jpeg = Buffer.from([
+  '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkS',
+  'Ew8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJ',
+  'CQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIy',
+  'MjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAA',
+  'AAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAA',
+  'AAAABgf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCLAGVxf//Z',
+].join(''), 'base64')
 const knownStream = Buffer.from('7168c2f1072a4232913221fcf35933eb2d726b729001c3846959eea9f70848ce', 'hex')
 
 test('media inputs preserve the recorded original and thumbnail identities', () => {
@@ -97,6 +105,42 @@ test('account cache publishes verified decoded media once and omits URL credenti
   assert.equal(names.length, 1)
   assert.match(names[0], /^[a-f0-9]{64}\.ref$/)
   assert.equal(await readFile(join(dir, names[0]), 'ascii'), first.digest)
+})
+
+test('Moments cache accepts JPEG trailers on plain and decoded images while rejecting truncation', async t => {
+  const osTemp = await realpath(tmpdir())
+  const folder = await mkdtemp(join(osTemp, 'wechat-bot-cdn-'))
+  assert.match(relative(osTemp, folder), /^wechat-bot-cdn-[a-z0-9]+$/i)
+  t.after(() => rm(folder, { force: true, recursive: true }))
+
+  const trailer = Buffer.alloc(24, 0x41)
+  const withTrailer = Buffer.concat([jpeg, trailer])
+  const truncated = Buffer.concat([jpeg.subarray(0, -2), trailer])
+  assert.equal(cdnRasterMime(jpeg), 'image/jpeg')
+  assert.equal(cdnRasterMime(truncated), undefined)
+
+  const preview = { url: origin }
+  const encrypted = { url: origin.replace(/0$/, '150'), token: 'local-test-token', key: '123', index: '1' }
+  const incomplete = { ...encrypted, url: origin.replace(/0$/, '300') }
+  const files = new Map([
+    [new URL(preview.url).pathname, withTrailer],
+    [new URL(encrypted.url).pathname, decodeCdnMedia(withTrailer, '123')],
+    [new URL(incomplete.url).pathname, decodeCdnMedia(truncated, '123')],
+  ])
+  const cache = new MomentsCdnCache(folder, account, async url => {
+    const data = files.get(url.pathname)
+    assert.ok(data)
+    return data
+  })
+
+  for (const [descriptor, thumbnail] of [[preview, false], [encrypted, true]]) {
+    const saved = await cache.downloadImage(descriptor, thumbnail)
+    assert.equal(saved.mime, 'image/jpeg')
+    assert.deepEqual((await readFile(saved.path)).subarray(0, jpeg.length), jpeg)
+    assert.deepEqual(cache.find(descriptor, thumbnail), saved)
+  }
+  await assert.rejects(cache.downloadImage(incomplete), /无法解码为图片/)
+  assert.equal(cache.find(incomplete), undefined)
 })
 
 test('bounded queue starts thirty images and retries three times without occupying a slot', async () => {

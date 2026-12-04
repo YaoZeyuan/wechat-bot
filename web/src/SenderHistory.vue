@@ -15,6 +15,7 @@ const health = ref<Awaited<ReturnType<typeof api.senderHealth>>>()
 const offset = ref(0)
 const listBusy = ref(false), detailBusy = ref(false), logsBusy = ref(false), healthBusy = ref(false)
 const listError = ref(''), detailError = ref(''), logsError = ref(''), healthError = ref('')
+const preparingPhone = ref(false), preparePhoneError = ref('')
 const alert = ref(''), retryError = ref('')
 const retryTarget = ref<SenderHistoryItem>(), retrying = ref(false)
 let listVersion = 0, detailVersion = 0, aiVersion = 0, alive = true
@@ -22,7 +23,7 @@ let pollTimer: number | undefined
 const PAGE_SIZE = 50
 const AI_SOURCES = ['ai_chat', 'chat_summary', 'member_review', 'chat_trial']
 const sources: Record<string, string> = {
-  chat_trial: '审判', manual: '手动发送', fixed_reply: '测试', daily_activity: '活跃日榜',
+  chat_trial: '审判', chat_trial_delivery: '审判投递', manual: '手动发送', fixed_reply: '测试', daily_activity: '活跃日榜',
   total_activity: '活跃总榜', total_lurkers: '潜水总榜', activity_stats: '活跃统计',
   ai_chat: 'AI 问答', self_intro: '自我介绍', member_review: '群友评价', group_order: '秩序管理', chat_summary: '聊天梳理', retry: '重试发送',
 }
@@ -35,9 +36,12 @@ const clock = new Intl.DateTimeFormat('zh-CN', {
 })
 const hasModel = computed(() => !!selected.value && AI_SOURCES.includes(selected.value.source))
 const canRetry = computed(() => !!selected.value && !!detail.value && !['queued', 'running'].includes(detail.value.status)
+  && selected.value.source !== 'chat_trial_delivery'
   && (selected.value.source !== 'chat_trial' || (detail.value.trial_resumable && detail.value.status === 'failed')))
-const htmlReport = computed(() => selected.value?.source === 'chat_trial' && detail.value?.steps.includes('HTML 报告已生成，正在发送到原群'))
-const pdfReport = computed(() => selected.value?.source === 'chat_summary' && detail.value?.steps.includes('PDF 已就绪，等待手机发送'))
+const htmlReport = computed(() => selected.value?.source === 'chat_trial'
+  && (detail.value?.reports?.includes('trial-html') ?? detail.value?.steps.includes('HTML 报告已生成，正在发送到原群')))
+const pdfReport = computed(() => selected.value?.source === 'chat_summary'
+  && (detail.value?.reports?.includes('pdf') ?? detail.value?.steps.includes('PDF 已就绪，等待手机发送')))
 const errorText = (cause: unknown) => cause instanceof Error ? cause.message : String(cause)
 function stepTime(index: number) {
   const start = detail.value?.step_times_ms?.[index], end = detail.value?.step_times_ms?.[index + 1]
@@ -45,12 +49,23 @@ function stepTime(index: number) {
 }
 
 async function loadHealth() {
-  if (healthBusy.value) return
+  if (healthBusy.value || preparingPhone.value) return
   healthBusy.value = true
   healthError.value = ''
   try { health.value = await api.senderHealth() }
   catch (cause) { health.value = undefined; healthError.value = errorText(cause) }
   finally { healthBusy.value = false }
+}
+async function preparePhone() {
+  if (preparingPhone.value || healthBusy.value || health.value?.adb?.status !== 'ready') return
+  preparingPhone.value = true
+  preparePhoneError.value = ''
+  try { await api.prepareSenderDevice() }
+  catch (cause) { preparePhoneError.value = errorText(cause) }
+  finally {
+    preparingPhone.value = false
+    void loadHealth()
+  }
 }
 async function loadLogs() {
   const record = selected.value
@@ -267,7 +282,12 @@ onUnmounted(() => { alive = false; listVersion++; clearDetail(); window.clearInt
 
     <details class="console-panel environment" @toggle="($event.currentTarget as HTMLDetailsElement).open && loadHealth()">
       <summary>发送环境诊断</summary>
-      <div class="section-head"><p class="meta">以下为发送服务记录的依赖状态。</p><RouterLink to="/wireless-debug">设备连接</RouterLink></div>
+      <div class="section-head">
+        <a-button size="small" :loading="preparingPhone" :disabled="healthBusy || health?.adb?.status !== 'ready'"
+          @click="preparePhone">唤醒手机并启用 TalkBack</a-button>
+        <RouterLink to="/wireless-debug">设备连接</RouterLink>
+      </div>
+      <a-alert v-if="preparePhoneError" type="error" role="alert">{{ preparePhoneError }}</a-alert>
       <p v-if="healthBusy" class="meta" role="status">正在读取诊断…</p>
       <a-alert v-else-if="healthError" type="error">
         {{ healthError }} <a-button type="text" size="small" @click="loadHealth">重试</a-button>

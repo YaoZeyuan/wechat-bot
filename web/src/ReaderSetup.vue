@@ -137,12 +137,12 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
     let result = await (scan ? scanLocalAccounts() : refreshReaderContext(true))
     if (disposed) return
     accounts.value = result.items
-      supportsImport.value = !!desktop || !!result.key_import_supported
+    supportsImport.value = !!desktop || !!result.key_import_supported
     if (previousIdentity && previousIdentity !== readerIdentity(result.selected)) clearHistoryWorkspace()
     activeAccount.value = result.selected
     note.value = result.note ?? ''
     refreshedAt.value = result.refreshed_at ?? null
-    if (result.items.length && (force || prepare === true || (prepare === 'auto' && result.selected && !result.selected.keys_available))) {
+    if (result.items.length && (force || prepare === true)) {
       busy.value = 'keys'
       try {
         const initialized = await api.refreshLocalReaderKeys(force)
@@ -170,22 +170,11 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
 
 async function applySelection(candidate: LocalReaderAccount) {
   begin('select')
-  let preparationNote = ''
-  let selection = await api.selectLocalReaderAccount(candidate)
+  const selection = await api.selectLocalReaderAccount(candidate)
   clearHistoryWorkspace()
   setReaderAccount(selection)
   if (disposed) return
   activeAccount.value = selection
-  if (!selection.keys_available) {
-    begin('keys')
-    const initialized = await api.refreshLocalReaderKeys()
-    preparationNote = initialized.note ?? ''
-    const latest = await refreshReaderContext(true)
-    selection = latest.selected ?? selection
-    activeAccount.value = selection
-    accounts.value = latest.items
-    setReaderAccount(selection)
-  }
   accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(selection) ? selection : item)
   checked.value = false
   readinessError.value = ''
@@ -194,7 +183,7 @@ async function applySelection(candidate: LocalReaderAccount) {
   previewError.value = ''
   previewWarnings.value = []
   warnings.value = []
-  note.value = [preparationNote, props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'].filter(Boolean).join(' ')
+  note.value = props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'
   switchTarget.value = null
   await checkAccount(selection)
 }

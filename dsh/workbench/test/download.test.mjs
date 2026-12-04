@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import test from 'node:test'
-import { listExports, sendExport } from '../dist/download.js'
+import { findExport, sendExport } from '../dist/download.js'
 
 const account = 'a'.repeat(24)
 const readyId = 'b'.repeat(32)
@@ -48,9 +48,7 @@ async function upstreamFixture(t, {
       return
     }
     const base = '/api/reader/exports/chat'
-    if (url.pathname === base) {
-      json(response, [exportJob, { id: waitingId, status: 'running', format: 'txt' }])
-    } else if (url.pathname === base + '/' + readyId) {
+    if (url.pathname === base + '/' + readyId) {
       json(response, exportJob)
     } else if (url.pathname === base + '/' + waitingId) {
       json(response, { id: waitingId, status: 'running', format: 'txt' })
@@ -79,13 +77,13 @@ async function relayFixture(t, origin) {
   })
 }
 
-test('lists only completed exports from the current account and omits source paths', async t => {
+test('looks up a completed export for the selected account and omits source paths', async t => {
   const server = await upstreamFixture(t)
-  assert.deepEqual(await listExports(server.origin), {
-    items: [{ id: readyId, title: '测试会话', format: 'html', extension: 'zip' }],
+  assert.deepEqual(await findExport(server.origin, readyId), {
+    account, item: { id: readyId, title: '测试会话', format: 'html', extension: 'zip' },
   })
   const unselected = await upstreamFixture(t, { selected: null })
-  assert.deepEqual(await listExports(unselected.origin), { items: [] })
+  await assert.rejects(findExport(unselected.origin, readyId), { status: 409 })
   assert.equal(server.transfers(), 0)
   assert.equal(unselected.transfers(), 0)
 })
@@ -116,9 +114,8 @@ test('relays a roster CSV with its original Save As filename and BOM', async t =
   const contents = Buffer.from('\ufeff"群 ID","群昵称"\r\n')
   const exportJob = { ...ready, format: 'csv', session_name: '测试群', download_name: filename }
   const server = await upstreamFixture(t, { exportJob, extension: 'csv', csv: true, contents, attachment })
-  assert.deepEqual(await listExports(server.origin), { items: [
-    { id: readyId, title: '测试群', format: 'csv', extension: 'csv', filename },
-  ] })
+  assert.deepEqual((await findExport(server.origin, readyId)).item,
+    { id: readyId, title: '测试群', format: 'csv', extension: 'csv', filename })
   const relay = await relayFixture(t, server.origin)
   const response = await fetch(relay + '/' + readyId)
   assert.equal(response.status, 200)
@@ -127,10 +124,26 @@ test('relays a roster CSV with its original Save As filename and BOM', async t =
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), contents)
 })
 
+test('passes the Moments archive filename to native save and download', async t => {
+  const filename = '本机账号-朋友圈记录-2026-03-02~2026-03-05-共2条.zip'
+  const attachment = `attachment; filename="wechat-moments.zip"; filename*=UTF-8''${encodeURIComponent(filename)}`
+  const exportJob = { ...ready, kind: 'moments', session_name: '我的朋友圈', download_name: filename }
+  const server = await upstreamFixture(t, { exportJob, attachment })
+  const expected = { id: readyId, title: '我的朋友圈', format: 'html', extension: 'zip', filename }
+  assert.deepEqual(await findExport(server.origin, readyId), { account, item: expected })
+  const relay = await relayFixture(t, server.origin)
+  const response = await fetch(relay + '/' + readyId)
+  assert.equal(response.headers.get('content-disposition'), attachment)
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), docs)
+
+  const invalid = await upstreamFixture(t, { exportJob: { ...exportJob, download_name: '../' + filename } })
+  assert.equal((await findExport(invalid.origin, readyId)).item.filename, undefined)
+})
+
 test('rejects unsupported origins and upstream redirects without fetching their targets', async t => {
-  await assert.rejects(listExports('http://example.invalid:8000'), { status: 503 })
-  await assert.rejects(listExports('http://127.0.0.1:8000@elsewhere.invalid/'), { status: 503 })
+  await assert.rejects(findExport('http://example.invalid:8000', readyId), { status: 503 })
+  await assert.rejects(findExport('http://127.0.0.1:8000@elsewhere.invalid/', readyId), { status: 503 })
   const server = await upstreamFixture(t, { redirect: true })
-  await assert.rejects(listExports(server.origin), { status: 502 })
+  await assert.rejects(findExport(server.origin, readyId), { status: 502 })
   assert.equal(server.transfers(), 0)
 })

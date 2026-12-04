@@ -9,6 +9,7 @@ import {
   watch,
   type Directive,
 } from "vue";
+import { Tooltip } from "@arco-design/web-vue";
 import { api, ApiRequestError, requestIdOf, type MomentPost } from "./api";
 import {
   localReaderAvatar,
@@ -23,6 +24,7 @@ import TroubleshootingLink from "./TroubleshootingLink.vue";
 import WorkspaceExport from "./WorkspaceExport.vue";
 import WorkspaceExportTasks from "./WorkspaceExportTasks.vue";
 
+const momentsHelp = "展示已在客户端中能打开的朋友圈记录。若想全部浏览，可在本地微信打开自己朋友圈，不断向下翻页直到结束";
 const account = selectedReaderAccount;
 const reference = computed(() =>
   readerContextError.value ? "" : (account.value?.account_ref ?? ""),
@@ -345,7 +347,15 @@ async function retryContext() {
 <template>
   <main class="console-page moments-page">
     <header class="console-page-heading">
-      <h1>我的朋友圈</h1>
+      <div class="moments-title">
+        <h1>我的朋友圈</h1>
+        <Tooltip :content="momentsHelp" :trigger="['hover', 'focus']" position="bottom"
+          :content-style="{ maxWidth: 'min(320px, calc(100vw - 32px))' }">
+          <button type="button" class="workspace-help-trigger" aria-label="朋友圈记录说明" :aria-description="momentsHelp">
+            <ConsoleIcon name="help" />
+          </button>
+        </Tooltip>
+      </div>
       <div v-if="reference" class="moment-actions">
         <button
           type="button"
@@ -563,7 +573,7 @@ async function retryContext() {
 }
 .console-page-heading {
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 0;
   padding-bottom: 14px;
@@ -576,6 +586,7 @@ async function retryContext() {
   font-weight: 600;
   color: #242426;
 }
+.moments-title { display: flex; align-items: center; gap: 6px; }
 .refresh {
   display: inline-flex;
   align-items: center;

@@ -13,7 +13,8 @@ import MessageRedPacket from './MessageRedPacket.vue'
 import MessageSummaryText from './MessageSummaryText.vue'
 import TextWithEmoji from './TextWithEmoji.vue'
 
-const props = defineProps<{ message: ReaderMessageContent; recent?: boolean }>()
+const props = defineProps<{ message: ReaderMessageContent; recent?: boolean; zoomable?: boolean }>()
+const emit = defineEmits<{ preview: [] }>()
 function coverUrl(url = '', localOnly = false) {
   if (!url) return ''
   if (url.startsWith('/api/')) return readerImageUrl(url)
@@ -51,7 +52,7 @@ const description = computed(() => readableLines(props.message.link?.description
     <MessageEmoji v-if="message.emoji" :emoji="message.emoji" />
     <template v-else-if="message.image">
       <MessageSummaryText v-if="recent && (message.text || message.message_label)" :message="message" />
-      <MessageImage :image="message.image" />
+      <MessageImage :image="message.image" :zoomable="zoomable" @preview="emit('preview')" />
     </template>
   </div>
   <div v-else class="bubble" :class="{ outgoing: message.direction === 'out', 'link-card card-tail': message.link }">
@@ -110,7 +111,7 @@ const description = computed(() => readableLines(props.message.link?.description
 .bubble.outgoing { background: #95ec69; border-color: #8ade60; border-radius: 10px 0 10px 10px; }
 .message-media { max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .message-media.outgoing { text-align: end; }
-.message-media.outgoing :deep(a), .message-media.outgoing :deep(img) { margin-inline-start: auto; }
+.message-media.outgoing :deep(.image-trigger), .message-media.outgoing :deep(img) { margin-inline-start: auto; }
 .bubble small { color: #7b8799; }
 .card-tail { position: relative; }
 .card-tail::before {

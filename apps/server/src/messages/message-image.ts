@@ -9,7 +9,11 @@ import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import type { SqlcipherReader } from '../reader/sqlcipher-reader.js'
 import { ReaderError, record } from '../shared/input.js'
+import { MomentsCdnCache } from '../moments/moments-cdn.js'
 import { ensureImageKeys } from './image-keys.js'
+import { decodeMessage } from './message-content.js'
+import { rasterDimensions } from './raster-dimensions.js'
+import { decodeWxgfImage } from './wxgf-image.js'
 
 const IMAGE_LIMIT = 64 * 1024 * 1024
 const V1 = Buffer.from([7, 8, 86, 49, 8, 7])
@@ -45,8 +49,8 @@ function xor(data: Buffer, key: number) {
 }
 
 export function decodeImage(data: Buffer, keys: ImageKeys = {}) {
-  let mediaType = imageType(data)
-  if (mediaType) return { body: data, mediaType }
+  const image = decodedImage(data)
+  if (image || data.toString('ascii', 0, 4) === 'wxgf') return image
   const header = data.subarray(0, 6)
   if (header.equals(V1) || header.equals(V2)) {
     if (data.length < 15) return undefined
@@ -67,8 +71,14 @@ export function decodeImage(data: Buffer, keys: ImageKeys = {}) {
   } else if (keys.xor !== undefined) {
     data = xor(data, keys.xor)
   }
-  mediaType = imageType(data)
-  return mediaType ? { body: data, mediaType } : undefined
+  return decodedImage(data)
+}
+
+function decodedImage(data: Buffer) {
+  const mediaType = imageType(data)
+  if (mediaType) return { body: data, mediaType }
+  const jpeg = decodeWxgfImage(data)
+  if (jpeg) return { body: jpeg, mediaType: 'image/jpeg' }
 }
 
 function readableFile(root: string, path: string, max: number) {
@@ -111,18 +121,28 @@ function derivedImageKeys(reader: SqlcipherReader, dataDir: string) {
     ...(keys.image_xor_key !== undefined ? { xor: keys.image_xor_key } : {}) }
 }
 
-function xmlDigests(raw: unknown, tag: 'img' | 'videomsg') {
+function mediaXml(raw: unknown) {
   let text = typeof raw === 'string' ? raw.slice(0, 1024 * 1024) : ''
   if (Buffer.isBuffer(raw) && raw.length <= 1024 * 1024) {
     try {
       text = (raw.subarray(0, 4).equals(zstdStart) ? zstdDecompressSync(raw, { maxOutputLength: 1024 * 1024 }) : raw).toString('utf8')
     } catch {
-      return []
+      return ''
     }
   }
+  return /<!\s*(?:DOCTYPE|ENTITY)\b/i.test(text) ? '' : text
+}
+
+function xmlDigests(raw: unknown, tag: 'img' | 'videomsg') {
+  const text = mediaXml(raw)
   const element = new RegExp(`<${tag}\\b[^>]*>`, 'i').exec(text)?.[0]
   if (!element) return []
-  return [...element.matchAll(/\b(?:md5|originsourcemd5)\s*=\s*["']([a-f0-9]{32})["']/ig)].map(match => match[1]!.toLowerCase())
+  const digests = [...element.matchAll(/\b(?:md5|originsourcemd5)\s*=\s*["']([a-f0-9]{32})["']/ig)].map(match => match[1]!.toLowerCase())
+  if (tag === 'videomsg') {
+    const digest = /<md5>\s*([a-f0-9]{32})\s*<\/md5>/i.exec(text)?.[1]
+    if (digest) digests.push(digest.toLowerCase())
+  }
+  return digests
 }
 
 function protobufBytes(data: Buffer, field: number): Buffer | undefined {
@@ -204,23 +224,15 @@ function batchResourceDigests(reader: SqlcipherReader, session: string, rows: Me
 }
 
 export function messageImageBatch(reader: SqlcipherReader, dataDir: string, session: string) {
-  const root = parse(reader.root).base.toLowerCase() === 'db_storage' ? dirname(reader.root) : reader.root
-  const hash = createHash('md5').update(session).digest('hex')
-  let keys = imageKeys(dataDir, reader.account)
-  let attemptedDerivation = false
+  const read = messageImageReader(reader, dataDir, createHash('md5').update(session).digest('hex'))
+  const cached = new MomentsCdnCache(dataDir, reader.accountRef)
   return (rows: Map<string, MediaRow>) => {
     const digests = batchResourceDigests(reader, session, [...rows.values()])
     return (messageId: string) => {
       const row = rows.get(messageId)
       if (!row) return undefined
-      const digest = () => digests.get(`${row.localId}:${row.stamp}`) ?? ''
-      let result = readImageRow(root, hash, keys, row, digest)
-      if (!result && !attemptedDerivation && (!keys.aes || keys.xor === undefined)) {
-        attemptedDerivation = true
-        keys = { ...keys, ...derivedImageKeys(reader, dataDir) }
-        result = readImageRow(root, hash, keys, row, digest)
-      }
-      return result
+      const resource = () => digests.get(`${row.localId}:${row.stamp}`) ?? ''
+      return read(row, resource, () => cachedMessageMedia(cached, dataDir, row, resource))
     }
   }
 }
@@ -231,7 +243,6 @@ export function readMessageImage(reader: SqlcipherReader, dataDir: string, sessi
   const localId = BigInt(id[2]!)
   const hash = createHash('md5').update(session).digest('hex')
   const table = 'Msg_' + hash
-  const root = parse(reader.root).base.toLowerCase() === 'db_storage' ? dirname(reader.root) : reader.root
   const row = reader.open(`message/${id[1]}.db`, db => {
     const columns = new Set(db.prepare<[], Row>(`PRAGMA table_info("${table}")`).all().map(field => field.name))
     if (!columns.has('local_id') || !columns.has('create_time') || !columns.has('local_type')) return undefined
@@ -245,32 +256,78 @@ export function readMessageImage(reader: SqlcipherReader, dataDir: string, sessi
   const mediaRow = {
     localId, type: requestedType, stamp, content: row.message_content, alternate: row.compress_content, packed: row.packed_info_data,
   }
-  const keys = imageKeys(dataDir, reader.account)
-  const result = readImageRow(root, hash, keys, mediaRow, () => resourceDigest(reader, session, localId, stamp))
-  if (result || (keys.aes && keys.xor !== undefined)) return result
-  return readImageRow(root, hash, { ...keys, ...derivedImageKeys(reader, dataDir) }, mediaRow,
+  return messageImageReader(reader, dataDir, hash)(mediaRow,
     () => resourceDigest(reader, session, localId, stamp))
 }
 
-function readImageRow(root: string, hash: string, keys: ImageKeys, row: MediaRow, resourceDigestForRow: () => string): ImageFile | undefined {
+function messageImageReader(reader: SqlcipherReader, dataDir: string, hash: string) {
+  const root = parse(reader.root).base.toLowerCase() === 'db_storage' ? dirname(reader.root) : reader.root
+  let keys = imageKeys(dataDir, reader.account)
+  let attemptedDerivation = false
+  return (row: MediaRow, resourceDigestForRow: () => string,
+    findCached?: () => ImageFile | undefined): ImageFile | undefined => {
+    let keyError: unknown
+    const image = readImageRow(root, hash, row, resourceDigestForRow, raw => {
+      const decoded = decodeImage(raw, keys)
+      if (decoded || attemptedDerivation || (keys.aes && keys.xor !== undefined)) return decoded
+      // Resolve missing keys before trying a lower-quality file for this message.
+      attemptedDerivation = true
+      try {
+        keys = { ...keys, ...derivedImageKeys(reader, dataDir) }
+        return decodeImage(raw, keys)
+      } catch (error) {
+        keyError = error
+        return undefined
+      }
+    })
+    const candidate = image ?? findCached?.()
+    if (!candidate && keyError) throw keyError
+    return candidate
+  }
+}
+
+function readImageRow(root: string, hash: string, row: MediaRow, resourceDigestForRow: () => string,
+  decode: (raw: Buffer) => ReturnType<typeof decodeImage>): ImageFile | undefined {
   const { localId, type, stamp } = row
   const when = new Date(Number(stamp) * 1000)
   if (!Number.isFinite(when.getTime())) return undefined
   const month = FILE_MONTH.format(when)
   const read = (path: string, status: Quality) => {
     const raw = readableFile(root, path, IMAGE_LIMIT)
-    const decoded = raw && decodeImage(raw, keys)
+    const decoded = raw && decode(raw)
     return decoded ? { ...decoded, status } : undefined
   }
   const bubble = join(root, 'cache', month, 'Message', hash, 'Bubble')
+  const directory = join(root, 'msg', 'attach', hash, month, 'Img')
+  if (type === 43) {
+    const digests = new Set([...xmlDigests(row.content, 'videomsg'), ...xmlDigests(row.alternate, 'videomsg')])
+    const formats = [['.jpg', 'preview'], ['_thumb.jpg', 'thumbnail']] as const
+    for (const [suffix, quality] of formats) {
+      for (const monthName of [month, month.replace('-', '')]) {
+        for (const digest of digests) {
+          const image = read(join(root, 'msg', 'video', monthName, digest + suffix), quality)
+          if (image) return image
+        }
+      }
+    }
+  }
   if (type !== 3) {
-    return read(join(bubble, `${localId}_${stamp}_b.dat`), 'preview')
+    const saved = read(join(bubble, `${localId}_${stamp}_b.dat`), 'preview')
+    if (saved || type !== 49) return saved
+    const thumb = read(join(directory, `${localId}_${stamp}_t.dat`), 'thumbnail')
+    if (thumb) return thumb
+    for (const digest of cardThumbnailDigests(row)) {
+      for (const suffix of ['_t', '_thumb', '']) {
+        const image = read(join(directory, digest + suffix + '.dat'), 'thumbnail')
+        if (image) return image
+      }
+    }
+    return undefined
   }
   const digests = new Set([
     packedDigest(row.packed, 3, 4), ...xmlDigests(row.content, 'img'), ...xmlDigests(row.alternate, 'img'),
   ])
   digests.delete('')
-  const directory = join(root, 'msg', 'attach', hash, month, 'Img')
   for (const digest of digests) {
     const image = read(join(directory, digest + '_h.dat'), 'original')
     if (image) return image
@@ -281,17 +338,89 @@ function readImageRow(root: string, hash: string, keys: ImageKeys, row: MediaRow
     if (image) return image
     digests.add(resource)
   }
-  for (const [suffix, status] of [['', 'preview'], ['_t', 'thumbnail']] as const) {
-    for (const digest of digests) {
-      const image = read(join(directory, digest + suffix + '.dat'), status)
-      if (image) return image
-    }
-  }
   for (const digest of digests) {
-    const image = read(join(bubble, digest + '.dat'), 'preview')
+    const image = read(join(directory, digest + '.dat'), 'preview')
     if (image) return image
   }
-  return undefined
+  let best: ImageFile | undefined
+  for (const digest of digests) {
+    best = read(join(directory, digest + '_t.dat'), 'thumbnail')
+    if (best) break
+  }
+  for (const digest of digests) {
+    for (const suffix of ['_b.dat', '.dat']) {
+      const candidate = read(join(bubble, digest + suffix), 'preview')
+      if (candidate && (!best || hasLargerDimensions(candidate, best))) best = candidate
+    }
+  }
+  return best
+}
+
+function hasLargerDimensions(candidate: ImageFile, current: ImageFile) {
+  const size = rasterDimensions(candidate.body, candidate.mediaType)?.sort((a, b) => a - b)
+  const previous = rasterDimensions(current.body, current.mediaType)?.sort((a, b) => a - b)
+  return size && previous && size[0] >= previous[0] && size[1] >= previous[1]
+    && (size[0] > previous[0] || size[1] > previous[1])
+}
+
+function cardThumbnailDigests(row: MediaRow) {
+  const digests = new Set<string>()
+  for (const raw of [row.content, row.alternate]) {
+    for (const match of mediaXml(raw).matchAll(/<cdnthumbmd5>\s*([a-f0-9]{32})\s*<\/cdnthumbmd5>/ig)) {
+      digests.add(match[1]!.toLowerCase())
+    }
+  }
+  return digests
+}
+
+function cachedMessageMedia(cache: MomentsCdnCache, dataDir: string, row: MediaRow, resourceDigestForRow: () => string): ImageFile | undefined {
+  const urls = new Set<string>()
+  let digests: Iterable<string>
+  if (row.type === 3) {
+    const imageDigests = new Set([
+      packedDigest(row.packed, 3, 4), ...xmlDigests(row.content, 'img'), ...xmlDigests(row.alternate, 'img'), resourceDigestForRow(),
+    ])
+    for (const raw of [row.content, row.alternate]) {
+      const element = /<img\b[^>]*>/i.exec(mediaXml(raw))?.[0] ?? ''
+      for (const match of element.matchAll(/\b(cdnthumbmd5|cdnbigimgurl|cdnmidimgurl|cdnthumburl)\s*=\s*["']([^"']+)["']/ig)) {
+        if (match[1].toLowerCase() === 'cdnthumbmd5') imageDigests.add(match[2])
+        else urls.add(match[2].replaceAll('&amp;', '&'))
+      }
+    }
+    digests = imageDigests
+  } else {
+    for (const raw of [row.content, row.alternate]) {
+      const xml = mediaXml(raw)
+      if (!xml) continue
+      const offset = xml.indexOf('<')
+      if (offset < 0) continue
+      const parsed = decodeMessage(xml.slice(offset), null, BigInt(row.type), null)
+      for (const value of [
+        parsed.link?.cover, parsed.video_card?.cover_url, parsed.music_card?.cover_url,
+        parsed.channel_post?.cover_url, parsed.channel_post?.thumbnail_url,
+        parsed.profile_card?.avatar_url,
+      ]) {
+        if (value) urls.add(value)
+      }
+      for (const match of xml.matchAll(/<(thumburl|cdnthumburl)>\s*(?:<!\[CDATA\[([\s\S]*?)\]\]>|([^<]*))\s*<\/\1>/ig)) {
+        const url = (match[2] ?? match[3]).trim().replaceAll('&amp;', '&')
+        if (url) urls.add(url)
+      }
+    }
+    digests = cardThumbnailDigests(row)
+  }
+  const read = (entry: ReturnType<MomentsCdnCache['byDigest']>) => {
+    const body = entry && readableFile(dataDir, entry.path, IMAGE_LIMIT)
+    return body && entry ? { body, mediaType: entry.mime, status: 'preview' as const } : undefined
+  }
+  for (const digest of digests) {
+    const image = read(cache.byDigest(digest))
+    if (image) return image
+  }
+  for (const url of urls) {
+    const image = read(cache.find({ url })) ?? read(cache.find({ url }, true))
+    if (image) return image
+  }
 }
 
 @Controller('api/reader/recent')

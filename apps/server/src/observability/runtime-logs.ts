@@ -20,6 +20,7 @@ import type { NextFunction, Request, Response } from 'express'
 import { pino, type Logger } from 'pino'
 import { serverDirectory } from '../paths.js'
 import { BUSINESS_EVENT, BusinessLogReader } from './business-log-reader.js'
+import { BusinessJournal, type BusinessJournalFilter } from './business-journal.js'
 
 const LOG_LIMIT = 5 * 1024 * 1024
 const LOG_COPIES = 4
@@ -29,7 +30,8 @@ const MAX_RECENT_TRACES = 12
 const MAX_TRACE_DETAIL_LENGTH = 2_000_000
 const MAX_BLOCK_LENGTH = 240_000
 const MAX_RECENT_EVENTS = 1_000
-const trace = new AsyncLocalStorage<{ id: string; start: number; http: boolean }>()
+type TraceContext = { id: string; start: number; http: boolean; logger: RuntimeLogService }
+const trace = new AsyncLocalStorage<TraceContext>()
 const knownSteps = new Map([
   ['account_source', '确认读取账号'], ['message_query', '查询消息'],
   ['shard_query_decode', '分库查询与解码'], ['sender_profiles', '读取发送者资料'],
@@ -88,6 +90,12 @@ type TraceEntry = {
 }
 
 type BusinessEntry = TraceEntry & { phase: BusinessPhase; operation: string; source: string }
+
+export function readBusinessSql<T>(sql: string, bindings: readonly unknown[], work: () => T,
+  inspect: (result: T) => unknown) {
+  const context = trace.getStore()
+  return context ? context.logger.sqlQuery(context, sql, bindings, work, inspect) : work()
+}
 
 type LifecycleInput = {
   module: string
@@ -327,11 +335,15 @@ export class RuntimeLogService implements OnApplicationShutdown {
   readonly business: BusinessLogReader
   readonly #recentBusiness = new Map<string, BusinessEntry>()
   readonly #details = new Map<string, { remaining: number; records: Map<string, Buffer> }>()
+  readonly #journal: BusinessJournal<BusinessEntry>
 
   constructor(dataDir: string) {
     this.writer = new BatchedRuntimeLog(join(dataDir, 'logs', 'server.log'))
     this.business = new BusinessLogReader(join(dataDir, 'logs', 'business'))
+    this.#journal = new BusinessJournal(join(dataDir, 'logs', 'node-business', 'index.sqlite'))
   }
+
+  get recordingError() { return this.writer.lastError || this.#journal.lastError }
 
   readonly middleware = (req: Request, res: Response, next: NextFunction) => {
     const id = randomUUID().replaceAll('-', '')
@@ -367,7 +379,7 @@ export class RuntimeLogService implements OnApplicationShutdown {
       res.once('finish', completed)
       res.once('close', aborted)
     }
-    trace.run({ id, start, http: true }, next)
+    trace.run({ id, start, http: true, logger: this }, next)
   }
 
   currentTraceId() {
@@ -378,7 +390,7 @@ export class RuntimeLogService implements OnApplicationShutdown {
     const context = trace.getStore()
     const id = options.traceId && TRACE_ID.test(options.traceId) ? options.traceId : undefined
     if (!options.fresh && context && (!id || id === context.id)) return action()
-    return trace.run({ id: id ?? randomUUID().replaceAll('-', ''), start: performance.now(), http: false }, action)
+    return trace.run({ id: id ?? randomUUID().replaceAll('-', ''), start: performance.now(), http: false, logger: this }, action)
   }
 
   lifecycle(input: LifecycleInput) {
@@ -422,24 +434,7 @@ export class RuntimeLogService implements OnApplicationShutdown {
     return this.withBusinessTrace(async () => {
       const context = trace.getStore()!
       const start = performance.now()
-      const { operation, source, jobId, provider, model } = input
-      const request = traceFields(context.id)
-      const record = (entry: TraceEntry, phase: BusinessPhase, details?: readonly DetailBlock[]) => {
-        const duration = phase === 'request' ? null : elapsedSince(start)
-        const fields = {
-          ...entry, event: 'business_operation', phase, operation_id: request.id,
-          operation: safeIdentifier(operation) ?? 'business', source: safeIdentifier(source) ?? 'server',
-          http_request_id: context.http ? context.id : null, job_id: safeIdentifier(jobId),
-          model: safeIdentifier(model), provider: safeIdentifier(provider),
-          duration_ms: duration, step_during_ms: duration, total_during_ms: elapsedSince(context.start),
-        }
-        this.writer.record(fields)
-        this.#recentBusiness.set(entry.id, decodeBusiness(fields, fields))
-        if (this.#recentBusiness.size > MAX_RECENT_EVENTS) {
-          this.#recentBusiness.delete(this.#recentBusiness.keys().next().value!)
-        }
-        if (details?.length) this.#rememberDetail(context.id, entry.id, details)
-      }
+      const { request, record } = this.#businessRecorder(context, start, input)
       record(request, 'request', input.request)
       let result: T
       try {
@@ -462,6 +457,48 @@ export class RuntimeLogService implements OnApplicationShutdown {
     })
   }
 
+  #businessRecorder(context: TraceContext, start: number,
+    { operation, source, jobId, provider, model }: Pick<BusinessInput<unknown>, 'operation' | 'source' | 'jobId' | 'provider' | 'model'>) {
+    const request = traceFields(context.id)
+    const record = (entry: TraceEntry, phase: BusinessPhase, details?: readonly DetailBlock[]) => {
+      const duration = phase === 'request' ? null : elapsedSince(start)
+      const fields = {
+        ...entry, event: 'business_operation', phase, operation_id: request.id,
+        operation: safeIdentifier(operation) ?? 'business', source: safeIdentifier(source) ?? 'server',
+        http_request_id: context.http ? context.id : null, job_id: safeIdentifier(jobId),
+        model: safeIdentifier(model), provider: safeIdentifier(provider),
+        duration_ms: duration, step_during_ms: duration, total_during_ms: elapsedSince(context.start),
+      }
+      this.writer.record(fields)
+      const event = decodeBusiness(fields, fields)
+      this.#recentBusiness.set(entry.id, event)
+      if (this.#recentBusiness.size > MAX_RECENT_EVENTS) {
+        this.#recentBusiness.delete(this.#recentBusiness.keys().next().value!)
+      }
+      const payload = details?.length ? this.#rememberDetail(context.id, entry.id, details) : undefined
+      this.#journal.add(event, payload)
+    }
+    return { request, record }
+  }
+
+  sqlQuery<T>(context: TraceContext, sql: string, bindings: readonly unknown[], work: () => T,
+    inspect: (result: T) => unknown) {
+    const { request, record } = this.#businessRecorder(context, performance.now(), { operation: 'sql.query', source: 'reader' })
+    const json = (value: unknown) => JSON.stringify(value, (_key, entry) => typeof entry === 'bigint' ? entry.toString() : entry)
+    record(request, 'request', [{ label: 'SQL', text: sql.trim() }, { label: '参数', text: json(bindings) }])
+    let result: T
+    try { result = work() }
+    catch (error) {
+      const failure = errorDetails(error)
+      record({ ...traceFields(context.id), failed: true, level: 'error', error_type: failure.name }, 'error')
+      throw error
+    }
+    let details: DetailBlock[] | undefined
+    try { details = [{ label: '查询结果', text: json(inspect(result)) }] } catch { /* Diagnostics never block a read. */ }
+    record(traceFields(context.id), 'result', details)
+    return result
+  }
+
   #rememberDetail(traceId: string, eventId: string, blocks: readonly DetailBlock[]) {
     const existing = this.#details.get(traceId)
     const details = existing ?? { remaining: MAX_TRACE_DETAIL_LENGTH, records: new Map<string, Buffer>() }
@@ -477,13 +514,15 @@ export class RuntimeLogService implements OnApplicationShutdown {
       details.remaining -= block.length + 2
     }
     if (!captured.length) return
-    details.records.set(eventId, Buffer.from(captured.join('\n\n'), 'utf8'))
+    const payload = Buffer.from(captured.join('\n\n'), 'utf8')
+    details.records.set(eventId, payload)
     this.#details.set(traceId, details)
     if (this.#details.size > MAX_RECENT_TRACES) this.#details.delete(this.#details.keys().next().value!)
+    return payload
   }
 
   #payloadFor(event: TraceEntry) {
-    return event.trace_id ? this.#details.get(event.trace_id)?.records.get(event.id) : undefined
+    return (event.trace_id ? this.#details.get(event.trace_id)?.records.get(event.id) : undefined) ?? this.#journal.detail(event.id)
   }
 
   payload(event: TraceEntry, offset: number, limit: number) {
@@ -540,7 +579,7 @@ export class RuntimeLogService implements OnApplicationShutdown {
     }))
   }
 
-  async events() {
+  async events(filter: BusinessJournalFilter = {}) {
     const collected: TraceEntry[] = []
     for (let copy = 0; copy <= LOG_COPIES; copy++) {
       const path = copy ? this.writer.path + '.' + copy : this.writer.path
@@ -567,16 +606,18 @@ export class RuntimeLogService implements OnApplicationShutdown {
       }
     }
     const events = new Map(collected.map(event => [event.id, event]))
+    for (const event of this.#journal.events(filter)) events.set(event.id, event)
     for (const event of Array.from(this.#recentBusiness.values()).reverse()) {
       if (!events.has(event.id)) events.set(event.id, event)
     }
     return [...events.values()].sort((first, second) => second.timestamp.localeCompare(first.timestamp)).map(event => {
-      const bytes = this.#payloadFor(event)?.length
+      const bytes = event.payload_bytes ?? this.#journal.pendingBytes(event.id)
       return bytes === undefined ? event : { ...event, payload_bytes: bytes }
     })
   }
 
   onApplicationShutdown() {
+    this.#journal.close()
     return this.writer.close()
   }
 }
@@ -599,8 +640,11 @@ class RuntimeLogController {
       throw new BadRequestException('运行日志查询参数无效')
     }
     if (query.source && !['system', 'business'].includes(query.source)) throw new BadRequestException('不支持此日志来源')
-    const events = await this.logs.events()
     const business = query.source === 'business'
+    const events = await this.logs.events(business ? {
+      cursor: query.cursor, start, end, traceId: query.trace_id, reference: query.reference,
+      event: query.event, module: query.module, level: query.level, failedOnly: ['true', '1'].includes(query.failed_only ?? ''),
+    } : {})
     const sourceEvents = events.filter(event => isBusiness(event) === business)
     if (business && (!sourceEvents.length && !query.cursor || query.cursor && BUSINESS_EVENT.test(query.cursor))) {
       return this.logs.business.list({
@@ -621,7 +665,7 @@ class RuntimeLogController {
         && event.module.toLowerCase().includes(lowerModule) && event.event.toLowerCase().includes(lowerEvent)
     })
     return { items: matches.slice(0, limit), next_cursor: matches.length > limit ? matches[limit - 1]!.id : null,
-      recording_error: this.logs.writer.lastError }
+      recording_error: this.logs.recordingError }
   }
 
   @Get(':id')
@@ -629,13 +673,14 @@ class RuntimeLogController {
     res.setHeader('Cache-Control', 'no-store')
     const repository_path = serverDirectory
     if (BUSINESS_EVENT.test(id)) return { ...this.logs.business.detail(id), repository_path }
-    const events = await this.logs.events()
+    const events = await this.logs.events({ id })
     const event = events.find(candidate => candidate.id === id)
     if (!event) throw new GoneException('对应日志已轮转清理')
+    const related = event.trace_id ? await this.logs.events({ traceId: event.trace_id }) : []
     return {
       event, repository_path,
-      related: events.filter(candidate => candidate.id !== id && event.trace_id && candidate.trace_id === event.trace_id).slice(0, 20),
-      recording_error: this.logs.writer.lastError,
+      related: related.filter(candidate => candidate.id !== id && candidate.trace_id === event.trace_id).slice(0, 20),
+      recording_error: this.logs.recordingError,
     }
   }
 
@@ -647,7 +692,8 @@ class RuntimeLogController {
     if (!TRACE_ID.test(id) || !Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new BadRequestException('业务日志分页参数无效')
     }
-    const items = (await this.logs.events()).filter(event => isBusiness(event) && event.trace_id === id).reverse()
+    const items = (await this.logs.events({ traceId: id, cursor, ascending: true }))
+      .filter(event => isBusiness(event) && event.trace_id === id).reverse()
     if (!items.length) return { run_id: id, ...this.logs.business.list({ runId: id, limit, cursor }) }
     const offset = cursor ? items.findIndex(event => event.id === cursor) + 1 : 0
     if (cursor && !offset) throw new GoneException('对应日志已轮转清理')
@@ -663,7 +709,7 @@ class RuntimeLogController {
     const length = Number(limit ?? 65536)
     if (BUSINESS_EVENT.test(id)) return this.logs.business.payload(id, start, length)
     if (!TRACE_ID.test(id)) throw new BadRequestException('业务事件编号无效')
-    const event = (await this.logs.events()).find(candidate => candidate.id === id && isBusiness(candidate))
+    const event = (await this.logs.events({ id })).find(candidate => candidate.id === id && isBusiness(candidate))
     if (!event) throw new GoneException('对应日志已轮转清理')
     return this.logs.payload(event, start, length)
   }

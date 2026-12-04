@@ -29,7 +29,7 @@ M004 @U02：你他妈就是个蠢货，别在这儿丢人了。`
 const cacheTtl = 30 * 24 * 60 * 60 * 1000
 
 type Model = ReturnType<typeof storedModel>
-type ReportModel = (settings: Model, prompt: string, options: {
+export type ReportModel = (settings: Model, prompt: string, options: {
   model?: string; system?: string; json?: boolean; signal?: AbortSignal
 }) => Promise<{ answer: string; model: string; seconds: number }>
 type PdfRenderer = (html: string, dataDir: string, signal?: AbortSignal) => Promise<Buffer>
@@ -39,6 +39,11 @@ type TrialSetting = ReturnType<typeof inheritedSettings>
 type ReportStep = (stage: string, fields?: {
   status?: string; startedAt?: number; error?: unknown; count?: number
 }) => void
+type TrialWarnings = ReturnType<typeof validateDecision>
+type TrialModelCache = {
+  get(key: string): Awaited<ReturnType<ReportModel>> | undefined
+  save(key: string, result: Awaited<ReturnType<ReportModel>>): void
+}
 
 export const reportModel = Symbol('reportModel')
 export const reportPdfRenderer = Symbol('reportPdfRenderer')
@@ -77,7 +82,7 @@ function dayStart(value: unknown) {
   return { day, start: utc / 1000 - 8 * 3600 }
 }
 
-function atomicReport(path: string, contents: Buffer | string) {
+export function atomicReport(path: string, contents: Buffer | string) {
   mkdirSync(dirname(path), { recursive: true })
   const temporary = `${path}.${randomUUID()}.tmp`
   try {
@@ -104,6 +109,16 @@ export function trialTranscript(rows: Message[]) {
     return `${messageId} ${token}：${text}`
   })
   return { transcript: lines.join('\n'), names, evidence }
+}
+
+export function trialSampleInput(): ReturnType<typeof trialTranscript> {
+  const names = { '@U01': '张三', '@U02': '李四' }
+  const evidence: ReturnType<typeof trialTranscript>['evidence'] = {}
+  for (const match of sample.matchAll(/^(M\d+) @(U\d+)：(.*)$/gm)) {
+    const [, source_message_id, user_id, text] = match
+    evidence[source_message_id] = { user_id, text, wechat_user_id: user_id, source_message_id }
+  }
+  return { transcript: sample, names, evidence }
 }
 
 function trialHtml(output: Record<'original' | 'cards' | 'clerk' | 'seconds' | 'summary' | 'penalty', string>) {
@@ -227,17 +242,43 @@ export async function generateTrial(
   progress: (message: string) => void, step?: ReportStep,
 ) {
   if (!rows.length) throw new ReaderError(422, '指定范围内没有群聊记录')
-  const { transcript, names, evidence } = trialTranscript(rows)
+  return (await generateTrialResult(trialTranscript(rows), settings, model, executor, progress, step)).html
+}
+
+export function buildAutomaticTrial(
+  input: ReturnType<typeof trialTranscript>, dataDir: string, settings: TrialSetting, jobId: string, progress: (message: string) => void,
+  signal?: AbortSignal, logs?: RuntimeLogService, cache?: TrialModelCache,
+) {
+  const model = createAutomationDatabase(dataDir)(db => storedModel(db, 'trial'))
+  const generate = traceReportModel(logs, 'chat_trial', defaultModel, jobId)
+  const step = reportSteps(logs, 'chat_trial', jobId)
+  const run = () => generateTrialResult(input, settings, model, generate, progress, step, signal, cache)
+  return logs ? logs.withBusinessTrace(run) : run()
+}
+
+export async function generateTrialResult(
+  { transcript, names, evidence }: ReturnType<typeof trialTranscript>, settings: TrialSetting, model: Model, executor: ReportModel,
+  progress: (message: string) => void, step?: ReportStep, signal?: AbortSignal, cache?: TrialModelCache,
+) {
   const original = judgePrompt(transcript, String(settings.trial_intro), String(settings.trial_prompt))
   const judges = String(settings.trial_judges).split(/\r?\n/).map(line => line.trim()).filter(Boolean)
   if (judges.length > 3) throw new ReaderError(422, '法官模型最多配置三个')
   const roles = { judge: '法官', clerk: '书记官', penalty: '处罚书记官' }
-  const call = async (role: keyof typeof roles, prompt: string, selected?: string, json = false) => {
+  const call = async (role: keyof typeof roles, prompt: string, selected?: string, json = false, index = 0) => {
+    signal?.throwIfAborted()
     const label = `${roles[role]} · ${selected || '默认模型'}`
+    const key = cache && !json ? createHash('sha256')
+      .update(JSON.stringify([role, index, model.provider, selected || model.model, prompt])).digest('hex') : undefined
+    const cached = key ? cache?.get(key) : undefined
+    if (cached) {
+      progress(`${label} 已复用上次结果`)
+      return cached
+    }
     progress(`${label} 正在调用`)
     const startedAt = performance.now()
     try {
-      const result = await executor(model, prompt, { model: selected, json })
+      const result = await executor(model, prompt, { model: selected, json, signal })
+      if (key) cache?.save(key, result)
       step?.(role, { status: 'completed', startedAt })
       progress(`${label} 已返回 · ${formatElapsed(result.seconds)} 秒`)
       return result
@@ -246,7 +287,8 @@ export async function generateTrial(
       throw error
     }
   }
-  const parallel = await Promise.allSettled((judges.length ? judges : [undefined]).map(judge => call('judge', original, judge)))
+  const parallel = await Promise.allSettled((judges.length ? judges : [undefined]).map((judge, index) =>
+    call('judge', original, judge, false, index)))
   const results = parallel.map(result => {
     if (result.status === 'rejected') throw result.reason
     return result.value
@@ -257,16 +299,22 @@ export async function generateTrial(
   const summarize = call('clerk', `${settings.trial_summary || modelFallback}\n\n${judgeText}`, clerk)
   const penalty = settings.trial_auto_warn
     ? renderPenalty(original, judgeText, names, evidence, (prompt) => call('penalty', prompt, clerk, true), progress, step)
-    : Promise.resolve('')
-  const [summary, warningSection] = await Promise.all([summarize, penalty])
+    : Promise.resolve({ html: '', complete: true, warnings: [] })
+  const [clerkResult, penaltyResult] = await Promise.allSettled([summarize, penalty])
+  if (clerkResult.status === 'rejected') throw clerkResult.reason
+  if (penaltyResult.status === 'rejected') throw penaltyResult.reason
+  const summary = clerkResult.value
+  const warningSection = penaltyResult.value
+  signal?.throwIfAborted()
   const cards = results.map((result, index) =>
     `<details><summary>裁决 ${index + 1}<small>${escapeHtml(result.model)} · ${formatElapsed(result.seconds)} 秒</small></summary>`
     + `<article>${markdown(restoreNames(result.answer, names))}</article></details>`).join('\n')
   progress('正在生成 HTML')
-  return trialHtml({
+  const html = trialHtml({
     original: escapeHtml(restoreNames(original, names)), cards, clerk: escapeHtml(summary.model),
-    seconds: formatElapsed(summary.seconds), summary: markdown(restoreNames(summary.answer, names)), penalty: warningSection,
+    seconds: formatElapsed(summary.seconds), summary: markdown(restoreNames(summary.answer, names)), penalty: warningSection.html,
   })
+  return { html, complete: warningSection.complete, warnings: warningSection.warnings }
 }
 
 async function renderPenalty(original: string, judgeText: string, names: Record<string, string>,
@@ -275,6 +323,8 @@ async function renderPenalty(original: string, judgeText: string, names: Record<
 ) {
   const prompt = [penaltyPrompt, original, judgeText].join('\n\n')
   let body: string
+  let warnings: TrialWarnings = []
+  let complete = false
   const startedAt = performance.now()
   try {
     let response = await call(prompt)
@@ -288,16 +338,19 @@ async function renderPenalty(original: string, judgeText: string, names: Record<
       verdicts = validateDecision(response.answer, evidence)
       progress('处罚 JSON 修正后已通过校验')
     }
-    body = verdicts.map(notice => `<article>${markdown(restoreNames(notice.notify_content, names))}</article>`).join('')
+    warnings = verdicts.map(notice => ({ ...notice, notify_content: restoreNames(notice.notify_content, names) }))
+    complete = true
+    body = warnings.map(notice => `<article>${markdown(notice.notify_content)}</article>`).join('')
       || '<p>没有符合条件的警告建议。</p>'
   } catch (error) {
     step?.('validate_penalty', { status: 'failed', startedAt, error })
     progress('处罚提取失败')
     body = '<p>处罚提取失败。</p>'
   }
-  return '<section><div class="penalty-heading"><h2>处罚依据</h2>'
+  const html = '<section><div class="penalty-heading"><h2>处罚依据</h2>'
     + '<button type="button" data-copy="penalty-prompt">复制处罚请求</button></div>'
     + `<pre id="penalty-prompt" hidden>${escapeHtml(prompt)}</pre>${body}</section>`
+  return { html, complete, warnings }
 }
 
 @Controller('api/reader')

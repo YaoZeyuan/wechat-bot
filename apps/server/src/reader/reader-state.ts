@@ -6,7 +6,7 @@ import { Inject, Injectable } from '@nestjs/common'
 import { SqlcipherReader, closeAllMessageConnections } from './sqlcipher-reader.js'
 import { ReaderError, record } from '../shared/input.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
-import { collectDatabasePages, discoverLocalAccounts, findKeyManifest, type LocalAccount } from './accounts/local-key-files.js'
+import { collectDatabasePages, discoverLocalAccounts, findKeyManifest, storagePath, type LocalAccount } from './accounts/local-key-files.js'
 import type { KeyRefreshResult, KeyWorkerInput } from './accounts/wechat-keys-worker.js'
 
 type StoredAccount = {
@@ -135,8 +135,13 @@ export class ReaderState {
       const accountRef = createHash('sha256').update(`${account.account}\0${account.database_path}`).digest('hex').slice(0, 24)
       return { account: account.account, databasePath: account.database_path, accountRef, manifestFile: '' }
     })
-    const selected = accounts.some(item => item.accountRef === this.#state.selected) ? this.#state.selected
-      : accounts.length === 1 ? accounts[0]!.accountRef : null
+    const selected = this.#state.selected ?? (accounts.length === 1 ? accounts[0]!.accountRef : null)
+    const configured = this.#state.accounts.find(item => item.accountRef === selected)
+    if (configured && !accounts.some(item => item.accountRef === selected)) {
+      this.#readers.delete(configured.accountRef)
+      this.#summaries.delete(configured.accountRef)
+      accounts.push(configured)
+    }
     for (const account of accounts) {
       if (account.manifestFile) continue
       const path = findKeyManifest(this.#dataDir, account.account)
@@ -161,7 +166,7 @@ export class ReaderState {
     return name
   }
 
-  select(body: unknown) {
+  select(body: unknown, monitoringActive = false) {
     this.#lastRefresh = undefined
     if (record(body) && body.key_manifest_path !== undefined && this.#refresh) throw new ReaderError(409, '正在准备读取数据，请等待当前取钥结束后再导入清单')
     if (!record(body) || typeof body.account !== 'string' || typeof body.database_path !== 'string'
@@ -171,6 +176,10 @@ export class ReaderState {
     }
     const account = body.account.trim()
     const directory = body.database_path
+    const current = this.#state.accounts.find(item => item.accountRef === this.#state.selected)
+    if (monitoringActive && (current?.account !== account || current.databasePath !== directory)) {
+      throw new ReaderError(409, '切换账号前请先停止后台监听，并等待当前读取结束')
+    }
     if (body.key_manifest_path === undefined) {
       const item = this.#state.accounts.find(item => item.account === account && item.databasePath === directory)
       if (!item) throw new ReaderError(404, '所选账号不存在，请先导入逐库密钥清单')
@@ -243,6 +252,38 @@ export class ReaderState {
     return this.#reader(this.#selectedAccount(expectedRef))
   }
 
+  snapshotReader(account: string, databasePath: string) {
+    const local = findKeyManifest(this.#dataDir, account)
+    let path: string
+    try {
+      path = storagePath(databasePath)
+    } catch {
+      throw new ReaderError(422, '无法打开离线副本的数据库目录')
+    }
+    const imported = this.#state.accounts.filter(item => item.account === account && item.manifestFile)
+      .sort((left, right) => Number(right.databasePath === path) - Number(left.databasePath === path))
+      .map(item => join(this.#keyDir, item.manifestFile))
+    const manifests = new Set(local ? [...imported, local] : imported)
+    if (!manifests.size) throw new ReaderError(422, '未找到此账号的逐库密钥清单，请先准备读取数据或导入已有清单')
+    let failure: ReaderError | undefined
+    for (const manifest of manifests) {
+      try {
+        const source = new SqlcipherReader(account, path, manifest)
+        source.check()
+        return source
+      } catch (error) {
+        if (!(error instanceof ReaderError)) throw error
+        failure ??= error
+      }
+    }
+    throw failure ?? new ReaderError(422, '无法验证离线副本的逐库密钥清单')
+  }
+
+  selectedNickname(expectedRef?: string) {
+    const item = this.#selectedAccount(expectedRef)
+    return this.#details(item).nickname || item.account
+  }
+
   check() {
     const reader = this.selected()
     try {
@@ -262,9 +303,11 @@ export class ReaderState {
     if (this.#refresh) return this.#refreshCheckOnly && !checkOnly
       ? this.#refresh.then(() => this.refreshKeys(force)) : this.#refresh
     if (!this.#state.accounts.length) this.#discover()
-    const accounts: LocalAccount[] = this.#state.accounts.map(item => ({ account: item.account, database_path: item.databasePath }))
+    const selected = checkOnly ? null : this.#state.selected
+    const targets = this.#state.accounts.filter(item => !selected || item.accountRef === selected)
+    const accounts: LocalAccount[] = targets.map(item => ({ account: item.account, database_path: item.databasePath }))
     if (!accounts.length) return Promise.reject(new ReaderError(422, '未找到微信数据目录，请登录微信后刷新账号列表，或指定 WECHAT_DATA_DIR'))
-    const imported: KeyWorkerInput['imported'] = this.#state.accounts.filter(item => item.manifestFile)
+    const imported: KeyWorkerInput['imported'] = targets.filter(item => item.manifestFile)
       .map(item => [item.databasePath, join(this.#keyDir, item.manifestFile)])
     const identity = this.#refreshIdentity(accounts)
     const cached = this.#lastRefresh

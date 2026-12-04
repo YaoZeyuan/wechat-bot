@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { dshExportGuidance, isDshWorkbench } from './dshWorkbench'
+import { dshExportGuidance, hasDshFileSave, isDshWorkbench } from './dshWorkbench'
 import TroubleshootingLink from './TroubleshootingLink.vue'
+import WorkspaceExportSave from './WorkspaceExportSave.vue'
 import { cancelChatExport, canCancelChatExport, exportDownloadUrl, exportFileTypes, ExportRequestError, momentsImageProgress, type ChatExport } from './workspaceExports'
 
 const props = defineProps<{ job: ChatExport; accountRef: string; showDownloadGuidance?: boolean }>()
@@ -92,7 +93,9 @@ async function cancel() {
     <a-button v-if="canCancelChatExport(job)" html-type="button" size="small" :loading="cancelling" @click="cancel">取消导出</a-button>
     <template v-if="job.status === 'completed'">
       <a v-if="!isDshWorkbench" :href="exportDownloadUrl(job, accountRef)" download>下载 {{ fileType.label }}</a>
-      <p v-else-if="showDownloadGuidance" class="download-guidance">{{ dshExportGuidance }}</p>
+      <WorkspaceExportSave v-else-if="hasDshFileSave || !showDownloadGuidance"
+        :job-id="job.id" :account-ref="accountRef" :format="job.format" />
+      <p v-else class="download-guidance">{{ dshExportGuidance }}</p>
       <p v-if="momentsHtml">解压后打开 total.html 浏览全部动态。</p>
       <p v-else-if="job.format === 'html'">解压后打开 index.html 即可离线浏览。</p>
     </template>

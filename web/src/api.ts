@@ -383,6 +383,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 interface SenderJobResult {
   trial_resumable?: boolean
+  reports?: ('pdf' | 'trial-html')[]
   trigger_text?: string
   status: string
   steps: string[]
@@ -455,6 +456,7 @@ export const api = {
   submitSenderJob: (payload: unknown) =>
     request<SenderJobResult>('/sender/jobs', { method: 'POST', body: JSON.stringify(payload) }),
   senderHealth: () => request<Record<string, { status: "ready" | "unknown" | "failed"; detail: string }>>("/sender/health"),
+  prepareSenderDevice: () => request<{ ready: boolean }>('/sender/prepare-device', { method: 'POST', body: JSON.stringify({ confirm: true }) }),
   senderJob: (id: string) => request<SenderJobResult>(`/sender/jobs/${id}`),
   senderHistoryAi: (id: string) => request<SenderAiLog[]>(`/sender/history/${id}/ai`),
   senderHistoryTrialHtml: (id: string) => `${BASE}/sender/history/${id}/trial-html`,

@@ -2,6 +2,17 @@ import type { HistoryMessage, LocalReaderAccount, RecentReaderMessage } from './
 
 type ReaderMessage = RecentReaderMessage | HistoryMessage
 
+// Legacy SoftBank emoji codes found in older contact names.
+// https://www.unicode.org/wg2/docs/n3681.pdf
+const legacyNicknameEmoji: Record<string, string> = {
+  '\uE307': '\u{1F334}',
+  '\uE03E': '\u{1F3B5}',
+}
+
+export function displayNickname(name: string) {
+  return name.replace(/[\uE000-\uF8FF]/g, character => legacyNicknameEmoji[character] ?? character)
+}
+
 export function isSystemMessage(message: ReaderMessage) {
   return message.is_system_notice ?? (message.kind !== 'emoji' && (message.type_code ?? 0) % 4294967296 !== 47
     && (message.message_label === '系统消息' || message.message_label === '拍一拍'))

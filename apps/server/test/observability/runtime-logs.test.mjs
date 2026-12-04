@@ -93,7 +93,7 @@ test('Pino persists a failed step and an aborted HTTP request on the same trace 
   assert.equal(reopened.find(row => row.event === 'http_request').failed, true)
 })
 
-test('business traces group model phases while retaining details only for recent runs in memory', async t => {
+test('business detail is buffered separately from Pino and remains readable after restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'wechat-bot-business-log-'))
   const logs = new RuntimeLogService(dir)
   t.after(async () => {
@@ -125,14 +125,15 @@ test('business traces group model phases while retaining details only for recent
   for (let index = 0; index < 12; index++) {
     await logs.businessOperation({ operation: 'fixture.run', source: 'test', request: [{ label: '输入', text: '测试' }] }, async () => index)
   }
-  assert.throws(() => logs.payload(run[0], 0, 65536), /已过期/)
+  assert.match(logs.payload(run[0], 0, 65536).text, /样例模型输入/)
   await logs.onApplicationShutdown()
   const disk = await readFile(logs.writer.path, 'utf8')
   assert.ok(!disk.includes(prompt) && !disk.includes(answer))
   assert.ok(!disk.includes('模型接口返回 HTTP 429'))
   const reopened = new RuntimeLogService(dir)
+  t.after(() => reopened.onApplicationShutdown())
   const persisted = (await reopened.events()).find(item => item.id === run[0].id)
   assert.equal(persisted.event, run[0].event)
-  assert.equal(persisted.payload_bytes, undefined)
-  assert.throws(() => reopened.payload(persisted, 0, 65536), /已过期/)
+  assert.ok(persisted.payload_bytes > 0)
+  assert.match(reopened.payload(persisted, 0, 65536).text, /样例模型输入/)
 })

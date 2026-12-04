@@ -17,15 +17,25 @@ interface WechatWorkbenchExport {
 }
 
 interface WechatWorkbenchContext {
+  effect(setup: () => () => void): void
   slots: {
-    inject(name: 'main' | 'sidebar.footer.action', register: () => () => void): void
+    inject(name: 'sidebar.right.pane.tab' | 'sidebar.footer.action', register: () => () => void): void
     register(
-      options: { name: 'main'; key: string } | { name: 'sidebar.footer.action'; id: string },
+      options: { name: 'sidebar.right.pane.tab'; key: string } | { name: 'sidebar.footer.action'; id: string },
       component: (props: { wide: boolean }) => unknown,
     ): () => void
   }
-  layout: { selectPanel(id: string | null): void }
-  sidebarRight: { openTab(kind: 'browser', options: { params: { url: string } }): void }
+  sidebarRightTabs: {
+    register(definition: {
+      id: string
+      kind: string
+      title(): string
+      guide: { id: string; order: number; title(): string; description(): string }[]
+    }): () => void
+  }
+  sidebarRight: {
+    openTab(kind: 'wechat-workbench'): void
+  }
   fileActions: {
     canSaveAs: boolean
     save(
@@ -52,7 +62,8 @@ interface WechatWorkbenchLoader {
   }): void
 }
 
-const wechatWorkbenchPanelId = 'wechat-workbench'
+const wechatWorkbenchTab = 'wechat-workbench'
+const wechatWorkbenchTitle = '微信工作台'
 const wechatWorkbenchPath = '/wechat-workbench'
 const wechatWorkbenchMessages: Record<WechatWorkbenchStatus, string> = {
   stopped: '已停止',
@@ -115,57 +126,70 @@ async function wechatWorkbenchRequest(path: string, signal: AbortSignal, body?: 
   return payload
 }
 
-function wechatWorkbenchExports(value: unknown): WechatWorkbenchExport[] {
-  const items = wechatWorkbenchRecord(value)?.items
-  if (!Array.isArray(items)) throw new Error('导出记录响应格式不正确。')
-  return items.flatMap((item) => {
-    const record = wechatWorkbenchRecord(item)
-    if (!record || typeof record.id !== 'string' || !/^[a-f0-9]{32}$/.test(record.id)
-        || typeof record.title !== 'string' || typeof record.format !== 'string'
-        || !Object.hasOwn(wechatWorkbenchFormats, record.format)) return []
-    const format = wechatWorkbenchFormats[record.format as keyof typeof wechatWorkbenchFormats]
-    if (record.extension !== format.extension) return []
-    return [{ id: record.id, title: record.title, ...format,
-      filename: format.extension === 'csv' && typeof record.filename === 'string' ? record.filename : undefined }]
-  })
+function wechatWorkbenchExport(value: unknown): WechatWorkbenchExport | undefined {
+  const record = wechatWorkbenchRecord(value)
+  if (!record || typeof record.id !== 'string' || !/^[a-f0-9]{32}$/.test(record.id)
+      || typeof record.title !== 'string' || typeof record.format !== 'string'
+      || !Object.hasOwn(wechatWorkbenchFormats, record.format)) return undefined
+  const format = wechatWorkbenchFormats[record.format as keyof typeof wechatWorkbenchFormats]
+  if (record.extension !== format.extension) return undefined
+  return { id: record.id, title: record.title, ...format,
+    filename: typeof record.filename === 'string' ? record.filename : undefined }
 }
 
+const wechatWorkbenchSidebarCss = `
+div:has(> [data-slot="sidebar.footer.action"] .wxwb-sidebar-entry[data-wide]){flex-wrap:wrap}
+.wxwb-sidebar-entry{box-sizing:border-box;min-width:0;padding-block:4px}
+.wxwb-sidebar-entry[data-wide]{flex:0 0 100%;padding-inline:calc(var(--dsh-sidebar-paint-inset,10px) + 1px)}
+.wxwb-sidebar-button{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;min-height:30px;padding:3px 7px;border-radius:var(--dsw-radius-md,8px);background:light-dark(#e8f5ee,#233b30);border:1px solid light-dark(#a6c9b6,#557c66);color:light-dark(#245540,#bcf0d2);font:inherit;font-weight:600;line-height:1.2;white-space:nowrap;cursor:pointer}
+.wxwb-sidebar-entry[data-wide] .wxwb-sidebar-button{min-height:38px}
+.wxwb-sidebar-button:hover{background:light-dark(#dcefe4,#2d493c)}
+.wxwb-sidebar-button:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.wxwb-sidebar-error{margin:4px 0 0;font-size:12px;text-align:center;color:var(--dsw-alias-label-secondary,inherit)}
+`
+
 const wechatWorkbenchCss = `
-.wxwb-panel{--wxwb-canvas:#141919;--wxwb-surface:#1b2322;--wxwb-border:#3a4b44;--wxwb-text:#e9f2ef;--wxwb-muted:#a1b8b0;--wxwb-accent:#8fe2bb;--wxwb-on-accent:#112c20;--wxwb-error:#ffb9ae;box-sizing:border-box;height:100%;overflow:auto;background:var(--wxwb-canvas);color:var(--wxwb-text);padding:calc(var(--dsh-frame-top-clearance,0px) + 24px) 28px 36px;font-family:inherit;font-size:14px;line-height:1.5}
-.wxwb-body{max-width:940px;margin:0 auto;display:grid;gap:18px}
-.wxwb-panel h1,.wxwb-panel h2,.wxwb-panel p,.wxwb-panel dl{margin:0}
-.wxwb-panel h1{font-size:26px;line-height:1.25;font-weight:700}
+.wxwb-shell,.wxwb-frame{box-sizing:border-box;width:100%;height:100%;min-height:0;border:0}
+.wxwb-shell{display:grid;grid-template-columns:min(158px,38%) minmax(0,1fr);background:#f4f6f3;color:#22332c;font-size:14px;line-height:1.5}
+.wxwb-frame{display:block;background:#f4f6f3}
+.wxwb-nav{min-width:0;overflow:auto;padding:22px 8px;background:#173d35;color:#f2f6ef}
+.wxwb-brand{display:flex;align-items:center;gap:8px;margin:0 4px 24px;font-size:16px;font-weight:700;letter-spacing:-.5px;flex-wrap:wrap}
+.wxwb-nav-group{margin:0 0 20px}
+.wxwb-nav-group p{margin:0;padding:0 9px 7px;color:#a7c1b5;font-size:11px;font-weight:600}
+.wxwb-nav-item{display:block;padding:8px 9px;border-radius:7px;color:#e3ede6;font-size:13px}
+.wxwb-nav-item[aria-disabled="true"]{color:#a7bdb3}
+.wxwb-nav-item[aria-current="page"]{background:#d9efdf;color:#173f32;font-weight:650}
+.wxwb-panel{--wxwb-surface:#fff;--wxwb-border:#d4dfd6;--wxwb-text:#22332c;--wxwb-muted:#576d61;--wxwb-accent:#236750;--wxwb-error:#943932;box-sizing:border-box;overflow:auto;padding:24px 20px}
+.wxwb-body{max-width:740px;margin:0 auto;display:grid;gap:14px}
+.wxwb-panel h1{margin:0;font-size:23px;font-weight:700}
+.wxwb-panel h2,.wxwb-panel p{margin:0}
 .wxwb-panel h2{font-size:17px;font-weight:650}
-.wxwb-card{min-width:0;background:var(--wxwb-surface);border:1px solid var(--wxwb-border);border-radius:18px;padding:18px 20px;display:grid;gap:14px}
+.wxwb-card{min-width:0;background:var(--wxwb-surface);border:1px solid var(--wxwb-border);border-radius:12px;padding:18px 20px;display:grid;gap:14px}
 .wxwb-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
-.wxwb-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
 .wxwb-panel button,.wxwb-panel input{font:inherit}
-.wxwb-button{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--wxwb-border);border-radius:9px;min-height:38px;padding:6px 12px;color:var(--wxwb-text);background:var(--wxwb-canvas);font-weight:600;cursor:pointer}
+.wxwb-button{display:inline-flex;align-items:center;justify-content:center;gap:8px;border:1px solid var(--wxwb-border);border-radius:8px;min-height:38px;padding:6px 12px;color:var(--wxwb-text);background:var(--wxwb-surface);font-weight:600;cursor:pointer}
 .wxwb-button:not(:disabled):hover{border-color:var(--wxwb-accent)}
-.wxwb-button--primary{color:var(--wxwb-on-accent);background:var(--wxwb-accent);border-color:var(--wxwb-accent)}
 .wxwb-button:focus-visible,.wxwb-panel input:focus-visible{outline:2px solid var(--wxwb-accent);outline-offset:2px}
 .wxwb-button:disabled{opacity:.48;cursor:default}
-.wxwb-switch-track{position:relative;width:34px;height:19px;border-radius:12px;background:var(--wxwb-border)}
-.wxwb-switch-track::after{content:"";position:absolute;left:3px;top:3px;width:13px;height:13px;border-radius:50%;background:var(--wxwb-text)}
+.wxwb-switch-track{position:relative;width:34px;height:19px;border-radius:12px;background:#82968a}
+.wxwb-switch-track::after{content:"";position:absolute;left:3px;top:3px;width:13px;height:13px;border-radius:50%;background:#fff}
 .wxwb-button[aria-checked="true"] .wxwb-switch-track{background:var(--wxwb-accent)}
-.wxwb-button[aria-checked="true"] .wxwb-switch-track::after{left:18px;background:var(--wxwb-on-accent)}
+.wxwb-button[aria-checked="true"] .wxwb-switch-track::after{left:18px}
 .wxwb-dot{width:9px;height:9px;border-radius:50%;background:var(--wxwb-muted)}
-.wxwb-dot--running{background:var(--wxwb-accent)}
 .wxwb-dot--failed{background:var(--wxwb-error)}
 .wxwb-status{display:inline-flex;align-items:center;gap:7px;font-weight:600}
 .wxwb-input{display:inline-flex;align-items:center;gap:8px}
-.wxwb-input input{color:var(--wxwb-text);background:var(--wxwb-canvas);border:1px solid var(--wxwb-border);border-radius:8px;padding:7px 9px;max-width:108px}
-.wxwb-subtle{color:var(--wxwb-muted);line-height:1.55}
-.wxwb-address{overflow-wrap:anywhere}
+.wxwb-input input{color:var(--wxwb-text);background:var(--wxwb-surface);border:1px solid var(--wxwb-border);border-radius:8px;padding:7px 9px;width:82px}
+.wxwb-subtle{color:var(--wxwb-muted)}
 .wxwb-error{color:var(--wxwb-error)}
-.wxwb-validation{display:grid;gap:9px;line-height:1.5}
-.wxwb-validator{display:grid;grid-template-columns:126px minmax(0,1fr);gap:10px;border-top:1px solid var(--wxwb-border);padding-top:9px}
-.wxwb-panel dd{margin:0}
-.wxwb-exports{list-style:none;padding:0;margin:0;display:grid;gap:8px}
-.wxwb-exports li{border-top:1px solid var(--wxwb-border);padding-top:8px}
-.wxwb-exports strong{overflow-wrap:anywhere}
-@media(max-width:620px){.wxwb-panel{padding-right:14px;padding-left:14px}.wxwb-card{padding:14px}.wxwb-validator{grid-template-columns:minmax(0,1fr);gap:2px}}
+@media(max-width:620px){.wxwb-panel{padding-right:14px;padding-left:14px}.wxwb-card{padding:14px}}
 `
+
+const wechatWorkbenchNavigation = [
+  { label: '工作区', items: ['聊天记录', '我的朋友圈', '群机器人', '排障指南'] },
+  { label: '设置', items: ['服务控制', '账号与读取', '全局配置', '插件管理'] },
+  { label: '调试工具', items: ['发送调试', '发送记录', '运行日志', '设备连接'] },
+]
 
 function wechatWorkbenchError(error: unknown): string {
   return error instanceof Error && error.name !== 'AbortError' && error.name !== 'TimeoutError'
@@ -182,74 +206,127 @@ wechatWorkbenchLoader.load({
     const { createElement: h, useEffect, useRef, useState } = require('react') as WechatWorkbenchReact
 
     return {
-      inject: ['layout', 'slots', 'sidebarRight', 'fileActions'],
+      inject: ['slots', 'sidebarRight', 'sidebarRightTabs', 'fileActions'],
       apply(context) {
-        let openingWorkbench = false
-        let browserError: string | undefined
-        let disposed = false
-        context.slots.inject('main', () => {
-          disposed = false
-          const dispose = context.slots.register({ name: 'main', key: wechatWorkbenchPanelId }, WorkbenchPanel)
-          return () => { disposed = true; dispose() }
-        })
+        context.effect(() => context.sidebarRightTabs.register({
+          id: wechatWorkbenchTab,
+          kind: wechatWorkbenchTab,
+          title: () => wechatWorkbenchTitle,
+          guide: [{
+            id: wechatWorkbenchTab,
+            order: 35,
+            title: () => wechatWorkbenchTitle,
+            description: () => '浏览微信记录或管理本机服务',
+          }],
+        }))
+        context.slots.inject('sidebar.right.pane.tab', () => context.slots.register({
+          name: 'sidebar.right.pane.tab', key: wechatWorkbenchTab,
+        }, WorkbenchTab))
         context.slots.inject('sidebar.footer.action', () => context.slots.register({
-          name: 'sidebar.footer.action', id: wechatWorkbenchPanelId,
-        }, ({ wide }) => h('button', {
-          type: 'button',
-          title: '微信工作台',
-          'aria-label': '微信工作台',
-          onClick: () => context.layout.selectPanel(wechatWorkbenchPanelId),
-          style: {
-            display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
-            boxSizing: 'border-box', minHeight: '26px', padding: wide ? '3px 9px' : '3px 6px',
-            marginInlineStart: wide ? '6px' : undefined, borderRadius: '7px',
-            backgroundColor: 'light-dark(#e8f5ee, #233b30)',
-            border: '1px solid light-dark(#a6c9b6, #557c66)',
-            color: 'light-dark(#245540, #bcf0d2)',
-            font: 'inherit', fontWeight: 600, lineHeight: '1.2', whiteSpace: 'nowrap', cursor: 'pointer',
-          },
-        }, wide ? '微信工作台' : '微信')))
+          name: 'sidebar.footer.action', id: wechatWorkbenchTab,
+        }, WorkbenchEntry))
 
-        async function openEmbeddedWorkbench(url: string) {
-          if (openingWorkbench) return
-          openingWorkbench = true
-          browserError = undefined
+        let savingFile = false
+        async function saveWorkbenchFile(item: WechatWorkbenchExport) {
+          if (savingFile) throw new Error('正在保存另一个文件，请稍后重试。')
+          savingFile = true
           try {
-            const embeddedUrl = new URL(url)
-            embeddedUrl.hash = 'dsh-workbench'
-            context.layout.selectPanel(null)
-            // The foreground session mounts its sidebar after the global panel closes.
-            for (let attempt = 0; attempt < 12; attempt++) {
-              await new Promise<void>((resolve) => window.setTimeout(resolve, 75))
-              if (disposed) return
-              try {
-                context.sidebarRight.openTab('browser', { params: { url: embeddedUrl.href } })
-                return
-              } catch {
-                // DSH needs a mounted foreground session before opening a sidebar tab.
-              }
-            }
-            browserError = '请先打开一个 DSH 会话，并确认右侧浏览器可用，再重新打开内嵌工作台。'
-            context.layout.selectPanel(wechatWorkbenchPanelId)
+            const download = new URL(wechatWorkbenchPath + '/exports/' + encodeURIComponent(item.id) + '/download', window.location.href)
+            const name = item.filename ?? item.title.replace(new RegExp('\\.' + item.extension + '$', 'i'), '') + '.' + item.extension
+            return await context.fileActions.save({
+              url: download.href,
+              name,
+              async read(signal) {
+                const response = await fetch(download, { signal, credentials: 'same-origin', cache: 'no-store' })
+                if (!response.ok) throw new Error('读取导出文件失败，请刷新导出任务后重试。')
+                return response.blob()
+              },
+            }, context.fileActions.canSaveAs ? 'saveAs' : 'download')
           } finally {
-            openingWorkbench = false
+            savingFile = false
           }
         }
 
-        function WorkbenchPanel() {
+        context.effect(() => {
+          const lifetime = new AbortController()
+          let polling = false
+          async function poll() {
+            if (!context.fileActions.canSaveAs || savingFile || polling || lifetime.signal.aborted) return
+            polling = true
+            try {
+              const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(18_000)])
+              const response = wechatWorkbenchRecord(await wechatWorkbenchRequest('/native-save/claim', signal, {}))
+              const request = wechatWorkbenchRecord(response?.request)
+              const requestId = request?.requestId
+              if (typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId) || lifetime.signal.aborted) return
+              let status: 'saved' | 'cancelled' | 'failed' = 'failed'
+              const item = wechatWorkbenchExport(request?.item)
+              if (item) {
+                try {
+                  const result = await saveWorkbenchFile(item)
+                  if (result.status === 'saved' || result.status === 'cancelled') status = result.status
+                } catch { /* Report a native failure to the export page. */ }
+              }
+              const resultSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
+              await wechatWorkbenchRequest('/native-save/result', resultSignal, { requestId, status })
+            } catch {
+              // Control requests resume after the local DSH connection becomes available.
+            } finally {
+              polling = false
+            }
+          }
+          const timer = window.setInterval(() => { void poll() }, 750)
+          return () => { lifetime.abort(); window.clearInterval(timer) }
+        })
+
+        function WorkbenchEntry({ wide }: { wide: boolean }) {
+          const [error, setError] = useState('')
+          return h('div', { className: 'wxwb-sidebar-entry', 'data-wide': wide ? '' : undefined },
+            h('style', null, wechatWorkbenchSidebarCss),
+            h('button', {
+              type: 'button',
+              className: 'wxwb-sidebar-button',
+              title: error || wechatWorkbenchTitle,
+              'aria-label': wechatWorkbenchTitle,
+              onClick() {
+                try {
+                  context.sidebarRight.openTab(wechatWorkbenchTab)
+                  setError('')
+                } catch {
+                  setError('请先打开一个 DSH 会话。')
+                }
+              },
+            }, wide ? wechatWorkbenchTitle : '微信'),
+            error && wide ? h('p', { className: 'wxwb-sidebar-error', role: 'status' }, error) : null)
+        }
+
+        async function embeddedWorkbenchUrl(origin: string, signal: AbortSignal) {
+          const embeddedUrl = new URL('/history', origin)
+          embeddedUrl.hash = 'dsh-workbench-panel'
+          if (!context.fileActions.canSaveAs) return embeddedUrl.href
+          try {
+            const reply = wechatWorkbenchRecord(await wechatWorkbenchRequest('/native-save/session', signal, {}))
+            if (typeof reply?.grant === 'string' && /^[a-f0-9]{64}$/.test(reply.grant)
+                && (reply.url === undefined || wechatWorkbenchServiceUrl(reply.url) === origin)) {
+              embeddedUrl.hash += '=' + reply.grant
+            }
+          } catch {
+            // The web workbench also supports export links for the system browser.
+          }
+          return embeddedUrl.href
+        }
+
+        function WorkbenchTab() {
           const [state, setState] = useState<WechatWorkbenchSnapshot | undefined>(undefined)
           const [port, setPort] = useState('')
           const [connectionError, setConnectionError] = useState<string | undefined>(undefined)
-          const [actionError, setActionError] = useState<string | undefined>(browserError)
+          const [actionError, setActionError] = useState<string | undefined>(undefined)
           const [action, setAction] = useState<'start' | 'stop' | undefined>(undefined)
-          const [items, setItems] = useState<WechatWorkbenchExport[] | undefined>(undefined)
-          const [fetchingExports, setFetchingExports] = useState(false)
-          const [savingId, setSavingId] = useState<string | undefined>(undefined)
-          const [exportNotice, setExportNotice] = useState<{ text: string; error?: boolean } | undefined>(undefined)
+          const [frame, setFrame] = useState<{ origin: string; src: string } | undefined>(undefined)
+          const iframe = useRef<HTMLIFrameElement | null>(null)
           const editedPort = useRef(false)
           const inFlight = useRef(false)
           const generation = useRef(0)
-          const exportsRequest = useRef<AbortController | undefined>(undefined)
 
           function showSnapshot(next: WechatWorkbenchSnapshot) {
             setState(next)
@@ -292,15 +369,15 @@ wechatWorkbenchLoader.load({
             }
             inFlight.current = true
             generation.current++
-            browserError = undefined
             setAction(command)
             setActionError(undefined)
             try {
               const body = command === 'start' ? { port: requestedPort } : {}
-              const next = wechatWorkbenchSnapshot(await wechatWorkbenchRequest('/' + command, AbortSignal.timeout(60000), body))
+              const next = wechatWorkbenchSnapshot(await wechatWorkbenchRequest('/' + command, AbortSignal.timeout(60_000), body))
               if (!next) throw new Error('操作完成，但未收到有效的服务状态。')
+              if (next.status !== 'failed') editedPort.current = false
               showSnapshot(next)
-              if (next.status !== 'running') setItems(undefined)
+              setConnectionError(undefined)
             } catch (error) {
               setActionError(wechatWorkbenchError(error))
             } finally {
@@ -309,136 +386,96 @@ wechatWorkbenchLoader.load({
             }
           }
 
-          async function refreshExports() {
-            if (exportsRequest.current) return
-            const request = new AbortController()
-            exportsRequest.current = request
-            setFetchingExports(true)
-            setExportNotice(undefined)
-            try {
-              const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)])
-              const rows = wechatWorkbenchExports(await wechatWorkbenchRequest('/exports', signal))
-              if (!request.signal.aborted) setItems(rows)
-            } catch (error) {
-              if (!request.signal.aborted) {
-                setItems(undefined)
-                setExportNotice({ text: wechatWorkbenchError(error), error: true })
-              }
-            } finally {
-              if (exportsRequest.current === request) {
-                exportsRequest.current = undefined
-                setFetchingExports(false)
-              }
-            }
-          }
-
-          async function saveExport(item: WechatWorkbenchExport) {
-            if (savingId) return
-            setSavingId(item.id)
-            setExportNotice(undefined)
-            try {
-              const download = new URL(wechatWorkbenchPath + '/exports/' + encodeURIComponent(item.id) + '/download', window.location.href)
-              const name = item.filename ?? item.title.replace(new RegExp('\\.' + item.extension + '$', 'i'), '') + '.' + item.extension
-              const result = await context.fileActions.save({
-                url: download.href,
-                name,
-                async read(signal) {
-                  const response = await fetch(download, { signal, credentials: 'same-origin', cache: 'no-store' })
-                  if (!response.ok) throw new Error('读取导出文件失败，请刷新导出记录后重试。')
-                  return response.blob()
-                },
-              }, context.fileActions.canSaveAs ? 'saveAs' : 'download')
-              if (result.status === 'saved') setExportNotice({ text: '文件已保存。' })
-              if (result.status === 'requested') setExportNotice({ text: '已交给浏览器保存，请在下载列表里确认。' })
-            } catch (error) {
-              setExportNotice({ text: wechatWorkbenchError(error), error: true })
-            } finally {
-              setSavingId(undefined)
-            }
-          }
-
+          const origin = state?.status === 'running' && state.checks.listenerReady ? state.url : undefined
           const status = action === 'start' ? 'starting' : action === 'stop' ? 'stopping' : state?.status
-          const running = status === 'running'
-          const ready = Boolean(running && state?.checks.listenerReady && state.url && !connectionError)
+          const details = actionError ?? connectionError ?? state?.error
           useEffect(() => {
-            if (!ready) {
-              setFetchingExports(false)
+            if (!origin) {
+              setFrame(undefined)
               return
             }
-            void refreshExports()
-            return () => {
-              exportsRequest.current?.abort()
-              exportsRequest.current = undefined
-            }
-          }, [ready, state?.url])
-          const busy = status === 'starting' || status === 'stopping'
-          const statusText = connectionError ? '状态暂不可读' : status ? wechatWorkbenchMessages[status] : '正在读取状态'
-          const details = actionError ?? connectionError ?? state?.error
-          const command = running ? 'stop' : 'start'
-          const validation = (title: string, detail: string) => h('div', { className: 'wxwb-validator', key: title },
-            h('dt', null, title), h('dd', { className: 'wxwb-subtle' }, detail))
+            const lifetime = new AbortController()
+            const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
+            void embeddedWorkbenchUrl(origin, signal).then((src) => {
+              if (!lifetime.signal.aborted) setFrame({ origin, src })
+            })
+            return () => lifetime.abort()
+          }, [origin])
 
-          return h('section', { className: 'wxwb-panel', 'aria-label': '微信工作台控制面板' },
+          function sendFrameState() {
+            if (!origin || !state) return
+            iframe.current?.contentWindow?.postMessage({
+              type: 'wechat-workbench:state',
+              status: status === 'stopping' ? 'stopping' : 'running',
+              requestedPort: state.requestedPort,
+              url: origin,
+              error: details,
+            }, origin)
+          }
+
+          useEffect(() => {
+            if (!origin || frame?.origin !== origin) return
+            function receive(event: MessageEvent) {
+              if (event.origin !== origin || event.source !== iframe.current?.contentWindow) return
+              const type = wechatWorkbenchRecord(event.data)?.type
+              if (type === 'wechat-workbench:status') sendFrameState()
+              if (type === 'wechat-workbench:stop') void control('stop')
+            }
+            window.addEventListener('message', receive)
+            sendFrameState()
+            return () => window.removeEventListener('message', receive)
+          }, [frame, origin, status, state?.requestedPort, details])
+
+          if (origin && frame?.origin === origin) {
+            return h('div', { className: 'wxwb-frame' },
+              h('style', null, wechatWorkbenchCss),
+              h('iframe', { ref: iframe, className: 'wxwb-frame', src: frame.src, title: wechatWorkbenchTitle,
+                sandbox: 'allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox',
+                onLoad: sendFrameState,
+              }))
+          }
+
+          const busy = status === 'starting' || status === 'stopping' || Boolean(origin)
+          const statusText = connectionError ? '状态暂不可读' : origin ? '正在加载工作台'
+            : status ? wechatWorkbenchMessages[status] : '正在读取状态'
+          return h('div', { className: 'wxwb-shell' },
             h('style', null, wechatWorkbenchCss),
-            h('div', { className: 'wxwb-body' },
-              h('h1', null, '微信工作台'),
-              h('section', { className: 'wxwb-card', 'aria-labelledby': 'wxwb-service-title' },
-                h('div', { className: 'wxwb-row' },
-                  h('h2', { id: 'wxwb-service-title' }, '服务控制'),
-                  h('span', { className: 'wxwb-status', role: 'status' },
-                    h('span', { className: 'wxwb-dot' + (ready ? ' wxwb-dot--running' : status === 'failed' ? ' wxwb-dot--failed' : ''), 'aria-hidden': 'true' }),
-                    statusText)),
-                h('div', { className: 'wxwb-row' },
-                  h('label', { className: 'wxwb-input' }, '监听端口',
-                    h('input', { type: 'number', min: 0, max: 65535, step: 1, value: port,
-                      disabled: !state || busy || running || Boolean(connectionError),
-                      onChange: (event: { currentTarget: { value: string } }) => {
-                        editedPort.current = true
-                        setActionError(undefined)
-                        setPort(event.currentTarget.value)
-                      },
-                    })),
-                  h('div', { className: 'wxwb-actions' },
+            h('nav', { className: 'wxwb-nav', 'aria-label': '工作台导航' },
+              h('div', { className: 'wxwb-brand' }, wechatWorkbenchTitle),
+              ...wechatWorkbenchNavigation.map(({ label, items }) => h('section', { className: 'wxwb-nav-group', key: label },
+                h('p', null, label),
+                ...items.map(item => h('span', {
+                  key: item,
+                  className: 'wxwb-nav-item',
+                  ...(item === '服务控制' ? { 'aria-current': 'page' } : { role: 'link', 'aria-disabled': true }),
+                }, item))))),
+            h('main', { className: 'wxwb-panel', 'aria-labelledby': 'wxwb-service-title' },
+              h('div', { className: 'wxwb-body' },
+                h('h1', { id: 'wxwb-service-title' }, '服务控制'),
+                h('section', { className: 'wxwb-card', 'aria-label': '本机服务' },
+                  h('div', { className: 'wxwb-row' },
+                    h('h2', null, '本机服务'),
+                    h('span', { className: 'wxwb-status', role: 'status' },
+                      h('span', { className: 'wxwb-dot' + (status === 'failed' ? ' wxwb-dot--failed' : ''), 'aria-hidden': 'true' }),
+                      statusText)),
+                  h('div', { className: 'wxwb-row' },
+                    h('label', { className: 'wxwb-input' }, '监听端口',
+                      h('input', { type: 'number', min: 0, max: 65535, step: 1, value: port,
+                        disabled: !state || busy || Boolean(connectionError),
+                        onChange: (event: { currentTarget: { value: string } }) => {
+                          editedPort.current = true
+                          setActionError(undefined)
+                          setPort(event.currentTarget.value)
+                        },
+                      })),
                     h('button', {
-                      type: 'button', role: 'switch', 'aria-checked': running || status === 'starting',
+                      type: 'button', role: 'switch', 'aria-checked': status === 'starting' || Boolean(origin),
                       'aria-label': '微信工作台服务', className: 'wxwb-button',
                       disabled: !state || busy || Boolean(connectionError),
-                      onClick: () => { void control(command) },
-                    }, h('span', { className: 'wxwb-switch-track', 'aria-hidden': 'true' }),
-                    busy ? statusText : running ? '停止服务' : '启动服务'),
-                    h('button', { type: 'button', className: 'wxwb-button wxwb-button--primary', disabled: !ready,
-                      onClick: () => { if (state?.url) void openEmbeddedWorkbench(state.url) },
-                    }, '打开内嵌工作台'))),
-                state?.url && ready ? h('p', { className: 'wxwb-subtle wxwb-address' }, '本机地址 ', state.url) : null,
-                details ? h('p', { role: 'alert', className: 'wxwb-error' }, details) : null),
-              h('section', { className: 'wxwb-card', 'aria-labelledby': 'wxwb-exports-title' },
-                h('div', { className: 'wxwb-row' },
-                  h('h2', { id: 'wxwb-exports-title' }, '导出取件'),
-                  h('button', { type: 'button', className: 'wxwb-button', disabled: !ready || fetchingExports,
-                    onClick: () => { void refreshExports() },
-                  }, fetchingExports ? '正在读取' : '刷新导出记录')),
-                ready && items?.length ? h('ul', { className: 'wxwb-exports' },
-                  ...items.map((item) => h('li', { className: 'wxwb-row', key: item.id },
-                    h('div', null, h('strong', null, item.title), h('p', { className: 'wxwb-subtle' }, item.format)),
-                    h('button', { type: 'button', className: 'wxwb-button', disabled: Boolean(savingId),
-                      onClick: () => { void saveExport(item) },
-                    }, savingId === item.id ? '正在保存' : '保存文件'))))
-                  : h('p', { className: 'wxwb-subtle', role: 'status' },
-                      !ready ? '启动服务后可读取当前账号的导出记录。'
-                        : exportNotice?.error ? '可刷新后重新读取导出记录。'
-                        : items ? '当前账号暂无已完成的导出。' : '正在读取已完成的导出记录。'),
-                exportNotice ? h('p', { role: exportNotice.error ? 'alert' : 'status',
-                  className: exportNotice.error ? 'wxwb-error' : 'wxwb-subtle',
-                }, exportNotice.text) : null),
-              h('section', { className: 'wxwb-card', 'aria-labelledby': 'wxwb-validation-title' },
-                h('h2', { id: 'wxwb-validation-title' }, '验证点'),
-                h('dl', { className: 'wxwb-validation' },
-                  validation('服务状态 · 自动', connectionError ? '状态暂不可读。'
-                    : ready ? '本机监听和健康检查已通过。'
-                    : status === 'stopped' ? '当前未运行。安装后应保持关闭，直到手动开启。' : statusText + '。'),
-                  validation('内嵌浏览 · 人工', '启动后打开内嵌工作台，在 DSH 右侧选中已有账号和会话，核对聊天记录与图片。'),
-                  validation('文件交付 · 人工', '内嵌工作台生成导出后，返回本面板，在「导出取件」选择「保存文件」。'),
-                  validation('停止服务 · 人工', '关闭服务后确认状态变为已停止，内嵌入口随即不可用。')))))
+                      onClick: () => { void control('start') },
+                    }, h('span', { className: 'wxwb-switch-track', 'aria-hidden': 'true' }), busy ? statusText : '启动服务')),
+                  details ? h('p', { role: 'alert', className: 'wxwb-error' }, details)
+                    : h('p', { className: 'wxwb-subtle' }, '服务启动后可浏览聊天记录和朋友圈。')))))
         }
       },
     }

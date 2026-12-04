@@ -39,7 +39,7 @@ async function until(check) {
   assert.fail('timed out waiting for fixture monitoring')
 }
 
-test('integrated polling gates unsupported handlers and delivers configured replies through the dry-run queue', async t => {
+test('integrated polling validates model prerequisites and delivers configured replies through the dry-run queue', async t => {
   const android = t.mock.method(AndroidSender.prototype, 'send', async (job) => {
     assert.equal(job.mode, 'dry_run')
     assert.equal(job.target.id, group)
@@ -91,7 +91,8 @@ test('integrated polling gates unsupported handlers and delivers configured repl
   await request('/reader/local-account', 'PUT', { account: 'fixture-owner', database_path: source, key_manifest_path: keys })
   await request('/reader/monitored-groups', 'PUT', { group_id: group, name: '测试群', enabled: true })
   await request(groupPath + '/plugins/chat_trial', 'PUT', { enabled: true })
-  assert.match((await request('/reader/status', 'PUT', { enabled: true }, 409)).detail, /尚未迁移.*chat_trial/)
+  assert.equal((await request('/reader/status', 'PUT', { enabled: true })).enabled, true)
+  await request('/reader/status', 'PUT', { enabled: false })
   await request(groupPath + '/plugins/chat_trial', 'PUT', { enabled: false })
   await request(groupPath + '/plugins/self_intro', 'PUT', { enabled: true, assistant_name: '助手', intro_reply: '合成介绍' })
   await request('/reader/status', 'PUT', { enabled: true, interval_seconds: 1 })

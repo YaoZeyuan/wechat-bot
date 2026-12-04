@@ -211,6 +211,18 @@ test('ordinary sender fallbacks are unchanged even when the text mentions a pat'
   assert.equal(app.vm.messageAuthor(ordinary), '私聊联系人')
 })
 
+test('chat history displays compatible emoji for known legacy nickname characters', t => {
+  const app = harness()
+  t.after(() => app.close())
+  const name = '铃铃\uE307\uE03E\uE999'
+  const sender = { username: 'friend', display_name: name }
+  const item = { ...message('nickname'), sender }
+  assert.equal(app.vm.messageAuthor(item), '铃铃🌴🎵\uE999')
+  assert.equal(item.sender.display_name, name)
+  app.vm.selected.value = { id: 'friend', name, kind: 'private' }
+  assert.equal(app.vm.messageAuthor({ ...item, sender: { username: 'friend' } }), '铃铃🌴🎵\uE999')
+})
+
 test('history resolves sender identity for older rows missing a direction', t => {
   const app = harness()
   t.after(() => app.close())

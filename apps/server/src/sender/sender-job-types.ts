@@ -7,13 +7,17 @@ export type SenderText = { type: 'text'; text: string; mentions: Mention[]; ment
 export type SenderAsset = { type: 'image' | 'file'; asset_id: string }
 export type SenderTarget = { kind: 'contact' | 'group' | 'file_helper'; id: string; name: string }
 export type SenderJob = {
-  request_id: string; version: 1; mode: 'send' | 'dry_run'; target: SenderTarget; trigger_text?: string
+  request_id: string; version: 1; mode: 'send' | 'dry_run'; target: SenderTarget; trigger_text?: string; serial?: string
   messages: (SenderText | SenderAsset)[]
 }
+export type SenderTextSend = [index: number, start: number, end: number, text: string]
 export type SenderResult = {
   request_id: string; status: 'queued' | 'running' | 'completed' | 'failed' | 'uncertain'
   steps: string[]; step_times_ms: (number | null)[]; items: string[]; screens?: number[]; trigger_text?: string
   generation_failed?: boolean
+  trial_generation?: boolean
+  trial_resumable?: boolean
+  text_sends?: SenderTextSend[]
 }
 
 export function senderUuid(value: unknown) {
@@ -58,6 +62,7 @@ export function senderJob(raw: unknown): SenderJob {
     version: 1, request_id: senderUuid(raw.request_id), mode: raw.mode,
     target: { kind, id: text(raw.target.id, 256, '收件人 ID'), name: text(raw.target.name, 256, '收件人名称') },
     ...(raw.trigger_text == null || raw.trigger_text === '' ? {} : { trigger_text: text(raw.trigger_text, 256 * 1024, '触发正文') }),
+    ...(raw.serial == null || raw.serial === '' ? {} : { serial: text(raw.serial, 256, '设备编号', true) }),
     messages,
   }
 }

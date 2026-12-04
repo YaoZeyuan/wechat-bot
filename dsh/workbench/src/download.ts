@@ -87,10 +87,9 @@ async function selectedAccount(origin: string, signal?: AbortSignal) {
   return undefined
 }
 
-function exportPath(account: string, jobId?: string, extension?: ExportItem['extension']) {
-  const job = jobId === undefined ? '' : '/' + jobId
+function exportPath(account: string, jobId: string, extension?: ExportItem['extension']) {
   const file = extension === undefined ? '' : '/' + extension
-  return '/api/reader/exports/chat' + job + file + '?' + new URLSearchParams({ account_ref: account })
+  return '/api/reader/exports/chat/' + jobId + file + '?' + new URLSearchParams({ account_ref: account })
 }
 
 function completedItem(value: unknown): ExportItem | undefined {
@@ -99,35 +98,34 @@ function completedItem(value: unknown): ExportItem | undefined {
     return undefined
   }
   const format = value.format as ExportFormat
+  const { extension } = FILE_TYPES[format]
   const title = typeof value.session_name === 'string' ? value.session_name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
-  const filename = format === 'csv' && typeof value.download_name === 'string' && value.download_name.length <= 255
-    && /^[^<>:"/\\|?*\u0000-\u001f\u007f]+\.csv$/iu.test(value.download_name) ? value.download_name : undefined
-  return { id: value.id, title: title.slice(0, 120) || '导出文件', format, extension: FILE_TYPES[format].extension,
-    ...(filename ? { filename } : {}) }
+  const name = value.download_name
+  const hasName = format === 'csv' || (value.kind === 'moments' && (format === 'html' || format === 'markdown'))
+  const filename = hasName && typeof name === 'string' && name.length <= 255 && name.length > extension.length + 1
+    && name.toLowerCase().endsWith('.' + extension) && /^[^<>:"/\\|?*\u0000-\u001f\u007f]+$/u.test(name) ? name : undefined
+  return { id: value.id, title: title.slice(0, 120) || '导出文件', format, extension, ...(filename ? { filename } : {}) }
 }
 
-export async function listExports(origin: string, signal?: AbortSignal): Promise<{ items: ExportItem[] }> {
+export async function findExport(origin: string, id: string, signal?: AbortSignal) {
+  if (!JOB.test(id)) throw unavailable(404, '找不到这个导出任务。')
   const base = workbenchOrigin(origin)
   const account = await selectedAccount(base, signal)
-  if (!account) return { items: [] }
-  const jobs = await readMetadata(base, exportPath(account), signal)
-  if (!Array.isArray(jobs)) throw unavailable(502, '微信工作台返回了无法读取的导出列表。')
-  return { items: jobs.slice(0, 100).map(completedItem).filter((item): item is ExportItem => item !== undefined) }
+  if (!account) throw unavailable(409, '请先在工作台选择读取账号。')
+  const item = completedItem(await readMetadata(base, exportPath(account, id), signal))
+  if (!item || item.id !== id) throw unavailable(404, '当前账号的这项导出尚不可保存。')
+  return { account, item }
 }
 
 export async function sendExport(origin: string, id: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
   if (request.method !== 'GET') throw unavailable(405, '请使用下载入口领取导出文件。')
-  if (!JOB.test(id)) throw unavailable(404, '找不到这个导出任务。')
   const base = workbenchOrigin(origin)
   const controller = new AbortController()
   const cancel = () => { if (!response.writableEnded) controller.abort() }
   response.once('close', cancel)
   if (response.destroyed) cancel()
   try {
-    const account = await selectedAccount(base, controller.signal)
-    if (!account) throw unavailable(409, '请先在工作台选择读取账号。')
-    const item = completedItem(await readMetadata(base, exportPath(account, id), controller.signal))
-    if (!item || item.id !== id) throw unavailable(404, '当前账号的这项导出尚不可领取。')
+    const { account, item } = await findExport(base, id, controller.signal)
 
     const timer = setTimeout(() => controller.abort(new DOMException('Download headers timed out', 'TimeoutError')), META_TIMEOUT_MS)
     timer.unref()

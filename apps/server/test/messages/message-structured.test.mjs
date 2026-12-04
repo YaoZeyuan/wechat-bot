@@ -3,6 +3,7 @@ import test from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { decodeMessage } from '../../dist/messages/message-content.js'
 import { offlineCard } from '../../dist/exports/offline-cards.js'
+import { transcriptDetails } from '../../dist/messages/transcript.js'
 
 const app = (type, body) => `<msg><appmsg><type>${type}</type>${body}</appmsg></msg>`
 const plain = (content, type) => decodeMessage(content, null, BigInt(type), null)
@@ -39,4 +40,11 @@ test('exported link has a separate visit button and its own thumbnail', () => {
   assert.match(html, /<div class="card-body"><p>介绍<\/p><img class="card-thumb"/)
   assert.match(html, /<a href="https:\/\/example.org\/info\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">点击访问<\/a>/)
   assert.equal(offlineCard({ ...item, link: { ...item.link, url: 'javascript:alert(1)' } }), undefined)
+})
+
+test('the TXT and HTML archives retain nested forwarded messages and quoted content', () => {
+  const forwarded = { ...plain(app(19, '<title>合并转发</title>'), 49),
+    forwarded: [{ sender: '示例发送人', time: '09:01', text: '<内部消息>', depth: 2, quotes: [{ sender: '', text: '引用内容' }] }] }
+  assert.match(transcriptDetails(forwarded), /示例发送人[\s\S]*<内部消息>[\s\S]*引用内容/)
+  assert.match(offlineCard(forwarded), /示例发送人[\s\S]*&lt;内部消息&gt;[\s\S]*引用内容/)
 })

@@ -19,21 +19,37 @@ function button(tree, label) {
   }
 }
 
+function find(tree, match) {
+  if (match(tree)) return tree
+  for (const child of tree?.children ?? []) {
+    const found = find(child, match)
+    if (found) return found
+  }
+}
+
 function session(fetch, fileActions = {}) {
   let registration
   const panels = new Map()
   const navigation = []
+  const tabKinds = []
   const states = []
   const cleanups = []
   const effects = []
+  const timers = new Set()
+  const messages = new Set()
   let index = 0
   runInNewContext(client, {
     window: {
       __ModuleLoader__: { load(plugin) { registration = plugin } },
       location: { href: 'dsh-app://app/' },
-      setInterval: () => 1,
-      clearInterval() {},
+      setInterval: callback => { timers.add(callback); return callback },
+      clearInterval(callback) { timers.delete(callback) },
       setTimeout: (callback) => setImmediate(callback),
+      addEventListener(type, callback) {
+        assert.equal(type, 'message')
+        messages.add(callback)
+      },
+      removeEventListener(_type, callback) { messages.delete(callback) },
     },
     URL,
     AbortController,
@@ -61,6 +77,7 @@ function session(fetch, fileActions = {}) {
       effects[current] = { dependencies, cleanup: effect() }
     },
   })).apply({
+    effect(setup) { cleanups.push(setup()) },
     slots: {
       inject(_name, register) { cleanups.push(register()) },
       register({ name }, render) {
@@ -68,36 +85,100 @@ function session(fetch, fileActions = {}) {
         return () => panels.delete(name)
       },
     },
-    layout: { selectPanel(name) { navigation.push(name) } },
-    sidebarRight: { openTab(kind, { params }) { navigation.push(kind, params.url) } },
+    sidebarRightTabs: {
+      register(definition) {
+        tabKinds.push(definition)
+        return () => tabKinds.splice(tabKinds.indexOf(definition), 1)
+      },
+    },
+    sidebarRight: {
+      openTab(kind, options) {
+        navigation.push(kind)
+        if (options?.params?.url) navigation.push(options.params.url)
+      },
+    },
     fileActions,
   })
-  function view() {
+  function render(name, props) {
     index = 0
-    return panels.get('main')()
+    return panels.get(name)(props)
   }
-  return { view, navigation, dispose() {
-    effects.forEach(({ cleanup }) => cleanup?.())
-    cleanups.reverse().forEach((cleanup) => cleanup())
-  } }
+  return {
+    view: () => render('sidebar.right.pane.tab'),
+    sidebar: (wide) => render('sidebar.footer.action', { wide }),
+    tick() { for (const callback of timers) callback() },
+    sendMessage(event) { for (const callback of messages) callback(event) },
+    navigation, tabKinds, panels, dispose() {
+      effects.forEach(({ cleanup }) => cleanup?.())
+      cleanups.reverse().forEach((cleanup) => cleanup())
+    },
+  }
 }
 
 const stopped = { status: 'stopped', requestedPort: 8000, checks: { listenerReady: false } }
 const running = { status: 'running', requestedPort: 8000, url: 'http://127.0.0.1:8000', checks: { listenerReady: true } }
 
-test('panel opens the marked DSH browser tab only after the service starts', async (t) => {
+test('the standalone sidebar row opens a project tab and has an accessible collapsed button', t => {
+  const renderer = session(() => assert.fail('navigation should not contact the service'))
+  t.after(renderer.dispose)
+  assert.equal(renderer.panels.has('main'), false)
+  assert.equal(renderer.tabKinds[0].kind, 'wechat-workbench')
+  assert.equal(renderer.tabKinds[0].guide[0].title(), '微信工作台')
+  const sidebar = renderer.sidebar(true)
+  assert.equal(sidebar.props['data-wide'], '')
+  assert.match(text(sidebar), /flex:0 0 100%/)
+  button(sidebar, '微信工作台').props.onClick()
+  assert.deepEqual(renderer.navigation, ['wechat-workbench'])
+  assert.equal(button(renderer.sidebar(false), '微信').props['aria-label'], '微信工作台')
+})
+
+test('an embedded export invokes native Save As while the workbench tab is closed', async t => {
+  const id = 'a'.repeat(32)
+  const requestId = 'b'.repeat(32)
+  const saved = []
+  const renderer = session(async (path, options) => {
+    if (path === '/wechat-workbench/native-save/claim') {
+      return Response.json({ request: { requestId, item: { id, title: '朋友圈', format: 'markdown', extension: 'md' } } })
+    }
+    if (path === '/wechat-workbench/native-save/result') {
+      saved.push(JSON.parse(options.body))
+      return Response.json({ ok: true })
+    }
+    assert.equal(String(path), 'dsh-app://app/wechat-workbench/exports/' + id + '/download')
+    return new Response('export contents')
+  }, {
+    canSaveAs: true,
+    async save(source, mode) {
+      saved.push(mode, source.name, await (await source.read(new AbortController().signal)).text())
+      return { status: 'saved' }
+    },
+  })
+  t.after(renderer.dispose)
+  renderer.tick()
+  renderer.tick()
+  await turn()
+  await turn()
+  assert.deepEqual(saved, ['saveAs', '朋友圈.md', 'export contents', { requestId, status: 'saved' }])
+})
+
+test('the same tab opens the workbench on startup and restores its settings on stop', async (t) => {
   const requests = []
+  const posted = []
+  const guest = { postMessage: (...args) => posted.push(args) }
   const renderer = session(async (path, options) => {
     requests.push({ path, options })
     if (path.endsWith('/start')) return Response.json(running)
-    if (path.endsWith('/exports')) return Response.json({ items: [] })
+    if (path.endsWith('/stop')) return Response.json(stopped)
+    assert.equal(path, '/wechat-workbench/status')
     return Response.json(stopped)
   })
   t.after(renderer.dispose)
-  assert.equal(button(renderer.view(), '打开内嵌工作台').props.disabled, true)
+  assert.equal(button(renderer.view(), '启动服务').props.disabled, true)
   await turn()
   const initial = renderer.view()
-  assert.match(text(initial), /验证点.*服务状态 · 自动.*内嵌浏览 · 人工/)
+  assert.match(text(initial), /聊天记录.*我的朋友圈.*设置.*服务控制/)
+  assert.equal(find(initial, node => node?.type === 'span' && text(node) === '聊天记录').props['aria-disabled'], true)
+  assert.doesNotMatch(text(initial), /验证点|文件列表|打开内嵌工作台/)
   assert.equal(requests.length, 1)
   button(initial, '启动服务').props.onClick()
   await turn()
@@ -106,48 +187,72 @@ test('panel opens the marked DSH browser tab only after the service starts', asy
   assert.equal(requests[1].options.headers['X-Wechat-Workbench'], '1')
   assert.deepEqual(JSON.parse(requests[1].options.body), { port: 8000 })
 
-  const ready = renderer.view()
-  assert.match(text(ready), /本机监听和健康检查已通过/)
-  assert.equal(button(ready, '打开内嵌工作台').props.disabled, false)
-  button(ready, '打开内嵌工作台').props.onClick()
+  renderer.view()
   await turn()
-  await turn()
-  assert.deepEqual(renderer.navigation, [null, 'browser', 'http://127.0.0.1:8000/#dsh-workbench'])
+  const ready = find(renderer.view(), node => node?.type === 'iframe')
+  assert.equal(ready.props.src, 'http://127.0.0.1:8000/history#dsh-workbench-panel')
+  ready.props.ref.current = { contentWindow: guest }
+  ready.props.onLoad()
+  assert.equal(posted.at(-1)[0].status, 'running')
+  assert.equal(posted.at(-1)[1], running.url)
+  assert.deepEqual(renderer.navigation, [])
 
-  button(ready, '停止服务').props.onClick()
+  const data = { type: 'wechat-workbench:stop' }
+  renderer.sendMessage({ source: {}, origin: running.url, data })
+  renderer.sendMessage({ source: guest, origin: 'https://outside.example', data })
+  assert.equal(requests.length, 2)
+  renderer.sendMessage({ source: guest, origin: running.url, data })
   await turn()
   assert.equal(requests.at(-1).path, '/wechat-workbench/stop')
-  assert.equal(button(renderer.view(), '打开内嵌工作台').props.disabled, true)
+  assert.equal(button(renderer.view(), '启动服务').props.disabled, false)
 })
 
-test('panel loads completed exports automatically and keeps CSV filenames in DSH Desktop Save As', async (t) => {
-  const downloaded = []
-  const exportId = 'a'.repeat(32)
-  const filename = '本机账号-联系人-共1人-导出时间-2026-12-04.csv'
-  const renderer = session(
-    async (path) => {
-      if (path === '/wechat-workbench/status') return Response.json(running)
-      if (path === '/wechat-workbench/exports') {
-        return Response.json({ items: [{ id: exportId, title: '联系人', format: 'csv', extension: 'csv', filename }] })
-      }
-      assert.equal(String(path), 'dsh-app://app/wechat-workbench/exports/' + exportId + '/download')
-      return new Response('export bytes', { headers: { 'content-type': 'text/csv' } })
-    },
-    {
-      canSaveAs: true,
-      async save(source, mode) {
-        downloaded.push(mode, source.name, await (await source.read(new AbortController().signal)).text())
-        return { status: 'saved', path: 'test.csv' }
-      },
-    },
-  )
+test('native-capable DSH opens the workbench with a host-issued save grant', async (t) => {
+  const grant = 'b'.repeat(64)
+  const renderer = session(async (path, options) => {
+    if (path.endsWith('/status')) return Response.json(running)
+    assert.equal(path, '/wechat-workbench/native-save/session')
+    assert.equal(options.method, 'POST')
+    assert.equal(options.credentials, 'same-origin')
+    return Response.json({ grant, url: running.url })
+  }, { canSaveAs: true })
   t.after(renderer.dispose)
   renderer.view()
   await turn()
   renderer.view()
   await turn()
-  button(renderer.view(), '保存文件').props.onClick()
-  await turn()
-  assert.deepEqual(downloaded, ['saveAs', filename, 'export bytes'])
-  assert.match(text(renderer.view()), /文件已保存/)
+  assert.equal(find(renderer.view(), node => node?.type === 'iframe').props.src,
+    `http://127.0.0.1:8000/history#dsh-workbench-panel=${grant}`)
+  assert.deepEqual(renderer.navigation, [])
 })
+
+for (const item of [
+  { title: '联系人', format: 'csv', extension: 'csv', filename: '本机账号-联系人-共1人-导出时间-2026-12-04.csv' },
+  { title: '我的朋友圈', format: 'markdown', extension: 'md', filename: '本机账号-朋友圈记录-2026-03-02~2026-03-05-共2条.md' },
+]) {
+  test(`the workbench native save relay preserves ${item.extension} filenames`, async (t) => {
+    const downloaded = []
+    const exportId = 'a'.repeat(32)
+    const renderer = session(
+      async (path) => {
+        if (path === '/wechat-workbench/native-save/claim') {
+          return Response.json({ request: { requestId: 'b'.repeat(32), item: { ...item, id: exportId } } })
+        }
+        if (path === '/wechat-workbench/native-save/result') return Response.json({ ok: true })
+        assert.equal(String(path), 'dsh-app://app/wechat-workbench/exports/' + exportId + '/download')
+        return new Response('export bytes')
+      },
+      {
+        canSaveAs: true,
+        async save(source, mode) {
+          downloaded.push(mode, source.name, await (await source.read(new AbortController().signal)).text())
+          return { status: 'saved', path: item.filename }
+        },
+      },
+    )
+    t.after(renderer.dispose)
+    renderer.tick()
+    await turn()
+    assert.deepEqual(downloaded, ['saveAs', item.filename, 'export bytes'])
+  })
+}

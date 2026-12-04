@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { readBusinessSql } from '../observability/runtime-logs.js'
 import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep, win32 } from 'node:path'
 import DatabaseDriver from 'better-sqlite3-multiple-ciphers'
@@ -159,6 +160,26 @@ function messageLayout(columns: Set<string>, hasNames: boolean) {
   const fields = `m.local_id, ${seq} AS sort_seq, m.create_time, m.local_type, ${content} AS message_content,
                   ${sender} AS user_name, ${source} AS message_source`
   return { hasSenders, senderJoin, seq, fields }
+}
+
+function messageDates({ startSeconds, endSeconds }: { startSeconds?: number; endSeconds?: number }) {
+  const conditions: string[] = []
+  const parameters: Value[] = []
+  if (startSeconds !== undefined) {
+    conditions.push('m.create_time >= ?')
+    parameters.push(startSeconds)
+  }
+  if (endSeconds !== undefined) {
+    conditions.push('m.create_time < ?')
+    parameters.push(endSeconds)
+  }
+  return { conditions, parameters }
+}
+
+function contactFields(db: Database) {
+  const columns = selectedColumns(db, 'contact')
+  return ['remark', 'nick_name', 'alias', 'small_head_url', 'big_head_url']
+    .map(field => columns.has(field) ? field : `NULL AS ${field}`).join(', ')
 }
 
 function stringField(field: unknown) {
@@ -330,9 +351,7 @@ export class SqlcipherReader {
     if (!ids.length) return entries
     return this.open('contact/contact.db', db => {
       const groupNames = this.groupNames(db, groupId)
-      const columns = selectedColumns(db, 'contact')
-      const fields = ['remark', 'nick_name', 'alias', 'small_head_url', 'big_head_url']
-        .map(field => columns.has(field) ? field : `NULL AS ${field}`).join(', ')
+      const fields = contactFields(db)
       const unique = [...new Set(ids)]
       for (let start = 0; start < unique.length; start += 300) {
         const batch = unique.slice(start, start + 300)
@@ -347,6 +366,20 @@ export class SqlcipherReader {
   conversation(id: string) {
     const contact = this.contacts([id]).get(id) ?? asContact(id)
     return { ...contact, kind: id.endsWith('@chatroom') ? 'group' : 'private' }
+  }
+
+  contactGroups(search: string, limit: number) {
+    const term = search.toLowerCase()
+    const group = 'group' as const
+    return this.open('contact/contact.db', db => {
+      const rows = db.prepare<[], Row>(`SELECT username, ${contactFields(db)} FROM contact WHERE username LIKE '%@chatroom'`).all()
+      const matches = rows.map(row => asContact(stringField(row.username), row))
+        .filter(row => [row.id, row.remark, row.original_name].some(value => value.toLowerCase().includes(term)))
+        .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.original_name.localeCompare(b.original_name, 'zh-CN') || a.id.localeCompare(b.id))
+      const items = matches.slice(0, limit).map(({ id, name, original_name, remark, avatar_url }) =>
+        ({ sessionId: id, displayName: name, kind: group, original_name, remark, avatar_url }))
+      return { items, hasMore: matches.length > limit }
+    })
   }
 
   conversations(search: string, kind: string, offset: number, limit: number) {
@@ -402,6 +435,19 @@ export class SqlcipherReader {
     throw new ReaderError(502, '未找到微信消息分库')
   }
 
+  historyCount(sessionId: string, range: { startSeconds?: number; endSeconds?: number }) {
+    const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
+    const { conditions, parameters } = messageDates(range)
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    let count = 0
+    for (const shard of this.#messageShards()) {
+      count += this.open(`message/${shard}`, db => tableExists(db, table)
+        ? db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
+        : 0)
+    }
+    return count
+  }
+
   history(sessionId: string, options: {
     limit: number; offset: number; before?: CursorPosition
     memberId?: string; startSeconds?: number; endSeconds?: number
@@ -421,16 +467,7 @@ export class SqlcipherReader {
         const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, !!tableExists(db, 'Name2Id'))
         if (columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
         if (options.memberId !== undefined && !hasSenders) return []
-        const conditions: string[] = []
-        const parameters: Value[] = []
-        if (options.startSeconds !== undefined) {
-          conditions.push('m.create_time >= ?')
-          parameters.push(options.startSeconds)
-        }
-        if (options.endSeconds !== undefined) {
-          conditions.push('m.create_time < ?')
-          parameters.push(options.endSeconds)
-        }
+        const { conditions, parameters } = messageDates(options)
         if (options.memberId !== undefined) {
           conditions.push('m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)')
           parameters.push(options.memberId)
@@ -442,12 +479,19 @@ export class SqlcipherReader {
         }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
         const mediaFields = options.mediaRows ? ['packed_info_data', 'compress_content'].map((column, index) => columns.has(column)
-          ? `, CASE WHEN (m.local_type & 4294967295) IN (3,47) THEN m.${column} END AS ${index === 0 ? 'media_packed' : 'media_alternate'}` : '').join('') : ''
-        return db.prepare<Value[], Row>(`
+          ? `, CASE WHEN (m.local_type & 4294967295) IN (3,42,43,47,48,49,66) THEN m.${column} END AS ${index === 0 ? 'media_packed' : 'media_alternate'}` : '').join('') : ''
+        const sql = `
           SELECT ${fields}${mediaFields}
           FROM "${table}" m ${senderJoin} ${where}
           ORDER BY ${seq} DESC, m.local_id DESC LIMIT ?
-        `).safeIntegers(true).all(...parameters, target)
+        `
+        const bindings = [...parameters, target]
+        return readBusinessSql(sql, bindings, () => db.prepare<Value[], Row>(sql).safeIntegers(true).all(...bindings),
+          result => ({
+            count: result.length, rows: result.slice(0, 100).map(row => ({
+              local_id: row.local_id, create_time: row.create_time, local_type: row.local_type, sort_seq: row.sort_seq,
+            })),
+          }))
       })
       for (const row of rows) gathered.push({ row, position: [intField(row.sort_seq), intField(row.local_id), stem] })
       gathered.sort((a, b) => comparePositions(b.position, a.position))
@@ -485,7 +529,7 @@ export class SqlcipherReader {
       const profile = username && profiles.get(username)
       const messageId = `${position[2]}:${position[1]}`
       const type = Number(BigInt.asUintN(32, intField(row.local_type)))
-      if (options.mediaRows && [3, 43, 47, 48, 49].includes(type)) {
+      if (options.mediaRows && [3, 42, 43, 47, 48, 49, 66].includes(type)) {
         options.mediaRows.set(messageId, { localId: position[1], type, stamp: intField(row.create_time),
           content: row.message_content, alternate: row.media_alternate, packed: row.media_packed })
       }

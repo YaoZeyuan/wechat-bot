@@ -13,7 +13,7 @@ import PluginCatalog from './PluginCatalog.vue'
 import SenderHistory from './SenderHistory.vue'
 import WirelessDebug from './WirelessDebug.vue'
 import WorkspaceEntry from './WorkspaceEntry.vue'
-import { initializeDshWorkbench } from './dshWorkbench'
+import { initializeDshWorkbench, isDshWorkbenchPanel } from './dshWorkbench'
 
 initializeDshWorkbench()
 
@@ -29,6 +29,7 @@ if (window.location.pathname === '/history-check') {
       { path: '/runtime-logs', component: () => import('./RuntimeLogs.vue') },
       { path: '/wireless-debug', component: WirelessDebug },
       { path: '/setup', component: ReaderSetup },
+      { path: '/service', component: () => import('./WorkspaceService.vue'), beforeEnter: () => isDshWorkbenchPanel || '/history' },
       { path: '/history', component: ChatHistory },
       { path: '/moments', component: () => import('./MyMoments.vue') },
       { path: '/troubleshooting', component: () => import('./TroubleshootingGuide.vue') },

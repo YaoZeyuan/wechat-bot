@@ -9,6 +9,7 @@ import { ReaderState } from './reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { summaryMessage } from '../messages/transcript.js'
+import { monitoringActive } from '../automation/automation-monitor.js'
 
 function numberQuery(input: unknown, fallback: number, name: string, min: number, max: number) {
   return boundedInt(input ?? fallback, name, min, max, true)
@@ -72,7 +73,7 @@ export class ReaderController {
   checkAccount() { return this.state.check() }
 
   @Put('reader/local-account')
-  selectAccount(@Body() body: unknown) { return this.state.select(body) }
+  selectAccount(@Body() body: unknown) { return this.state.select(body, monitoringActive(this.settings.dataDir)) }
 
   @Post('reader/local-keys/refresh')
   @HttpCode(200)
@@ -104,12 +105,7 @@ export class ReaderController {
 
   @Get('reader/groups')
   groups(@Query('q') search: unknown) {
-    const groups = this.state.selected().conversations(boundedText(search ?? '', '搜索词', 100, true), 'group', 0, 50)
-    return {
-      hasMore: groups.has_more,
-      items: groups.items.map(({ id, name, original_name, remark, avatar_url }) =>
-        ({ sessionId: id, displayName: name, kind: 'group', original_name, remark, avatar_url })),
-    }
+    return this.state.selected().contactGroups(boundedText(search ?? '', '搜索词', 100, true), 50)
   }
 
   @Get('reader/monitored-groups/:groupId/members')

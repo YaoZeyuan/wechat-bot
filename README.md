@@ -1,6 +1,6 @@
 # <img src="docs/pages/public/wechat-bot.svg" width="36" height="36" align="middle" alt="" /> wechat-bot
 
-**项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot-hazel.vercel.app/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
+**项目文档**　从示例群读一段聊天，再试着让 Agent 找出同一条发言。[在线文档站](https://wechat-bot.yaozeyuan.online/) · [本机上手指南](docs/pages/getting-started.md) · [Agent 教程](docs/pages/agent-tools.md) · [MCP 参考](docs/pages/history-mcp.md) · [运行日志](docs/pages/runtime-observability.md)
 
 ## 在 DSH 中使用微信工作台
 
@@ -11,9 +11,11 @@ pnpm install --frozen-lockfile
 pnpm build:dsh
 ```
 
-在 DSH 的「插件 → 添加插件」中选中 [微信工作台插件](dsh/workbench)。打开侧栏底部的「微信工作台」，点击「启动服务」和「打开内嵌工作台」。在内嵌页面查看聊天、朋友圈或发起导出。文件生成后，可回到插件面板的「导出取件」保存。服务默认监听 `127.0.0.1:8000`，MCP 地址为 `http://127.0.0.1:8000/mcp`。
+在 DSH 的「插件 → 添加插件」中选中 [微信工作台插件](dsh/workbench)。打开项目中的一个会话，点击侧栏的「微信工作台」。服务运行时直接进入聊天记录。服务已停止时，同一个标签页会显示「设置 → 服务控制」。点击「启动服务」，就绪后自动进入聊天记录。需要关闭服务时，可在工作台内返回「设置 → 服务控制」。
 
-需要审判、对话或群友档案时，可在同一 DSH 配置中另外加载 [群聊 Agent 插件](dsh/group-chat)。更新已有安装时，先在面板停止服务，再构建并重载插件。 [DSH 迁移与验收](plan/任务列表/任务8-DSH插件托管微信工作台/任务8-完整迁移与验收.md)
+在内嵌页面可查看聊天、朋友圈或发起导出。文件生成后会打开系统保存窗口，也可从「导出任务」再次保存。服务默认监听 `127.0.0.1:8000`，MCP 地址为 `http://127.0.0.1:8000/mcp`。
+
+需要审判、对话或群友档案时，可在同一 DSH 配置中另外加载 [群聊 Agent 插件](dsh/group-chat)。更新已有安装时，先在「服务控制」停止服务，再构建并重载插件。 [DSH 迁移与验收](plan/任务列表/任务8-DSH插件托管微信工作台/任务8-完整迁移与验收.md)
 
 ## 独立 Windows 桌面版
 
@@ -64,7 +66,7 @@ pnpm install --frozen-lockfile
 pnpm run dev
 ```
 
-工作台侧栏的「项目文档」默认打开[在线文档站](https://wechat-bot-hazel.vercel.app/)。要查看本地改动，在 `web/.env.local` 写入 `VITE_DOCS_URL=http://127.0.0.1:8136/`，重启前端开发服务或重新构建后生效。也可以将该变量设为自己部署的文档站地址。
+工作台侧栏的「项目文档」打开在线文档。DSH 内嵌工作台使用系统默认浏览器。使用浏览器查看本地文档改动时，在 `web/.env.local` 写入 `VITE_DOCS_URL=http://127.0.0.1:8136/`，重启前端开发服务或重新构建后生效。[在线文档站](https://wechat-bot.yaozeyuan.online/)
 
 文档站可单独发布到 Vercel。项目根目录选 `docs`，构建命令填 `pnpm run build`，产物目录填 `.vitepress/dist`。
 
@@ -288,11 +290,6 @@ Sender 的 JSON 任务中，单条 `text` 超过 500 字会按顺序分段发送
 
 账号选择页使用缓存展示本人的微信头像和昵称，账号 ID 与目录用于核对同名账号。昵称来自该账号的 `contact/contact.db`，头像优先取 `head_image/head_image.db` 的本地缓存，也可使用本人联系人记录中的微信头像地址。若页面显示「未获取昵称」，请选中对应账号后准备读取，或提供包含联系人库条目的已有清单，再刷新账号资料。磁盘上其他账号的历史目录可能暂时只能显示 ID。
 
-```sh
-uv run python -m server.recent_history --limit 5
-uv run python -m server.recent_history --limit 10 --image-dir local-data/preview-images
-```
-
 返回最近消息的会话、发送者、时间、正文和来源消息 ID。某个消息分库缺少密钥时，结果会列出缺失的分片；所有分片都无法读取时返回错误。图片按消息查找本地缓存，区分原图、预览图、缩略图、文件缺失、缺少图片密钥和无法解码。如已有图片密钥，可在 `local-data/<账号 ID>/image-keys.json` 中填写 `image_aes_key`、`image_xor_key`。单账号也可使用 `local-data/image-keys.json`。
 
 新式 V2 图片首次读取时，会从本机微信 `kvcomm` 缓存文件名和账号 ID 派生候选图片密钥，使用该账号的完整图片样本校验后保存至 `image-keys.json`，优先使用缩略图校验，后续复用。此流程仅读取本地文件。可读的原图优先展示，原图为暂不支持的格式或本机缺失时尝试预览图和缩略图。[图片派生实现](server/image_keys.py) · [来源与 MIT 许可](docs/third-party/ChatTrace-LICENSE.txt)
@@ -301,14 +298,20 @@ uv run python -m server.recent_history --limit 10 --image-dir local-data/preview
 
 旧 DLL 加载、重启取钥、进度接口及对应开关已经删除，旧代理诊断和手填密钥配置入口一并移除。当前自动取钥只有 Windows 数据库只读扫描与图片本地派生两条路径；已有的 `reader-profile.json` 仅保留读取兼容，新流程按账号写入逐库清单和图片密钥。
 
-独立预览工具仍可用于调试，只启动本机读取页面，首次需先构建前端。
+### Node 读取与导出命令
+
+命令使用 Node 服务的数据目录。要与 DSH 使用同一账号和逐库清单，可将 `WECHAT_BOT_DATA_DIR` 设为该工作台「运行位置」中的数据目录。
 
 ```sh
-cd web
-pnpm install --frozen-lockfile
-pnpm run build
-cd ..
-uv run python -m server.recent_history --web
+pnpm --filter @wechat-bot/server verify:history --limit 5
+pnpm --filter @wechat-bot/server verify:history --limit 10 --image-dir local-data/preview-images
+```
+
+独立预览工具只启动本机读取验证页。首次运行前在仓库根目录构建工作台。
+
+```sh
+pnpm build:dsh
+pnpm --filter @wechat-bot/server verify:history --web
 ```
 
 打开[独立读取验证页](http://127.0.0.1:8134/history-check)查看最近 5 条和关联图片。默认端口为 8134，可用 `--port` 更改。
@@ -316,13 +319,22 @@ uv run python -m server.recent_history --web
 命令行默认从主控制台所选账号导出一个群的文本消息，使用同一初始化与缓存流程：
 
 ```sh
-uv run python -m server.export_history --group "群名或群 ID" --output local-data/history.jsonl
+pnpm --filter @wechat-bot/server export:history --group "群名或群 ID" --output local-data/history.jsonl
 ```
 
 已有一致的离线数据库副本时，同时指定 `--snapshot` 和 `--account`，读取该账号已保存的密钥。缺少密钥会提示先初始化或导入清单，不再弹出手填密钥提示。
 
 ```sh
-uv run python -m server.export_history --snapshot local-data/snapshot --account wxid_example --group "群名" --output local-data/history.jsonl
+pnpm --filter @wechat-bot/server export:history --snapshot local-data/snapshot --account wxid_example --group "群名" --output local-data/history.jsonl
+```
+
+JSONL 输出使用目标目录的硬链接原子发布，可用于 NTFS 等支持硬链接的文件系统。导出会保留同名文件。
+
+本机审判预览可通过 Node 命令生成，使用现有审判配置，也可只渲染离线示例。
+
+```sh
+pnpm --filter @wechat-bot/server preview:trial --group "群 ID" --hours 3 --limit 100
+pnpm --filter @wechat-bot/server preview:trial --sample
 ```
 
 ## AI 问答插件

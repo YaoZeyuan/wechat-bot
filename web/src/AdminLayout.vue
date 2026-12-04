@@ -1,15 +1,38 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { Message } from '@arco-design/web-vue'
 import { readerImageUrl } from './api'
+import { isDshWorkbench, isDshWorkbenchPanel, requestDshDocs } from './dshWorkbench'
 import { localReaderAvatar, readerContextError, readerContextLoaded, refreshReaderContext, selectedReaderAccount } from './readerContext'
 import ConsoleIcon from './ConsoleIcon.vue'
 
 const route = useRoute()
-const docsUrl = import.meta.env.VITE_DOCS_URL || 'https://wechat-bot-hazel.vercel.app/'
+const hostedDocs = 'https://wechat-bot.yaozeyuan.online/'
+const docsUrl = isDshWorkbench ? hostedDocs : import.meta.env.VITE_DOCS_URL || hostedDocs
+const docsTarget = !isDshWorkbench && 'wechatDesktop' in window ? '_blank' : undefined
+let openingDocs = false
+async function openProjectDocs(event: MouseEvent) {
+  if (!isDshWorkbench) return
+  event.preventDefault()
+  if (openingDocs) return
+  openingDocs = true
+  try {
+    await requestDshDocs('project')
+  } catch (error) {
+    Message.error(error instanceof Error ? error.message : '无法打开项目文档。')
+  } finally {
+    openingDocs = false
+  }
+}
 const sections = [
   { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/moments', label: '我的朋友圈', icon: 'moments' }, { path: '/group', label: '群机器人', icon: 'groups' }, { path: '/troubleshooting', label: '排障指南', icon: 'help' }] },
-  { label: '设置', items: [{ path: '/setup', label: '账号与读取', icon: 'account' }, { path: '/rules', label: '全局配置', icon: 'settings' }, { path: '/plugins', label: '插件管理', icon: 'plugins' }] },
+  { label: '设置', items: [
+    { path: '/setup', label: '账号与读取', icon: 'account' },
+    { path: '/rules', label: '全局配置', icon: 'settings' },
+    { path: '/plugins', label: '插件管理', icon: 'plugins' },
+    ...(isDshWorkbenchPanel ? [{ path: '/service', label: '服务控制', icon: 'device' }] : []),
+  ] },
   { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/runtime-logs', label: '运行日志', icon: 'activity' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
 ]
 const toolsOpen = ref(false)
@@ -17,7 +40,8 @@ const menuOpen = ref(false)
 const menuButton = ref<HTMLButtonElement>()
 const mainContent = ref<HTMLElement>()
 const sidebar = ref<HTMLElement>()
-const compactLayout = window.matchMedia('(max-width: 760px)')
+const compactQuery = window.matchMedia(isDshWorkbenchPanel ? '(max-width: 520px)' : '(max-width: 760px)')
+const compactLayout = ref(compactQuery.matches)
 const isTool = computed(() => sections[2]!.items.some(item => item.path === route.path))
 const title = computed(() => sections.flatMap(section => section.items).find(item => item.path === route.path)?.label || '工作台')
 watch(title, value => { document.title = value + ' · wechat-bot' }, { immediate: true })
@@ -33,7 +57,10 @@ function closeMenu() {
 function onMenuFocusOut(event: FocusEvent) {
   if (event.relatedTarget instanceof Node && !sidebar.value?.contains(event.relatedTarget)) menuOpen.value = false
 }
-function onLayoutChange() { menuOpen.value = false }
+function onLayoutChange(event: MediaQueryListEvent) {
+  compactLayout.value = event.matches
+  menuOpen.value = false
+}
 function refreshAccount(fresh = false) { void refreshReaderContext(fresh).catch(() => undefined) }
 function onVisible() {
   if (document.hidden) return
@@ -50,16 +77,16 @@ onMounted(() => {
   toolsOpen.value = isTool.value
   refreshAccount()
   document.addEventListener('visibilitychange', onVisible)
-  compactLayout.addEventListener('change', onLayoutChange)
+  compactQuery.addEventListener('change', onLayoutChange)
 })
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', onVisible)
-  compactLayout.removeEventListener('change', onLayoutChange)
+  compactQuery.removeEventListener('change', onLayoutChange)
 })
 </script>
 
 <template>
-  <div class="admin-layout">
+  <div class="admin-layout" :class="{ 'compact-layout': compactLayout, 'dsh-workbench-panel': isDshWorkbenchPanel }">
     <a class="skip-link" href="#main-content">跳到主要内容</a>
     <aside ref="sidebar" class="sidebar" @keydown.esc="closeMenu" @focusout="onMenuFocusOut">
       <RouterLink to="/" class="brand" aria-label="wechat-bot 工作台首页">
@@ -80,7 +107,8 @@ onUnmounted(() => {
         </section>
       </nav>
       <div class="sidebar-footer">
-        <a class="docs-link" :href="docsUrl" target="_blank" rel="noopener noreferrer" aria-label="项目文档（新标签页）" title="项目文档"><ConsoleIcon name="book" /><span>项目文档</span><ConsoleIcon class="external-icon" name="external" /></a>
+        <a class="docs-link" :href="docsUrl" :target="docsTarget" rel="noopener noreferrer" aria-label="项目文档" @click="openProjectDocs"
+          :title="isDshWorkbench ? '在系统浏览器中打开项目文档' : '项目文档'"><ConsoleIcon name="book" /><span>项目文档</span><ConsoleIcon class="external-icon" name="external" /></a>
         <RouterLink class="account-control" to="/setup" :aria-label="accountLabel + '，管理读取账号'" :title="readerContextError || accountLabel + ' · 管理读取账号'">
           <img v-if="accountAvatar && !avatarFailed" :src="readerImageUrl(accountAvatar)" alt="" referrerpolicy="no-referrer" @error="avatarFailed = true">
           <span v-else class="account-monogram">{{ selectedReaderAccount ? accountName.slice(0, 1) : '＋' }}</span>
@@ -148,14 +176,16 @@ nav { flex: 1; min-height: 0; padding: 0 12px 18px; overflow-y: auto; scrollbar-
 .skip-link { position: fixed; top: -80px; left: 12px; z-index: 1001; padding: 9px 14px; background: white; color: #164e3b; border-radius: 6px; }
 .skip-link:focus { top: 8px; }
 .menu-toggle, .menu-scrim { display: none; }
-@media (min-width: 761px) and (max-width: 1050px) {
+@media (max-width: 1050px) {
   .admin-layout { --sidebar-width: 158px; }
+  .dsh-workbench-panel { --sidebar-width: 146px; }
   .brand { padding-inline: 13px; font-size: 16px; }
   nav { padding-inline: 8px; }
   .sidebar-footer { padding-inline: 8px; }
 }
-@media (max-width: 760px) {
-  .admin-layout { --workspace-header-height: 58px; display: block; }
+.compact-layout {
+  --workspace-header-height: 58px;
+  display: block;
   .sidebar { height: var(--workspace-header-height); display: grid; grid-template-columns: max-content 1fr auto; align-items: center; padding: 0 10px 0 15px; }
   .brand { padding: 0; font-size: 16px; }
   .brand-mark { width: 29px; height: 29px; }

@@ -21,6 +21,8 @@ export const CARD_STYLES = `
 .offline-notice{max-width:68%;text-align:center;margin:14px auto;color:#697972;padding:4px 6px}
 .offline-quote{padding:5px 8px;margin:5px 0 0;color:#687c70;border-left:2px solid #cbd8d0;font-size:12px;white-space:pre-wrap}
 .outgoing .offline-quote{border-left:0;border-right:2px solid #cbd8d0;text-align:right}
+.forwarded-list{display:grid;gap:5px;min-width:0}
+.forwarded-entry{padding:6px 9px;border-left:2px solid #cbd8d0;white-space:pre-wrap;overflow-wrap:anywhere}
 `
 
 export function escaped(input: string) {
@@ -60,6 +62,15 @@ export function offlineCard(item: Message, cover?: string) {
   if (item.gift_card) return card(item.gift_card.title || '礼物', item.gift_card.description, '礼物', 'gift')
   if (item.music_card) return card(item.music_card.title || '音乐', item.music_card.artist, item.music_card.source || '音乐', 'music', thumbnail)
   if (item.kind === 'red_packet' || itemLabel === '微信红包') return card(item.text || '微信红包', '', '微信红包', 'redpacket')
+  if (item.forwarded?.length) {
+    const items = item.forwarded.map(entry => {
+      const header = [entry.sender, entry.time].filter(Boolean).join(' · ')
+      const quotes = entry.quotes.map(quote =>
+        `<blockquote class="offline-quote">${escaped([quote.sender, quote.text].filter(Boolean).join('：'))}</blockquote>`).join('')
+      return `<div class="forwarded-entry" style="margin-inline-start:${Math.min(entry.depth - 1, 5) * 10}px"><small>${escaped(header)}</small><div>${escaped(entry.text)}</div>${quotes}</div>`
+    }).join('')
+    return `<section class="archive-card"><h2>${escaped(item.text || '合并转发')}</h2><div class="forwarded-list">${items}</div></section>`
+  }
   if (item.quotes?.length) {
     const quotes = item.quotes.map(quote => `<blockquote class="offline-quote">${escaped([quote.sender, quote.text].filter(Boolean).join('：'))}</blockquote>`).join('')
     return `<div class="bubble">${escaped(item.text || '[引用消息]')}</div>${quotes}`

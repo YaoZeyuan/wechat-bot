@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { listExports, sendExport } from './download.js'
+import { findExport, sendExport } from './download.js'
 import { WorkbenchService } from './service.js'
 
 export const name = 'wechat-workbench-host'
@@ -14,7 +14,7 @@ const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i
 const MAX_BODY_BYTES = 1024
 type Handler = (request: IncomingMessage, response: ServerResponse) => Promise<void>
 type Authorize = (request: IncomingMessage) => 401 | 403 | undefined
-type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status'>
+type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status'> & Partial<Pick<WorkbenchService, 'nativeSave'>>
 type Context = {
   connection: { requestRejection: Authorize }
   provide(name: 'wechatWorkbench', value: Pick<Service, 'status'>): void
@@ -52,7 +52,7 @@ function json(response: ServerResponse, status: number, payload: unknown) {
   response.end(JSON.stringify(payload))
 }
 
-async function readControl(request: IncomingMessage): Promise<{ port?: unknown }> {
+async function readControl(request: IncomingMessage): Promise<Record<string, unknown>> {
   if (request.headers['x-wechat-workbench'] !== '1') throw httpError(403, '缺少工作台控制请求标记')
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw httpError(415, '请提交 JSON 请求')
@@ -68,10 +68,45 @@ async function readControl(request: IncomingMessage): Promise<{ port?: unknown }
   try {
     const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error()
-    return value
+    return value as Record<string, unknown>
   } catch {
     throw httpError(400, '无效的工作台控制请求')
   }
+}
+
+async function nativeSaveControl(action: string, service: Service, request: IncomingMessage, response: ServerResponse) {
+  const body = await readControl(request)
+  const bridge = service.nativeSave?.()
+  if (action === 'claim') {
+    const pending = bridge?.claim()
+    const url = service.status().url
+    if (!bridge || !pending || !url) return json(response, 200, { request: null })
+    const controller = new AbortController()
+    const close = () => controller.abort()
+    response.once('close', close)
+    try {
+      const { item } = await findExport(url, pending.id, controller.signal)
+      if (service.nativeSave?.() === bridge && bridge.isClaimed(pending.requestId)) {
+        return json(response, 200, { request: { requestId: pending.requestId, item } })
+      }
+      bridge.finish(pending.requestId, 'cancelled')
+    } catch {
+      bridge.finish(pending.requestId, 'failed')
+    } finally {
+      response.off('close', close)
+    }
+    if (response.destroyed) return
+    return json(response, 200, { request: null })
+  }
+  if (!bridge) throw httpError(409, '请先启动微信工作台')
+  if (action === 'session') return json(response, 200, { grant: bridge.grant, url: service.status().url })
+  const { requestId, status } = body
+  if (typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId)
+    || (status !== 'saved' && status !== 'cancelled' && status !== 'failed')) {
+    throw httpError(400, '无效的文件保存结果')
+  }
+  if (!bridge.finish(requestId, status)) throw httpError(404, '文件保存请求已结束')
+  return json(response, 200, { ok: true })
 }
 
 export function createWorkbenchRoute(service: Service, requestRejection: Authorize): Handler {
@@ -94,12 +129,16 @@ export function createWorkbenchRoute(service: Service, requestRejection: Authori
         json(response, 200, snapshot)
         return
       }
+      const native = /^\/wechat-workbench\/native-save\/(session|claim|result)$/.exec(path)
+      if (native && request.method === 'POST') {
+        await nativeSaveControl(native[1], service, request, response)
+        return
+      }
       const file = /^\/wechat-workbench\/exports\/([a-f0-9]{32})\/download$/.exec(path)
-      if (request.method === 'GET' && (file || path === PATH + '/exports')) {
+      if (request.method === 'GET' && file) {
         const snapshot = service.status()
         if (snapshot.status !== 'running' || !snapshot.url) throw httpError(409, '请先启动微信工作台')
-        if (file) await sendExport(snapshot.url, file[1], request, response)
-        else json(response, 200, await listExports(snapshot.url))
+        await sendExport(snapshot.url, file[1], request, response)
         return
       }
       throw httpError(404, '未找到微信工作台接口')

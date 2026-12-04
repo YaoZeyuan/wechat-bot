@@ -1,7 +1,6 @@
-import { Body, Controller, Get, HttpCode, Inject, Optional, Param, Post, Put, type OnApplicationShutdown } from '@nestjs/common'
-import { createHash } from 'node:crypto'
+import { Body, Controller, Get, HttpCode, Inject, Optional, Param, Post, Put, type BeforeApplicationShutdown, type OnApplicationBootstrap } from '@nestjs/common'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   ChatError, GroupOrderStore, UserPluginRunner, aiChatTrigger, completeModel, discoverUserPlugins, formatQuestion,
@@ -12,15 +11,23 @@ import { aiChatConfiguration, createAutomationDatabase, inheritedSettings, store
 import { GroupPoller, PollingScheduler } from './automation-polling.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
-import { groupSummaryAttachment } from '../reports/report-previews.js'
+import { buildAutomaticTrial, groupSummaryAttachment } from '../reports/report-previews.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { SenderJobsService } from '../sender/sender-jobs.js'
 import { ReaderError } from '../shared/input.js'
 import { runLoggedUserPlugin } from '../plugins/user-plugins.js'
+import { automationBrowser, openRuleBrowser, reserveBrowserDelivery } from './automation-browser.js'
+import { activityCommands, activityStart, groupActivity } from './automation-activity.js'
+import { stableJobId } from './automation-job-id.js'
+import { AutomationTrial, automaticTrial, trialPlugin } from './automation-trial.js'
 
-const supportedBuiltins = new Set(['self_intro', 'group_order', 'ai_chat', 'member_review', 'chat_summary'])
 const builtinIds = ['chat_trial', 'group_order', 'member_review', 'ai_chat', 'chat_summary', 'self_intro', 'activity_stats']
 export const automaticSummary = Symbol('automaticSummary')
+const monitors = new Map<string, Set<() => boolean>>()
+
+export function monitoringActive(dataDir: string) {
+  return [...monitors.get(resolve(dataDir)) ?? []].some(active => active())
+}
 
 const queueSchema = `
 CREATE TABLE IF NOT EXISTS deliveries (
@@ -32,15 +39,6 @@ CREATE TABLE IF NOT EXISTS workspace_plugin_settings (
   account_ref TEXT, group_id TEXT, plugin_id TEXT, enabled INTEGER NOT NULL, settings TEXT NOT NULL,
   PRIMARY KEY (account_ref, group_id, plugin_id)
 );`
-
-function stableJobId(group: string, event: string, handler: string) {
-  const id = createHash('sha1').update(Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex'))
-    .update(`wechat-bot:${group}:${event}:${handler}`, 'utf8').digest().subarray(0, 16)
-  id[6] = (id[6] & 0x0f) | 0x50
-  id[8] = (id[8] & 0x3f) | 0x80
-  const hex = id.toString('hex')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
 
 function taskId(value: string) {
   if (!/^\d+$/.test(value) || Number(value) < 1 || !Number.isSafeInteger(Number(value))) {
@@ -60,14 +58,6 @@ function dryRun(dataDir: string) {
 
 function storedPlan(db: DatabaseSync, dataDir: string, accountRef: string, groupId: string, plugins: Map<string, InstalledUserPlugin>) {
   const builtins = new Map(builtinIds.map(id => [id, inheritedSettings(db, groupId, id)]))
-  for (const [id, status] of builtins) {
-    if (status.global_enabled && status.enabled && !supportedBuiltins.has(id)) {
-      throw new ReaderError(409, `监听群启用了尚未迁移完整派发的插件 ${id}`)
-    }
-  }
-  if (db.prepare(`SELECT 1 FROM rules WHERE group_id=? AND json_extract(config, '$.enabled')=1`).get(groupId)) {
-    throw new ReaderError(409, '监听群启用了尚未迁移的本机浏览器触发规则')
-  }
   const rows = db.prepare(
     'SELECT plugin_id, settings FROM workspace_plugin_settings WHERE account_ref=? AND group_id=? AND enabled=1',
   ).all(accountRef, groupId)
@@ -123,15 +113,20 @@ function* reviewHistory(reader: ChatReader, group: string, endSeconds: number, a
 }
 
 @Controller('api/reader')
-export class AutomationMonitoringController implements OnApplicationShutdown {
+export class AutomationMonitoringController implements OnApplicationBootstrap, BeforeApplicationShutdown {
   readonly #db: ReturnType<typeof createAutomationDatabase>
   readonly #scheduler: PollingScheduler
   readonly #poller: GroupPoller
   readonly #order: GroupOrderStore
+  readonly #trial: AutomationTrial
   readonly #plugins: UserPluginRunner
   readonly #dataDir: string
   #queueReady = false
   #initialized = false
+  readonly #isActive = () => {
+    const state = this.#scheduler.status()
+    return state.enabled || state.running || this.#trial.running
+  }
 
   constructor(
     @Inject(serverSettings) settings: ServerSettings,
@@ -139,10 +134,14 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     @Inject(SenderJobsService) private readonly sender: SenderJobsService,
     @Optional() @Inject(automaticSummary) private readonly buildSummary: typeof groupSummaryAttachment = groupSummaryAttachment,
     @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
+    @Optional() @Inject(automationBrowser) private readonly openBrowser: typeof openRuleBrowser = openRuleBrowser,
+    @Optional() @Inject(automaticTrial) buildTrial: typeof buildAutomaticTrial = buildAutomaticTrial,
   ) {
-    this.#dataDir = settings.dataDir
+    this.#dataDir = resolve(settings.dataDir)
     this.#db = createAutomationDatabase(settings.dataDir)
     this.#order = new GroupOrderStore(settings.dataDir)
+    this.#trial = new AutomationTrial(this.#dataDir, this.readerState, this.sender, this.#order,
+      this.logs, () => dryRun(this.#dataDir), buildTrial)
     this.#plugins = new UserPluginRunner(settings.dataDir)
     this.#poller = new GroupPoller({
       cursor: key => this.#db(db => {
@@ -171,9 +170,15 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
 
   #init() {
     if (this.#initialized) return
-    const interval = this.#db(db => Number(db.prepare('SELECT seconds FROM reader_interval WHERE id=1').get()?.seconds ?? 5))
-    this.#scheduler.configure(false, interval)
+    const { interval, enabled } = this.#withQueue(db => ({
+      interval: Number(db.prepare('SELECT seconds FROM reader_interval WHERE id=1').get()?.seconds ?? 5),
+      enabled: Number(db.prepare('SELECT enabled FROM reader_settings WHERE id=1').get()?.enabled ?? 0) === 1,
+    }))
     this.#initialized = true
+    const active = monitors.get(this.#dataDir) ?? new Set()
+    active.add(this.#isActive)
+    monitors.set(this.#dataDir, active)
+    this.#scheduler.configure(enabled, interval)
   }
 
   #plans(account: string) {
@@ -209,7 +214,16 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
     }
     const interval = typeof body.interval_seconds === 'number' ? body.interval_seconds : this.#scheduler.status().interval_seconds
     this.#db(db => {
-      db.prepare('INSERT INTO reader_interval VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds').run(interval)
+      db.exec('BEGIN IMMEDIATE')
+      try {
+        db.prepare('INSERT INTO reader_interval VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET seconds=excluded.seconds').run(interval)
+        db.prepare('INSERT INTO reader_settings VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled')
+          .run(body.enabled ? 1 : 0)
+        db.exec('COMMIT')
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
     })
     this.#scheduler.configure(body.enabled, interval)
     if (!body.enabled) await this.#scheduler.stop()
@@ -255,6 +269,7 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
         page: (groupId: string, offset: number, limit: number) => reader.history(groupId, { offset, limit }).items,
       }
       const dispatch: Parameters<GroupPoller['poll']>[2] = async (event, quotes) => {
+        if (quotes === undefined && stillSelected()) await this.#dispatchBrowser(event)
         for (const { plugin, settings } of plan.user) {
           if (!stillSelected()) return
           if (plugin.manifest.triggers.includes(event.text.trim())) {
@@ -262,10 +277,19 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
           }
         }
         if (!stillSelected()) return
+        const trial = plan.builtins.get(trialPlugin)
+        if (quotes === undefined && event.text.trim() === '审判' && trial?.enabled && trial.global_enabled) {
+          await this.#trial.dispatch(reader, event, trial, bot, stillSelected, signal, suppressSend)
+          return
+        }
         await this.#modelReply(reader, plan, event, quotes, stillSelected, signal, suppressSend)
         if (!stillSelected() || quotes !== undefined) return
         if (plan.summaryEnabled) await this.#summaryReply(reader, event, stillSelected, signal, suppressSend)
         if (!stillSelected()) return
+        const activity = plan.builtins.get('activity_stats')
+        if (activity?.enabled && activity.global_enabled && activityCommands.has(event.text)) {
+          await this.#activityReply(reader, event, stillSelected, suppressSend)
+        }
         const intro = plan.builtins.get('self_intro')
         if (intro?.enabled && intro.global_enabled && typeof intro.assistant_name === 'string'
           && typeof intro.intro_reply === 'string' && intro.intro_reply.trim()
@@ -296,6 +320,43 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
         stage: 'process_messages', status: 'completed', startedAt, count })
     }
     return plans.length > 0 && stillSelected()
+  }
+
+  async #dispatchBrowser(event: UserPluginEvent) {
+    const id = this.#withQueue(db => reserveBrowserDelivery(db, event.group_id, event.message_id, event.text.trim()))
+    if (id !== undefined) await this.#finishBrowserDelivery(id)
+  }
+
+  async #activityReply(reader: ChatReader, event: UserPluginEvent, active: () => boolean, suppressSend: boolean) {
+    const plugin = 'activity_stats'
+    const id = stableJobId(event.group_id, event.message_id, plugin)
+    if (this.#hasJob(id)) return
+    let text: string | null
+    try {
+      const sent = this.sender.completedTextSends(event.group_id, activityStart(event), event.timestamp_ms)
+        .map(([text, earliest, latest]) => ({ text, earliest, latest }))
+      text = await groupActivity(reader, event, sent, active)
+    } catch (error) {
+      if (!(error instanceof ReaderError)) throw error
+      text = `${event.text}暂不可用：${error.message}`
+    }
+    if (text && active() && this.#pluginEnabled(event.group_id, plugin)) this.#queueText(reader, event, plugin, text, suppressSend)
+  }
+
+  async #finishBrowserDelivery(id: number) {
+    const startedAt = performance.now()
+    let error: string | null = null
+    try {
+      await this.openBrowser()
+    } catch {
+      error = '无法打开电脑默认浏览器'
+    }
+    const status = error ? 'failed' : 'acknowledged'
+    this.#withQueue(db => db.prepare('UPDATE deliveries SET status=?,error=? WHERE id=? AND status=\'processing\'')
+      .run(status, error, id))
+    this.logs?.lifecycle({ module: 'automation', event: 'automation.dispatch', stage: 'open_baidu',
+      status, startedAt, error: error ? new ReaderError(502, error) : undefined })
+    return status
   }
 
   #hasJob(id: string) {
@@ -490,13 +551,29 @@ export class AutomationMonitoringController implements OnApplicationShutdown {
 
   @Post('deliveries/:id/retry')
   @HttpCode(200)
-  retry(@Param('id') id: string) {
+  async retry(@Param('id') id: string) {
+    const deliveryId = taskId(id)
     const row = this.#withQueue(db => db.prepare(
-      "SELECT handler FROM deliveries WHERE id=? AND status='failed'",
-    ).get(taskId(id)))
+      "UPDATE deliveries SET status='processing', error=NULL WHERE id=? AND handler='open_baidu' AND status='failed' RETURNING id",
+    ).get(deliveryId))
     if (!row) throw new ReaderError(409, '此投递没有可重试的失败记录')
-    throw new ReaderError(501, '此旧投递处理器尚未迁移，原任务已保留')
+    return { status: await this.#finishBrowserDelivery(deliveryId) }
   }
 
-  onApplicationShutdown() { return this.#scheduler.stop() }
+  onApplicationBootstrap() {
+    this.#trial.start()
+    this.#init()
+  }
+
+  beforeApplicationShutdown() { return this.onApplicationShutdown() }
+
+  async onApplicationShutdown() {
+    try {
+      await Promise.all([this.#scheduler.stop(), this.#trial.stop()])
+    } finally {
+      const active = monitors.get(this.#dataDir)
+      active?.delete(this.#isActive)
+      if (!active?.size) monitors.delete(this.#dataDir)
+    }
+  }
 }

@@ -64,6 +64,10 @@ importers:
       yazl:
         specifier: 3.3.1
         version: 3.3.1
+    optionalDependencies:
+      '@seankit/ffmpeg-win32-x64':
+        specifier: 9.0.1
+        version: 9.0.1
     devDependencies:
       '@types/express':
         specifier: 5.0.6
@@ -883,6 +887,11 @@ packages:
   '@rollup/rollup-win32-x64-msvc@4.69.3':
     resolution: {integrity: sha512-dyv+ETPjCDTn03T5ZAnk+OvB+4+yg1onKgTb7jjv9LQ8KEwcvUkZmIPtNTdreULsKX0Amaod6C2W1iSFseTiwQ==}
     cpu: [x64]
+    os: [win32]
+
+  '@seankit/ffmpeg-win32-x64@9.0.1':
+    resolution: {integrity: sha512-mWrCqcLWBgG186mwg0o0GRyPQ7dDW6WMjmJeD0FDjtBftgUaJrSXFgr4Czdm1WBfz/5Wp4aZZEM3p/hUA0knAg==}
+    cpu: [x64, arm64]
     os: [win32]
 
   '@shikijs/core@2.5.0':
@@ -3650,6 +3659,9 @@ snapshots:
     optional: true
 
   '@rollup/rollup-win32-x64-msvc@4.69.3':
+    optional: true
+
+  '@seankit/ffmpeg-win32-x64@9.0.1':
     optional: true
 
   '@shikijs/core@2.5.0':

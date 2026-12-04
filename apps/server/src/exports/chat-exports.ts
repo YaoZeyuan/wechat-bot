@@ -1,5 +1,5 @@
 import {
-  Body, Controller, Get, HttpCode, Inject, Injectable, Param, Post, Query, Res,
+  Body, Controller, Get, Headers, HttpCode, Inject, Injectable, Param, Post, Query, Res,
   type OnApplicationShutdown,
 } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
@@ -13,6 +13,7 @@ import { serverSettings, type ServerSettings } from '../shared/server-settings.j
 import { boundedText, ReaderError, record } from '../shared/input.js'
 import type { ChatExportStep, ChatWorkerInput } from './chat-export-worker.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
+import { requestNativeSave, requireNativeSaveGrant } from './native-save.js'
 
 type ExportStatus = 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
 type Format = 'txt' | 'html' | 'markdown'
@@ -25,7 +26,7 @@ type Job = {
   image_progress?: object
 } & ({ kind: 'chat' | 'moments'; format: Format } | { kind: 'roster'; format: 'csv'; download_name: string })
 type WorkerResult = {
-  type: 'progress' | 'complete' | 'error'; count?: number; missing_media?: number; image_progress?: object
+  type: 'progress' | 'complete' | 'error'; count?: number; total_count?: number; missing_media?: number; image_progress?: object
   first_date?: string; last_date?: string; message?: string
 }
 const CHAT_EXPORT_STEPS: Record<ChatExportStep['step'], string> = {
@@ -103,9 +104,10 @@ export function exportScope(request: Record<string, unknown>, moments: boolean, 
   }
 }
 
-function visibleJob(job: Job) {
+function visibleJob(job: Job, owner?: () => string) {
   const { account_ref, startSeconds, endSeconds, ...result } = job
-  return { ...result, can_cancel: job.status === 'queued' || job.status === 'running' }
+  const name = owner && momentsDownloadName(job, owner)
+  return { ...result, ...(name ? { download_name: name } : {}), can_cancel: job.status === 'queued' || job.status === 'running' }
 }
 
 function allowedChild(root: string, path: string) {
@@ -121,6 +123,19 @@ function validName(value: string) {
     const code = character.codePointAt(0)!
     return index >= 0 ? replacements[index] : code < 32 ? String.fromCodePoint(0x2400 + code) : code === 127 ? '␡' : character
   }).join('').replace(/^[ .]+|[ .]+$/g, '')
+}
+
+function exportDates(job: Job) {
+  const days = [...job.scope.matchAll(/\d{4}-\d{2}-\d{2}/g)].map(match => match[0])
+  if (days.length === 2) return days.join('~')
+  if (job.first_date && job.last_date) return `${job.first_date}~${job.last_date}`
+}
+
+function momentsDownloadName(job: Job, owner: () => string) {
+  if (job.kind !== 'moments' || job.status !== 'completed') return
+  const day = job.created_at.slice(0, 10)
+  const dates = exportDates(job) ?? `${day}~${day}`
+  return `${owner()}-朋友圈记录-${dates}-共${job.count}条.${FILES[job.format].extension}`
 }
 
 function filenameHeader(name: string, kind: Job['kind'], format: Job['format']) {
@@ -296,14 +311,16 @@ export class ChatExportService implements OnApplicationShutdown {
   list(reference: unknown) {
     const account = accountRef(reference)
     this.readers.selected(account)
+    let nickname: string | undefined
+    const owner = () => nickname ??= this.momentsOwnerName(account)
     return this.index().prepare('SELECT metadata FROM jobs WHERE account_ref=? ORDER BY created_at DESC,id DESC LIMIT 100')
-      .all(account).map(row => visibleJob(JSON.parse(String(row.metadata)) as Job))
+      .all(account).map(row => visibleJob(JSON.parse(String(row.metadata)) as Job, owner))
   }
 
   detail(reference: unknown, id: string) {
     const account = accountRef(reference)
     this.readers.selected(account)
-    return visibleJob(this.get(id, account))
+    return visibleJob(this.get(id, account), () => this.momentsOwnerName(account))
   }
 
   async cancel(reference: unknown, id: string) {
@@ -341,18 +358,20 @@ export class ChatExportService implements OnApplicationShutdown {
     } catch {
       throw new ReaderError(404, '导出文件已移走或不可读取')
     }
-    let filename = job.kind === 'roster' ? job.download_name : ''
-    if (job.kind !== 'roster') {
+    let filename = job.kind === 'roster' ? job.download_name : momentsDownloadName(job, () => this.momentsOwnerName(account))
+    if (filename === undefined) {
       const owner = validName(reader.conversation(reader.account).original_name || reader.account) || '当前账号'
       const title = validName(job.session_name) || '聊天记录'
-      const days = [...job.scope.matchAll(/\d{4}-\d{2}-\d{2}/g)].map(match => match[0])
-      const range = days.length === 2 ? days.join('~') : job.first_date && job.last_date
-        ? job.first_date + '~' + job.last_date : '全部记录'
+      const range = exportDates(job) ?? '全部记录'
       filename = `${owner}-${title}-${range}-${job.created_at.slice(0, 10)}.${info.extension}`
     }
     res.set({ 'Content-Type': info.mime, 'Content-Disposition': filenameHeader(filename, job.kind, job.format),
       'Cache-Control': 'no-store' })
     return res.sendFile(file)
+  }
+
+  private momentsOwnerName(account: string) {
+    return validName(this.readers.selectedNickname(account)) || '当前账号'
   }
 
   private schedule() {
@@ -430,7 +449,8 @@ export class ChatExportService implements OnApplicationShutdown {
         }
         try {
           const live = this.get(job.id)
-          if (live.status === 'running') this.save({ ...live, count: message.count ?? live.count, image_progress: message.image_progress })
+          if (live.status === 'running') this.save({ ...live, count: message.count ?? live.count,
+            total_count: message.total_count ?? live.total_count, image_progress: message.image_progress })
         } catch (error) {
           this.logStep(job, '保存导出进度', { error })
           void worker.terminate()
@@ -492,6 +512,31 @@ export class ChatExportController {
   @HttpCode(202)
   createMoments(@Body() payload: unknown, @Res({ passthrough: true }) response: Response) {
     return this.exports.create('moments', payload, String(response.getHeader('X-Trace-ID') ?? ''))
+  }
+
+  @Post('native-save')
+  @HttpCode(200)
+  async nativeSave(@Body() payload: unknown, @Headers('x-wechat-workbench-grant') grant: unknown,
+    @Res({ passthrough: true }) response: Response) {
+    const origin = response.req.get('origin')
+    if (origin && origin !== `http://${response.req.get('host')}`) {
+      throw new ReaderError(403, '请从内嵌工作台保存文件。')
+    }
+    requireNativeSaveGrant(grant)
+    if (!record(payload)) throw new ReaderError(422, '导出参数无效')
+    const id = jobId(boundedText(payload.id, '导出任务 ID', 32))
+    if (this.exports.detail(payload.account_ref, id).status !== 'completed') {
+      throw new ReaderError(409, '请等待导出完成再保存文件。')
+    }
+    const lifecycle = new AbortController()
+    const closed = () => lifecycle.abort()
+    if (response.destroyed) closed()
+    response.once('close', closed)
+    try {
+      return await requestNativeSave(id, lifecycle.signal)
+    } finally {
+      response.off('close', closed)
+    }
   }
 
   @Get('chat')

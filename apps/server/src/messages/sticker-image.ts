@@ -1,44 +1,63 @@
 import { Controller, Get, Inject, Query, Res } from '@nestjs/common'
 import { DOMParser } from '@xmldom/xmldom'
 import type { Response } from 'express'
-import { createDecipheriv, createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { createDecipheriv, createHash, randomUUID } from 'node:crypto'
+import {
+  closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync,
+  renameSync, rmSync, statSync, writeFileSync,
+} from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import { cdnRasterMime } from '../moments/moments-cdn.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import type { SqlcipherReader } from '../reader/sqlcipher-reader.js'
 import { boundedText, ReaderError, record } from '../shared/input.js'
+import { requestPublicCdn } from '../shared/media-cdn.js'
+import { candidateImageCodes } from './image-keys.js'
 
 const MAX_STICKER_BYTES = 16 * 1024 * 1024
 const MAX_XML_BYTES = 1024 * 1024
 const ZSTD_HEADER = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 const MD5 = /^[a-f0-9]{32}$/i
+const FAILURE_BACKOFF_MS = 30_000
 type Rendition = 'original' | 'thumbnail'
 type StickerImage = { body: Buffer; mime: string; rendition: Rendition }
-type StickerSource = Pick<SqlcipherReader, 'account' | 'root'>
+type StickerSource = Pick<SqlcipherReader, 'account' | 'root'> & Partial<Pick<SqlcipherReader, 'ownerUsername'>>
+type StickerDescriptor = { digest: string; cdnUrl: string; encryptedUrl: string; key?: Buffer }
+const downloads = new Map<string, Promise<StickerImage | undefined>>()
+const failedDownloads = new Map<string, number>()
 
 function checksum(data: Buffer | string) {
   return createHash('md5').update(data).digest('hex')
 }
 
-export function stickerDigest(raw: unknown) {
-  if ((typeof raw !== 'string' && !Buffer.isBuffer(raw)) || raw.length > MAX_XML_BYTES) return ''
+function stickerDescriptor(raw: unknown): StickerDescriptor | undefined {
+  if ((typeof raw !== 'string' && !Buffer.isBuffer(raw)) || raw.length > MAX_XML_BYTES) return undefined
   try {
     const text = typeof raw === 'string' ? raw : (raw.subarray(0, 4).equals(ZSTD_HEADER)
       ? zstdDecompressSync(raw, { maxOutputLength: MAX_XML_BYTES }) : raw).toString('utf8')
     const offset = text.indexOf('<')
-    if (offset < 0) return ''
+    if (offset < 0) return undefined
     const xml = text.slice(offset).replace(/^(<msg>\s*)<\?xml\s+[^?]*\?>/, '$1')
-    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) return ''
+    if (/<!\s*(?:DOCTYPE|ENTITY)\b/i.test(xml)) return undefined
     const root = new DOMParser({ errorHandler: () => { throw new Error() } }).parseFromString(xml, 'application/xml').documentElement
     const emoji = root.tagName === 'emoji' ? root : root.getElementsByTagName('emoji')[0]
-    const digest = emoji?.getAttribute('md5')?.toLowerCase()
-    return digest && MD5.test(digest) ? digest : ''
+    if (!emoji) return undefined
+    const digest = emoji.getAttribute('md5')?.toLowerCase()
+    if (!digest || !MD5.test(digest)) return undefined
+    const key = emoji.getAttribute('aeskey') ?? ''
+    return {
+      digest, cdnUrl: emoji.getAttribute('cdnurl') ?? '', encryptedUrl: emoji.getAttribute('encrypturl') ?? '',
+      key: MD5.test(key) ? Buffer.from(key, 'hex') : undefined,
+    }
   } catch {
-    return ''
+    return undefined
   }
+}
+
+export function stickerDigest(raw: unknown) {
+  return stickerDescriptor(raw)?.digest ?? ''
 }
 
 function readBounded(path: string, limit: number) {
@@ -78,6 +97,32 @@ function localKey(store: string) {
   }
 }
 
+function stickerCacheDir(source: StickerSource, dataDir: string) {
+  return /^(?!\.{1,2}$)[\w.-]{1,150}$/.test(source.account) ? join(resolve(dataDir), source.account) : ''
+}
+
+function cacheStickerFile(store: string, directory: string, name: string, body: Buffer | string) {
+  if (!store) return
+  let temporary: string | undefined
+  try {
+    mkdirSync(dirname(store), { recursive: true })
+    for (const path of new Set([store, directory])) {
+      if (!statSync(path, { throwIfNoEntry: false })) mkdirSync(path, { mode: 0o700 })
+      if (!lstatSync(path).isDirectory() || realpathSync(path) !== path) return
+    }
+    temporary = join(directory, randomUUID() + '.tmp')
+    writeFileSync(temporary, body, { flag: 'wx', mode: 0o600 })
+    renameSync(temporary, join(directory, name))
+    temporary = undefined
+  } catch {
+    // A failed optional cache write must not hide a readable image.
+  } finally {
+    if (temporary) {
+      try { rmSync(temporary, { force: true }) } catch { /* best effort */ }
+    }
+  }
+}
+
 function decode(body: Buffer, digest: string, rendition: Rendition): StickerImage | undefined {
   const bmp = body.length >= 26 && body.toString('ascii', 0, 2) === 'BM'
     && body.readUInt32LE(2) === body.length
@@ -98,8 +143,7 @@ function decrypt(body: Buffer, key?: Buffer) {
 export function readCachedSticker(source: StickerSource, dataDir: string, input: string): StickerImage | undefined {
   if (!MD5.test(input)) return undefined
   const digest = input.toLowerCase()
-  const account = /^(?!\.{1,2}$)[\w.-]{1,150}$/.test(source.account) ? source.account : ''
-  const store = account ? join(dataDir, account) : ''
+  const store = stickerCacheDir(source, dataDir)
   const cached = store && readBounded(join(store, 'emoticons', digest + '.bin'), MAX_STICKER_BYTES)
   const fromCache = cached && decode(cached, digest, 'original')
   if (fromCache) return fromCache
@@ -107,6 +151,12 @@ export function readCachedSticker(source: StickerSource, dataDir: string, input:
   const root = basename(source.root).toLowerCase() === 'db_storage' ? dirname(source.root) : source.root
   let key: Buffer | undefined
   let checked = false
+  let thumbnail: StickerImage | undefined
+  const encrypted: Array<{ body: Buffer; rendition: Rendition }> = []
+  const original = (image: StickerImage) => {
+    cacheStickerFile(store, join(store, 'emoticons'), digest + '.bin', image.body)
+    return image
+  }
   const extensions = ['', '.gif', '.png', '.webp', '.jpg', '.jpeg', '.dat']
   for (const [folder, rendition] of [['Persist', 'original'], ['Thumb', 'thumbnail']] as const) {
     for (const base of [join(root, 'business', 'emoticon'), join(root, 'emoticon')]) {
@@ -115,21 +165,50 @@ export function readCachedSticker(source: StickerSource, dataDir: string, input:
           const body = readBounded(join(base, folder, digest + suffix + extension), MAX_STICKER_BYTES)
           if (!body) continue
           const decoded = decode(body, digest, rendition)
-          if (decoded) return decoded
+          if (decoded) {
+            if (rendition === 'original') return original(decoded)
+            thumbnail ??= decoded
+            continue
+          }
+          if (body.length % 16 || cdnRasterMime(body)) continue
           if (!checked) {
             key = store ? localKey(store) : undefined
             checked = true
           }
           const plaintext = decrypt(body, key)
           const decrypted = plaintext && decode(plaintext, digest, rendition)
-          if (decrypted) return decrypted
+          if (decrypted) {
+            if (rendition === 'original') return original(decrypted)
+            thumbnail ??= decrypted
+          } else {
+            encrypted.push({ body, rendition })
+          }
         }
       }
     }
   }
+  if (!encrypted.length) return thumbnail
+  const codes = candidateImageCodes()
+  if (!codes.length) return thumbnail
+  let owner = source.account
+  try { owner = source.ownerUsername?.() || owner } catch { /* use the account ID */ }
+  for (const code of codes) {
+    const candidate = createHash('md5').update(code + owner + 'EMOTICON', 'utf8').digest()
+    for (const file of encrypted) {
+      const plaintext = decrypt(file.body, candidate)
+      const image = plaintext && decode(plaintext, digest, file.rendition)
+      if (!image) continue
+      if (file.rendition === 'original') {
+        cacheStickerFile(store, store, 'emoticon-keys.json', JSON.stringify({ emoticon_aes_key: candidate.toString('hex') }))
+        return original(image)
+      }
+      thumbnail ??= image
+    }
+  }
+  return thumbnail
 }
 
-export function readMessageSticker(source: SqlcipherReader, dataDir: string, session: string, message: string) {
+function messageStickerDescriptor(source: SqlcipherReader, session: string, message: string) {
   const match = /^(message_\d{1,10}):(\d{1,19})$/.exec(message)
   if (!match || BigInt(match[2]) > (1n << 63n) - 1n) return undefined
   const table = 'Msg_' + checksum(session)
@@ -142,7 +221,79 @@ export function readMessageSticker(source: SqlcipherReader, dataDir: string, ses
       .get(BigInt(match[2]))
   })
   if (!row) return undefined
-  return readCachedSticker(source, dataDir, stickerDigest(row.message_content) || stickerDigest(row.compress_content))
+  const plain = stickerDescriptor(row.message_content)
+  const compressed = stickerDescriptor(row.compress_content)
+  if (!plain || compressed?.digest !== plain.digest) return plain ?? compressed
+  return {
+    ...plain, cdnUrl: plain.cdnUrl || compressed.cdnUrl,
+    encryptedUrl: plain.encryptedUrl || compressed.encryptedUrl, key: plain.key ?? compressed.key,
+  }
+}
+
+export function readMessageSticker(source: SqlcipherReader, dataDir: string, session: string, message: string) {
+  const descriptor = messageStickerDescriptor(source, session, message)
+  return descriptor && readCachedSticker(source, dataDir, descriptor.digest)
+}
+
+function stickerCdnUrl(input: string) {
+  if (input.length > 8192 || /[\\\s\x00-\x1f\x7f-\uffff]/.test(input)
+      || !/^https?:\/\/[a-z0-9.-]+(?::\d+)?(?:[/?]|$)/i.test(input)) return undefined
+  try {
+    const url = new URL(input)
+    if (url.username || url.password || url.port || url.hash) return undefined
+    if (['vweixinf.tc.qq.com', 'wxapp.tc.qq.com', 'qpic.cn'].includes(url.hostname)
+        || /^(?:[a-z0-9-]+\.)+qpic\.cn$/.test(url.hostname)) return url
+  } catch {
+    return undefined
+  }
+}
+
+async function downloadSticker(url: URL) {
+  // Preserve a recorded HTTP-only Tencent endpoint. Redirects are not followed.
+  const reply = await requestPublicCdn(url, AbortSignal.timeout(10_000))
+  return reply.status === 200 ? reply.data : undefined
+}
+
+export async function previewMessageSticker(source: SqlcipherReader, dataDir: string, session: string, message: string,
+  download = downloadSticker): Promise<StickerImage | undefined> {
+  const descriptor = messageStickerDescriptor(source, session, message)
+  if (!descriptor) return undefined
+  const { digest, key } = descriptor
+  const cached = readCachedSticker(source, dataDir, digest)
+  if (cached?.rendition === 'original') return cached
+  const urls = [...new Set([descriptor.cdnUrl, descriptor.encryptedUrl])].map(stickerCdnUrl)
+    .filter((url): url is URL => url !== undefined)
+  if (!urls.length) return cached
+
+  const store = stickerCacheDir(source, dataDir)
+  const identity = JSON.stringify([source.root, store, digest])
+  const existing = downloads.get(identity)
+  if (existing) return await existing ?? cached
+  if ((failedDownloads.get(identity) ?? -Infinity) + FAILURE_BACKOFF_MS > performance.now()) return cached
+
+  const fetchOriginal = async () => {
+    for (const url of urls) {
+      try {
+        const body = await download(url)
+        if (!body || !body.length || body.length > MAX_STICKER_BYTES) continue
+        const direct = decode(body, digest, 'original')
+        const plaintext = direct ? undefined : decrypt(body, key)
+        const original = direct ?? (plaintext && decode(plaintext, digest, 'original'))
+        if (!original) continue
+        cacheStickerFile(store, join(store, 'emoticons'), digest + '.bin', original.body)
+        failedDownloads.delete(identity)
+        return original
+      } catch {
+        // Network errors can contain token-bearing URLs. Return the local fallback.
+      }
+    }
+    failedDownloads.set(identity, performance.now())
+    if (failedDownloads.size > 512) failedDownloads.delete(failedDownloads.keys().next().value!)
+    return undefined
+  }
+  const operation = fetchOriginal().finally(() => downloads.delete(identity))
+  downloads.set(identity, operation)
+  return await operation ?? cached
 }
 
 @Controller('api/reader/recent')
@@ -153,12 +304,13 @@ export class StickerImageController {
   ) {}
 
   @Get('emoji')
-  emoji(@Query() query: Record<string, unknown>, @Res() response: Response) {
+  async emoji(@Query() query: Record<string, unknown>, @Res() response: Response) {
     const account = boundedText(query.account_ref, '账号引用', 24)
     const session = boundedText(query.session_id, '会话 ID', 256)
     const message = boundedText(query.message_id, '消息 ID', 64)
     const source = this.state.selected(account)
-    const image = readMessageSticker(source, this.settings.dataDir, session, message)
+    const image = await previewMessageSticker(source, this.settings.dataDir, session, message)
+    this.state.selected(account)
     if (!image) throw new ReaderError(404, '本机没有可读取的表情缓存')
     response.set({
       'Content-Type': image.mime, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',

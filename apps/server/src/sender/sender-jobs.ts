@@ -1,9 +1,9 @@
 import {
-  Body, Controller, Get, HttpCode, Inject, Injectable, Optional, Param, Post, Put, Query, Req, Res,
+  Body, Controller, Get, Header, HttpCode, Inject, Injectable, Optional, Param, Post, Put, Query, Req, Res,
   type BeforeApplicationShutdown,
 } from '@nestjs/common'
-import { randomUUID } from 'node:crypto'
-import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, extname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { Request, Response } from 'express'
@@ -12,15 +12,24 @@ import { DeviceBridge } from './device-bridge.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
+import { trialTemplate } from '../reports/report-trial-template.js'
 import { ReaderError, record } from '../shared/input.js'
-import { MAX_SENDER_ASSET, senderJob, senderUuid, type SenderJob, type SenderResult, type SenderTarget } from './sender-job-types.js'
+import { MAX_SENDER_ASSET, senderJob, senderUuid, type SenderJob, type SenderResult, type SenderTarget, type SenderTextSend } from './sender-job-types.js'
+import { senderTextPreview } from './sender-text.js'
 
 const IMAGE_FORMATS = new Set(['.png', '.jpg', '.jpeg'])
 const FILE_FORMATS = new Set(['.txt', '.pdf', '.html'])
 const AUTH_UPLOADS = new Set([...IMAGE_FORMATS, '.txt', '.pdf'])
 const HISTORY_LIMIT = 100
+const AI_SOURCES = new Set(['ai_chat', 'chat_summary', 'member_review', 'chat_trial'])
+const PNG = Buffer.from('89504e470d0a1a0a', 'hex')
+const trialScript = /<script>([\s\S]*?)<\/script>/.exec(trialTemplate)?.[1] ?? ''
+const trialPolicy = "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; img-src data:; script-src 'sha256-"
+  + createHash('sha256').update(trialScript).digest('base64') + "'"
 type SendState = { payload: string; result: string; source?: string }
 type ActiveSend = { id: string; traceId: string | undefined; startedAt: number; queuedAt: number }
+type TrialResume = (id: string) => Promise<{ request_id: string }> | { request_id: string }
+type SenderReport = 'pdf' | 'trial-html'
 
 const DEVICE_STEPS = new Map([
   ['手机已息屏，正在唤醒', '唤醒手机'],
@@ -42,6 +51,7 @@ export class SenderJobsService implements BeforeApplicationShutdown {
   #active: ActiveSend | null = null
   #scheduled = false
   #stopped = false
+  #resumeTrial?: TrialResume
 
   constructor(
     @Inject(serverSettings) private readonly settings: ServerSettings,
@@ -69,8 +79,11 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       WHERE NOT EXISTS(SELECT 1 FROM sender_history) ORDER BY rowid`)
     for (const row of db.prepare(`SELECT result,trace_id FROM jobs WHERE json_extract(result,'$.status') IN ('queued','running')`).all()) {
       const outcome = JSON.parse(String(row.result)) as SenderResult
-      outcome.status = outcome.status === 'running' ? 'uncertain' : 'failed'
-      this.step(outcome, '服务已重启，任务中断。请先在手机核对发送结果')
+      outcome.status = outcome.status === 'running' && !outcome.trial_generation ? 'uncertain' : 'failed'
+      if (outcome.trial_generation) outcome.trial_resumable = true
+      this.step(outcome, outcome.trial_generation
+        ? '服务已重启，审判任务可从已保存的步骤继续'
+        : '服务已重启，任务中断。请先在手机核对发送结果')
       const traceId = typeof row.trace_id === 'string' ? row.trace_id : undefined
       this.logs?.withBusinessTrace(() => this.logJob('重启后恢复任务状态', outcome.status, { jobId: outcome.request_id }), { traceId, fresh: true })
     }
@@ -82,6 +95,10 @@ export class SenderJobsService implements BeforeApplicationShutdown {
   }
 
   upload(id: string, name: unknown, data: unknown) {
+    return this.writeAsset(id, name, data, AUTH_UPLOADS)
+  }
+
+  private writeAsset(id: string, name: unknown, data: unknown, formats: ReadonlySet<string>) {
     id = senderUuid(id)
     if (typeof name !== 'string') throw new ReaderError(422, '附件文件名无效')
     const filename = basename(name.replaceAll('\\', '/'))
@@ -89,7 +106,7 @@ export class SenderJobsService implements BeforeApplicationShutdown {
     if (!filename || Buffer.byteLength(filename) > 200 || /[\u0000-\u001f\u007f]/.test(filename)) {
       throw new ReaderError(422, '附件文件名无效')
     }
-    if (!AUTH_UPLOADS.has(suffix)) throw new ReaderError(422, '附件仅支持 PNG、JPEG、TXT、PDF')
+    if (!formats.has(suffix)) throw new ReaderError(422, '附件类型不受支持')
     if (!Buffer.isBuffer(data) || !data.length) throw new ReaderError(422, '附件不能为空')
     if (data.length > MAX_SENDER_ASSET) throw new ReaderError(413, '附件不能超过 20 MB')
     const folder = this.assetsFolder(id)
@@ -115,13 +132,25 @@ export class SenderJobsService implements BeforeApplicationShutdown {
 
   stageGeneratedPdf(id: string, name: string, data: Buffer) {
     if (!data.subarray(0, 5).equals(Buffer.from('%PDF-'))) throw new ReaderError(502, '梳理结果不是有效的 PDF')
+    return this.stageReport(id, name, data, '.pdf')
+  }
+
+  stageGeneratedTrialHtml(id: string, name: string, data: Buffer) {
+    if (!/<(?:!doctype\s+html|html\b)/i.test(data.subarray(0, 4096).toString('utf8'))) {
+      throw new ReaderError(502, '审判结果不是有效的 HTML')
+    }
+    return this.stageReport(id, name, data, '.html')
+  }
+
+  private stageReport(id: string, name: string, data: Buffer, extension: string) {
     try {
-      return this.upload(id, name, data)
+      return this.writeAsset(id, name, data, new Set([extension]))
     } catch (error) {
       if (!(error instanceof ReaderError && error.status === 409)) throw error
       const existing = this.asset(id, 'file')
-      if (extname(existing.path) !== '.pdf' || existing.filename !== name
-        || !readFileSync(existing.path).subarray(0, 5).equals(Buffer.from('%PDF-'))) throw error
+      if (extname(existing.path) !== extension || existing.filename !== name) throw error
+      const saved = readFileSync(existing.path)
+      if (extension === '.pdf' ? !saved.subarray(0, 5).equals(Buffer.from('%PDF-')) : !saved.equals(data)) throw error
       return { asset_id: id }
     }
   }
@@ -135,7 +164,10 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       if (files.length !== 1 || !(kind === 'image' ? IMAGE_FORMATS : FILE_FORMATS).has(extname(files[0]!))) throw new Error()
       const path = join(folder, files[0]!)
       if (realpathSync(path) !== path) throw new Error()
+      const info = statSync(path)
+      if (!info.isFile() || info.size > MAX_SENDER_ASSET) throw new Error()
       const metadata = join(folder, 'filename.json')
+      if (realpathSync(metadata) !== metadata || statSync(metadata).size > 4096) throw new Error()
       const filename: unknown = JSON.parse(readFileSync(metadata, 'utf8'))
       if (typeof filename !== 'string' || basename(filename.replaceAll('\\', '/')) !== filename
           || Buffer.byteLength(filename) > 200 || /[\u0000-\u001f\u007f]/.test(filename)) throw new Error()
@@ -153,11 +185,108 @@ export class SenderJobsService implements BeforeApplicationShutdown {
   }
 
   job(id: string) {
-    return JSON.parse(this.stored(id).result) as SenderResult
+    const stored = this.stored(id)
+    const result = JSON.parse(stored.result) as SenderResult
+    const kind = stored.source === 'chat_summary' ? 'pdf' : stored.source === 'chat_trial' ? 'trial-html' : undefined
+    return { ...result, reports: kind && this.reportAsset(id, kind) ? [kind] : [] }
   }
 
-  private step(result: SenderResult, message: string) {
+  private reportAsset(id: string, kind: SenderReport) {
+    try {
+      const found = this.asset(id, 'file')
+      return extname(found.path) === (kind === 'pdf' ? '.pdf' : '.html') ? found : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  report(id: string, kind: SenderReport) {
+    const source = kind === 'pdf' ? 'chat_summary' : 'chat_trial'
+    const asset = this.stored(id).source === source ? this.reportAsset(id, kind) : undefined
+    if (!asset) throw new ReaderError(404, kind === 'pdf' ? '梳理 PDF 尚未生成或已不可用' : '审判报告尚未生成')
+    return { data: readFileSync(asset.path), name: asset.filename }
+  }
+
+  async modelHistory(id: string) {
+    id = senderUuid(id)
+    const source = this.stored(id).source
+    if (!source || !AI_SOURCES.has(source)) throw new ReaderError(404, 'AI 任务不存在')
+    if (!this.logs) return []
+    const events = (await this.logs.events({ reference: id, event: 'model.complete' })).filter(event => event.job_id === id
+      && 'operation' in event && event.operation === 'model.complete' && 'phase' in event)
+    return Promise.all(events.reverse().map(async event => {
+      const phase = 'phase' in event ? event.phase : undefined
+      const result = {
+        msg: phase === 'request' ? '模型请求' : phase === 'result' ? '模型响应' : '模型调用失败',
+        timestamp: event.timestamp, provider: event.provider ?? undefined, model: event.model ?? undefined,
+        status: event.http_status ?? undefined, elapsed_seconds: event.duration_ms === null ? undefined : event.duration_ms / 1000,
+      }
+      try {
+        const { text } = await this.logs!.payload(event, 0, 262_144)
+        return { ...result, [phase === 'request' ? 'request_body' : 'response_body']: text }
+      } catch {
+        return result
+      }
+    }))
+  }
+
+  private screenPath(id: string, step: number) {
+    return join(this.#dir, 'screens', senderUuid(id), step + '.png')
+  }
+
+  private recordScreen(result: SenderResult, index: number, image: Buffer) {
+    if (image.length > MAX_SENDER_ASSET || !image.subarray(0, PNG.length).equals(PNG)) return
+    if (!this.db().prepare('SELECT 1 FROM (SELECT job_id FROM sender_history ORDER BY rowid DESC LIMIT ?) WHERE job_id=?')
+      .get(HISTORY_LIMIT, result.request_id)) return
+    const path = this.screenPath(result.request_id, index)
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      if (realpathSync(dirname(path)) !== dirname(path)) return
+      writeFileSync(path, image, { flag: 'wx' })
+      result.screens ??= []
+      result.screens.push(index)
+    } catch {
+      // Screenshots are diagnostic only and must not change delivery status.
+    }
+  }
+
+  historyScreen(id: string, index: number) {
+    const missing = () => new ReaderError(404, '截图不存在')
+    if (!Number.isSafeInteger(index) || index < 0) throw missing()
+    const result = JSON.parse(this.stored(id).result) as SenderResult
+    if (!result.screens?.includes(index)) throw missing()
+    const path = this.screenPath(id, index)
+    try {
+      if (realpathSync(path) !== path || statSync(path).size > MAX_SENDER_ASSET) throw new Error()
+      return readFileSync(path)
+    } catch {
+      throw missing()
+    }
+  }
+
+  private pruneScreens() {
+    const cutoff = this.db().prepare('SELECT job_id FROM sender_history ORDER BY rowid DESC LIMIT 1 OFFSET ?')
+      .get(HISTORY_LIMIT)
+    if (!cutoff || typeof cutoff.job_id !== 'string') return
+    try {
+      const path = dirname(this.screenPath(cutoff.job_id, 0))
+      if (realpathSync(path) !== path) return
+      for (const name of readdirSync(path)) {
+        if (/^\d+\.png$/.test(name)) rmSync(join(path, name), { force: true })
+      }
+      rmdirSync(path)
+    } catch {
+      // A missing or moved screenshot directory does not affect job history.
+    }
+  }
+
+  private step(result: SenderResult, message: string, capture?: { image?: Buffer; textSend?: SenderTextSend }) {
     result.step_times_ms ??= Array.from(result.steps, () => null)
+    if (capture?.image) this.recordScreen(result, result.steps.length, capture.image)
+    if (capture?.textSend) {
+      result.text_sends ??= []
+      result.text_sends.push(capture.textSend)
+    }
     result.steps.push(message)
     result.step_times_ms.push(Date.now())
     this.#db?.prepare('UPDATE jobs SET result=? WHERE id=?').run(JSON.stringify(result), result.request_id)
@@ -176,6 +305,60 @@ export class SenderJobsService implements BeforeApplicationShutdown {
 
   queue(raw: unknown, source = 'manual') {
     return this.submit(raw, source)
+  }
+
+  setTrialResume(resume: TrialResume) { this.#resumeTrial = resume }
+
+  beginTrialHistory(raw: unknown) {
+    const job = senderJob(raw)
+    if (this.#stopped) throw new ReaderError(503, '服务正在退出')
+    const db = this.db()
+    const stored = db.prepare('SELECT h.source,j.result FROM jobs j LEFT JOIN sender_history h ON h.job_id=j.id WHERE j.id=?')
+      .get(job.request_id)
+    if (stored) {
+      if (stored.source !== 'chat_trial') throw new ReaderError(409, '任务 ID 已用于其他发送请求')
+      return JSON.parse(String(stored.result)) as SenderResult
+    }
+    return this.enqueue(job, 'chat_trial', performance.now(), undefined, true)
+  }
+
+  updateTrialHistory(id: string, status: 'running' | 'completed' | 'failed', step: string) {
+    if (this.#stopped) throw new ReaderError(503, '服务正在退出')
+    const row = this.stored(id)
+    const result = JSON.parse(row.result) as SenderResult
+    if (row.source !== 'chat_trial' || !result.trial_generation) throw new ReaderError(409, '审判任务不可更新')
+    result.status = status
+    result.trial_resumable = status === 'failed'
+    this.step(result, step)
+    return result
+  }
+
+  queueTrialDelivery(raw: unknown) {
+    const job = senderJob(raw)
+    if (this.#stopped) throw new ReaderError(503, '服务正在退出')
+    const db = this.db()
+    const stored = db.prepare('SELECT h.source,j.payload,j.result FROM jobs j LEFT JOIN sender_history h ON h.job_id=j.id WHERE j.id=?')
+      .get(job.request_id)
+    if (!stored) return this.queue(job, 'chat_trial_delivery')
+    if (stored.source !== 'chat_trial_delivery' || JSON.stringify(senderJob(JSON.parse(String(stored.payload)))) !== JSON.stringify(job)) {
+      throw new ReaderError(409, '任务 ID 已用于另一份发送请求')
+    }
+    const result = JSON.parse(String(stored.result)) as SenderResult
+    if (result.status !== 'failed' || result.items.includes('sent') || result.text_sends?.length) return result
+    for (const item of job.messages) if (item.type !== 'text') this.asset(item.asset_id, item.type)
+    result.status = 'queued'
+    result.items.fill('pending')
+    this.step(result, '审判发送任务已重新排队')
+    this.schedule()
+    return result
+  }
+
+  completedTextSends(group: string, start: number, end: number): [string, number, number][] {
+    const rows = this.db().prepare("SELECT result FROM jobs WHERE json_extract(payload,'$.target.id')=? AND json_type(result,'$.text_sends')='array'")
+      .all(group)
+    return rows.flatMap(row => ((JSON.parse(String(row.result)) as SenderResult).text_sends ?? [])
+      .filter(([, earliest, latest]) => latest >= start && earliest <= end)
+      .map(([, earliest, latest, sent]): [string, number, number] => [sent, earliest - 999, latest + 1000]))
   }
 
   recordGenerationFailure(raw: unknown, source: string, reason: string) {
@@ -198,7 +381,7 @@ export class SenderJobsService implements BeforeApplicationShutdown {
     return this.logs ? this.logs.withBusinessTrace(submit) : submit()
   }
 
-  private enqueue(job: SenderJob, source: string, startedAt: number, generationFailure?: string) {
+  private enqueue(job: SenderJob, source: string, startedAt: number, generationFailure?: string, trialGeneration = false) {
     const db = this.db()
     const prior = db.prepare('SELECT payload,result FROM jobs WHERE id=?').get(job.request_id)
     if (prior) {
@@ -212,7 +395,11 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       request_id: job.request_id, status: 'queued', steps: [], step_times_ms: [], items: job.messages.map(() => 'pending'),
       ...(job.trigger_text ? { trigger_text: job.trigger_text } : {}),
     }
-    if (generationFailure) {
+    if (trialGeneration) {
+      result.status = 'running'
+      result.trial_generation = true
+      result.trial_resumable = false
+    } else if (generationFailure) {
       result.status = 'failed'
       result.steps = [generationFailure]
       result.step_times_ms = [Date.now()]
@@ -230,8 +417,10 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       db.exec('ROLLBACK')
       throw error
     }
-    this.logJob(generationFailure ? '生成回复失败' : '任务已入队', result.status, { jobId: job.request_id, startedAt })
-    if (!generationFailure) this.schedule()
+    this.logJob(trialGeneration ? '开始生成审判报告' : generationFailure ? '生成回复失败' : '任务已入队',
+      result.status, { jobId: job.request_id, startedAt })
+    this.pruneScreens()
+    if (!generationFailure && !trialGeneration) this.schedule()
     return result
   }
 
@@ -252,6 +441,16 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       try {
         jobId = senderUuid(id)
         const result = this.retryJob(jobId)
+        if (result instanceof Promise) {
+          const trialId = jobId
+          return result.then(value => {
+            this.logJob('已提交审判续跑', 'running', { jobId: trialId, startedAt: start })
+            return value
+          }, error => {
+            this.logJob('续跑审判失败', 'failed', { jobId: trialId, startedAt: start, error })
+            throw error
+          })
+        }
         this.logJob('已提交重试任务', 'queued', { jobId, startedAt: start })
         return result
       } catch (error) {
@@ -269,8 +468,14 @@ export class SenderJobsService implements BeforeApplicationShutdown {
     if (previous.status === 'uncertain' || (previous.status === 'failed' && previous.items.includes('sent'))) {
       throw new ReaderError(409, '部分消息已发出或结果待核对，请在手机上确认后，重新提交需要发送的内容')
     }
+    if (row.source === 'chat_trial') {
+      if (previous.status !== 'failed' || !previous.trial_resumable || !this.#resumeTrial) {
+        throw new ReaderError(409, '此审判任务没有可复用的续跑上下文')
+      }
+      return this.#resumeTrial(id)
+    }
+    if (row.source === 'chat_trial_delivery') throw new ReaderError(409, '请在对应的审判任务中续跑')
     if (previous.generation_failed) throw new ReaderError(409, '回复生成失败，请在群内重新发送指令')
-    if (row.source === 'chat_trial') throw new ReaderError(409, '此审判任务没有可复用的续跑上下文')
     const result = this.queue({ ...senderJob(JSON.parse(row.payload)), request_id: randomUUID() }, row.source)
     return { request_id: result.request_id }
   }
@@ -326,13 +531,15 @@ export class SenderJobsService implements BeforeApplicationShutdown {
       const messages = job.messages.map(item => item.type === 'text' ? item : this.asset(item.asset_id, item.type))
       this.logJob('通过收件人与附件检查', 'running', { jobId, startedAt, queuedAt })
       let previousStep = performance.now()
-      const done = await this.android.send({ target, mode: job.mode, messages }, step => {
-        if (this.#stopped) return
-        this.step(result, step)
-        const stage = DEVICE_STEPS.get(step) ?? (step.startsWith('@成员搜索：') ? '搜索待提及成员' : '收到手机步骤进度')
-        this.logJob(stage, 'running', { jobId, startedAt: previousStep, queuedAt })
-        previousStep = performance.now()
-      })
+      const done = await this.android.send({ target, mode: job.mode, messages, serial: job.serial,
+        captureScreens: true, maxChars: this.sendConfig().maxChars },
+        (step, capture) => {
+          if (this.#stopped) return
+          this.step(result, step, capture)
+          const stage = DEVICE_STEPS.get(step) ?? (step.startsWith('@成员搜索：') ? '搜索待提及成员' : '收到手机步骤进度')
+          this.logJob(stage, 'running', { jobId, startedAt: previousStep, queuedAt })
+          previousStep = performance.now()
+        })
       if (this.#stopped) return
       for (let index = 0; index < Math.min(done.sent, result.items.length); index++) result.items[index] = 'sent'
       result.status = done.ok ? 'completed' : done.uncertain ? 'uncertain' : 'failed'
@@ -362,29 +569,47 @@ export class SenderJobsService implements BeforeApplicationShutdown {
     } catch {
       ready = false
     }
-    return {
-      adb: { status: ready ? 'ready' : 'failed', detail: ready ? '' : '请连接并授权一台手机' },
-      sender: { status: ready ? 'ready' : 'unknown', detail: 'Android Bridge' },
-      screen: { status: 'unknown', detail: '' }, talkback: { status: 'unknown', detail: '' },
-      bridge: { status: 'unknown', detail: '' }, wechat: { status: 'unknown', detail: '' },
-    }
+    const unknown = { status: 'unknown', detail: '' }
+    const fallback = { sender: unknown, screen: unknown, talkback: unknown, bridge: unknown, wechat: unknown }
+    const device = ready ? await this.android.health().catch(error => ({
+      ...fallback,
+      sender: { status: 'unknown', detail: error instanceof ReaderError ? error.message : '无法读取手机状态' },
+    })) : fallback
+    return { adb: { status: ready ? 'ready' : 'failed', detail: ready ? '' : '请连接并授权一台手机' }, ...device }
   }
 
   screen() { return this.android.screen() }
+  prepareDevice() { return this.android.prepare() }
 
-  draft(raw: unknown) {
-    if (!record(raw) || typeof raw.text !== 'string' || !raw.text.trim()) throw new ReaderError(422, '消息正文无效')
+  private sendConfig() {
     let local: unknown
     try {
       local = JSON.parse(readFileSync(join(this.settings.dataDir, 'config.json'), 'utf8'))
     } catch {
       local = {}
     }
-    const target = typeof raw.target === 'string' && raw.target.trim() ? raw.target.trim()
-      : record(local) && typeof local.default_target === 'string' ? local.default_target : ''
-    if (!target) throw new ReaderError(422, '请指定收件人')
-    return template(target, target, raw.text, raw.dry_run === true ? 'dry_run' : 'send',
+    const configured = record(local) ? local : {}
+    const target = typeof configured.default_target === 'string' ? configured.default_target.trim() : ''
+    const maxChars = typeof configured.max_chars === 'number' && Number.isSafeInteger(configured.max_chars) && configured.max_chars > 0
+      ? configured.max_chars : 1800
+    const serial = typeof configured.serial === 'string' ? configured.serial.trim() : ''
+    return { target: target || '文件传输助手', maxChars, serial }
+  }
+
+  preview(raw: unknown, config = this.sendConfig()) {
+    if (!record(raw) || typeof raw.text !== 'string' || raw.text.length > 256 * 1024) throw new ReaderError(422, '消息正文无效')
+    const target = typeof raw.target === 'string' && raw.target.trim() ? raw.target.trim() : config.target
+    return { target, text: raw.text, dry_run: raw.dry_run === true, ...senderTextPreview(raw.text, config.maxChars) }
+  }
+
+  draft(raw: unknown) {
+    const config = this.sendConfig()
+    const { target, text, dry_run } = this.preview(raw, config)
+    if (!text.trim()) throw new ReaderError(422, '消息正文无效')
+    const job = template(target, target, text, dry_run ? 'dry_run' : 'send',
       target === '文件传输助手' ? 'file_helper' : 'contact')
+    const serial = record(raw) && typeof raw.serial === 'string' ? raw.serial.trim() : config.serial
+    return serial ? { ...job, serial } : job
   }
 
   beforeApplicationShutdown() {
@@ -407,6 +632,17 @@ export class SenderJobsController {
 
   @Get('sender/health')
   health() { return this.sender.health() }
+
+  @Post('sender/prepare-device')
+  @HttpCode(200)
+  prepareDevice(@Body() body: unknown, @Req() request: Request) {
+    const origin = request.get('Origin')
+    if (origin && origin !== request.protocol + '://' + request.get('Host')) throw new ReaderError(403, '请在当前工作台准备手机')
+    if (!request.is('application/json') || !record(body) || body.confirm !== true) {
+      throw new ReaderError(422, '请先确认准备手机')
+    }
+    return this.sender.prepareDevice()
+  }
 
   @Get('sender/screen')
   async screen(@Res() res: Response) {
@@ -431,16 +667,42 @@ export class SenderJobsController {
     return this.sender.history(Number(offset ?? 0), Number(limit ?? 50))
   }
 
+  @Get('sender/history/:id/pdf')
+  pdf(@Param('id') id: string, @Res() res: Response) {
+    const { data, name } = this.sender.report(id, 'pdf')
+    res.set({
+      'Content-Type': 'application/pdf', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Disposition': "inline; filename*=UTF-8''" + encodeURIComponent(name).replace(/[!'()*]/g, char =>
+        '%' + char.charCodeAt(0).toString(16).toUpperCase()),
+    }).send(data)
+  }
+
+  @Get('sender/history/:id/trial-html')
+  trialHtml(@Param('id') id: string, @Res() res: Response) {
+    const { data } = this.sender.report(id, 'trial-html')
+    res.set({
+      'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': trialPolicy,
+    }).send(data)
+  }
+
+  @Get('sender/history/:id/ai')
+  @Header('Cache-Control', 'no-store')
+  modelHistory(@Param('id') id: string) { return this.sender.modelHistory(id) }
+
+  @Get('sender/history/:id/screens/:step')
+  historyScreen(@Param('id') id: string, @Param('step') step: string, @Res() res: Response) {
+    const image = this.sender.historyScreen(id, /^\d+$/.test(step) ? Number(step) : -1)
+    res.set({ 'Content-Type': 'image/png', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }).send(image)
+  }
+
   @Post('sender/history/:id/retry')
   @HttpCode(202)
   retry(@Param('id') id: string) { return this.sender.retry(id) }
 
   @Post('send/preview')
   @HttpCode(200)
-  preview(@Body() body: unknown) {
-    const job = this.sender.draft(body)
-    return { target: job.target.name, dry_run: job.mode === 'dry_run', text: job.messages[0]!.type === 'text' ? job.messages[0]!.text : '' }
-  }
+  preview(@Body() body: unknown) { return this.sender.preview(body) }
 
   @Post(['send', 'sender/send'])
   @HttpCode(202)

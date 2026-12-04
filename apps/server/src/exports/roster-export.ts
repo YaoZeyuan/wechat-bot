@@ -25,11 +25,11 @@ function str(value: unknown) {
   return ['string', 'number', 'bigint'].includes(typeof value) ? String(value).trim() : ''
 }
 
-function values(data: unknown): Map<number, Uint8Array | number> {
-  if (!(data instanceof Uint8Array)) return new Map()
+function entries(data: unknown) {
+  if (!(data instanceof Uint8Array)) return []
   const bytes = data
   let offset = 0
-  const fields = new Map<number, Uint8Array | number>()
+  const fields: Array<[number, Uint8Array | number]> = []
   function readInteger() {
     let value = 0
     for (let shift = 0; shift <= 49 && offset < bytes.byteLength; shift += 7) {
@@ -45,11 +45,11 @@ function values(data: unknown): Map<number, Uint8Array | number> {
       const id = Math.floor(tag / 8)
       const wire = tag & 7
       if (wire === 0) {
-        fields.set(id, readInteger())
+        fields.push([id, readInteger()])
       } else {
         const length = wire === 2 ? readInteger() : wire === 1 ? 8 : wire === 5 ? 4 : -1
         if (length < 0 || offset + length > data.byteLength) return fields
-        if (wire === 2) fields.set(id, data.subarray(offset, offset + length))
+        if (wire === 2) fields.push([id, data.subarray(offset, offset + length)])
         offset += length
       }
     }
@@ -57,6 +57,22 @@ function values(data: unknown): Map<number, Uint8Array | number> {
     return fields
   }
   return fields
+}
+
+function values(data: unknown) {
+  return new Map(entries(data))
+}
+
+function contactPhones(data: unknown) {
+  const result = new Set<string>()
+  for (const [tag, entry] of entries(data)) {
+    if (tag !== 2) continue
+    for (const [field, value] of entries(entry)) {
+      const phone = field === 1 ? fieldText(value) : ''
+      if (/^\+?(?:[(). -]*[0-9]){3,20}[(). -]*$/.test(phone)) result.add(phone)
+    }
+  }
+  return [...result].join('、')
 }
 
 function fieldText(value: Uint8Array | number | undefined) {
@@ -129,13 +145,12 @@ function profiles(reader: SqlcipherReader) {
       const labelsText = fieldText(details.get(30)).replace(/,+$/, '')
       const tags = /^\d+(?:,\d+)*$/.test(labelsText) ? labelsText.split(',').map(label => labels.get(label)).filter(Boolean) : []
       const region = [5, 6, 7].map(field => fieldText(details.get(field))).filter(Boolean)
-      const primaryPhone = fieldText(values(values(details.get(14)).get(2)).get(1))
       const image = str(row.small_head_url) || str(row.big_head_url)
       return {
         id, remark, original_name: original, name: remark || original || id, wechat_id: str(row.alias),
         labels: [...new Set(tags)].join('、'), favorite: typeof row.flag === 'number' ? ((row.flag & 64) ? '是' : '否') : '',
         gender: gender === 1 ? '男' : gender === 2 ? '女' : '', region: [...new Set(region)].join(' '),
-        phone: str(row.phone) || (/^\+?(?:[(). -]*[0-9]){3,20}[(). -]*$/.test(primaryPhone) ? primaryPhone : ''),
+        phone: str(row.phone) || contactPhones(details.get(14)),
         description: str(row.description), signature: fieldText(details.get(4)), common_group_count: common.size ? (common.get(row.id) ?? 0) : '',
         source: str(row.source), added_at: str(row.added_at) || dateCell(details.get(41)),
         avatar_url: /^https?:\/\//i.test(image) ? image : '',

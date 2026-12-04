@@ -101,6 +101,99 @@ test('marks a missing acknowledgment after a send request as uncertain and does 
   assert.deepEqual(actions.map(row => row.action), ['status','prepare','text'])
 })
 
+test('captures the exact phone step before acknowledging the bridge and retains normalized send windows', async t => {
+  const { sender, acknowledgements } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 4 }
+    if (request.action === 'text') return { progress: '表单已填写', response: { ok: true } }
+    return { ok: true }
+  })
+  const records = []
+  const done = await sender.send({
+    target, mode: 'send', captureScreens: true, messages: [{ type: 'text', text: '合成测试\u0000' }],
+  }, async (message, detail) => {
+    records.push([message, detail])
+    if (message === '表单已填写') assert.equal(acknowledgements.length, 0)
+  })
+  assert.equal(done.sent, 1)
+  assert.deepEqual(acknowledgements, ['ack'])
+  assert.deepEqual(records[0][1].image, png)
+  const [index, start, end, text] = records[1][1].textSend
+  assert.equal(index, 0)
+  assert.ok(start <= end)
+  assert.equal(text, '合成测试')
+})
+
+test('reads Android dependency status without waking the phone or enabling services', async t => {
+  const { sender, actions, commands } = await fixture(t, () => ({ ok: true, nodes: 4 }), async args => {
+    if (args[1] === "'pm' 'path' 'local.wechatsender'") return ok('package:/test.apk')
+    if (args[1] === "'dumpsys' 'accessibility'") return ok('Service[label=TalkBack, id=fixture]')
+  })
+  const health = await sender.health()
+  assert.deepEqual(Object.fromEntries(Object.entries(health).map(([name, state]) => [name, state.status])),
+    { sender: 'ready', screen: 'ready', talkback: 'ready', bridge: 'ready', wechat: 'ready' })
+  assert.deepEqual(actions.map(action => action.action), ['status'])
+  assert.equal(commands.some(([args]) => /'input'|'settings'|'am'/.test(args[1] || '')), false)
+})
+
+test('prepares an authorized phone only on explicit action and preserves its other accessibility services', async t => {
+  const otherService = 'local.wechatsender/.Bridge:local.fixture/.Accessibility'
+  const talkback = 'com.google.android.marvin.talkback/.TalkBackService'
+  let awake = false
+  let enabled = false
+  const { sender, actions, commands } = await fixture(t, () => ({ ok: true }), async args => {
+    switch (args[1]) {
+      case "'dumpsys' 'power'":
+        return ok(awake ? 'mWakefulness=Awake' : 'mWakefulness=Asleep')
+      case "'input' 'keyevent' 'KEYCODE_WAKEUP'":
+        awake = true
+        return ok()
+      case "'wm' 'dismiss-keyguard'":
+        assert.equal(awake, true)
+        return ok()
+      case "'dumpsys' 'accessibility'":
+        return ok(enabled ? 'Service[label=TalkBack, id=fixture]' : '')
+      case "'pm' 'path' 'com.google.android.marvin.talkback'":
+        return ok('package:/test-talkback.apk')
+      case "'settings' 'get' 'secure' 'enabled_accessibility_services'":
+        return ok(otherService)
+      case "'settings' 'put' 'secure' 'enabled_accessibility_services' '" + otherService + ':' + talkback + "'":
+        enabled = true
+        return ok()
+    }
+  })
+  assert.deepEqual(await sender.prepare(), { ready: true })
+  assert.deepEqual(await sender.prepare(), { ready: true })
+  assert.equal(commands.filter(([args]) => args[1]?.startsWith("'settings' 'put'")).length, 1)
+  assert.deepEqual(actions, [])
+})
+
+test('uses plain-text sharing after a safe prepare failure only', async t => {
+  const { sender, actions } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 4 }
+    if (request.action === 'prepare') return { ok: false, error: '会话定位失败' }
+    if (request.action === 'share_status') return { ok: true, ready: true }
+    return { ok: true }
+  }, async args => {
+    if (args[0] === 'shell' && args[1].startsWith("'am' 'start'")) return ok()
+  })
+  const result = await sender.send({
+    target, mode: 'dry_run', messages: [{ type: 'text', text: '备用分享文本' }],
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(actions.map(request => request.action), [
+    'status', 'prepare', 'restore_chat_home', 'status', 'share_status', 'share',
+  ])
+  assert.deepEqual(actions.at(-1), {
+    action: 'share', target: target.name, group: true, kind: 'text', text: '备用分享文本', dry_run: true,
+  })
+  actions.length = 0
+  const mentioned = await sender.send({
+    target, mode: 'dry_run', messages: [{ type: 'text', text: '需提及', mentions: [{ group_nickname: '示例', username: 'fixture' }] }],
+  })
+  assert.equal(mentioned.ok, false)
+  assert.deepEqual(actions.map(request => request.action), ['status', 'prepare', 'restore_chat_home'])
+})
+
 test('verifies the exact attachment bytes before asking the APK to share and cleans up', async t => {
   const temp = await realpath(tmpdir())
   const work = await mkdtemp(join(temp, 'wechat-bot-android-fixture-'))

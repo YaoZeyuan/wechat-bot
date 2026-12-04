@@ -20,6 +20,7 @@ import { AndroidSender } from './sender/android-sender.js'
 import { adbLocator, adbRunner, DeviceBridge, DeviceController, executeAdb, locateAdb } from './sender/device-bridge.js'
 import { SenderJobsController, SenderJobsService } from './sender/sender-jobs.js'
 import { serverSettings, type ServerSettings } from './shared/server-settings.js'
+import { ProjectDocsController } from './workspace/project-docs.js'
 
 @Module({})
 export class AppModule {
@@ -31,20 +32,22 @@ export class AppModule {
 
   onApplicationShutdown() { closeAllMessageConnections() }
 
-  static forSettings(settings: ServerSettings, logs: RuntimeLogService): DynamicModule {
+  static forSettings(settings: ServerSettings, logs: RuntimeLogService, verificationOnly = false): DynamicModule {
+    const reading = [ReaderController, ReaderAvatarController, MessageImageController, StickerImageController, TextEmojisController]
+    const providers = [{ provide: serverSettings, useValue: settings }, ReaderState]
     return {
       module: AppModule,
       imports: [RuntimeLogsModule.withService(logs)],
-      providers: [
-        { provide: serverSettings, useValue: settings }, ReaderState, ChatExportService,
+      providers: verificationOnly ? providers : [
+        ...providers, ChatExportService,
         DeviceBridge, { provide: adbRunner, useValue: executeAdb }, { provide: adbLocator, useValue: locateAdb },
         AndroidSender, SenderJobsService,
       ],
-      controllers: [
-        ReaderController, McpController, RosterExportController, MomentsController, MessageImageController,
+      controllers: verificationOnly ? reading : [
+        ...reading, McpController, RosterExportController, MomentsController,
         UserPluginsController, ChatExportController, AutomationConfigController, AutomationMonitoringController,
-        DeviceController, SenderJobsController, ReaderAvatarController, TextEmojisController, ReportPreviewsController,
-        LegacySendLogsController, StickerImageController,
+        DeviceController, SenderJobsController, ReportPreviewsController,
+        LegacySendLogsController, ProjectDocsController,
       ],
     }
   }

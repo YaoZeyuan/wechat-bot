@@ -4,6 +4,7 @@ import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename,
 import { createRequire } from 'node:module'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { verifyPackagedWxgfDecoder } from '../../apps/server/dist/messages/wxgf-image.js'
 
 const plugin = await realpath(fileURLToPath(new URL('./', import.meta.url)))
 const workspace = resolve(plugin, '../..')
@@ -94,6 +95,7 @@ try {
     }
   }
   await Promise.all([
+    verifyPackagedWxgfDecoder(server, payload),
     access(join(server, 'dist', 'main.js'), constants.R_OK),
     access(join(runtime, 'web', 'index.html'), constants.R_OK),
     access(join(server, 'assets', 'archive', 'virtual-list.js'), constants.R_OK),

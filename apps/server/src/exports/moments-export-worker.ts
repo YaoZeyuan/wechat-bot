@@ -1,5 +1,6 @@
 import { closeSync, copyFileSync, createReadStream, createWriteStream, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pipeline } from 'node:stream/promises'
@@ -9,6 +10,8 @@ import { archiveAssets } from '../paths.js'
 import { cacheRoots, cachedMomentRendition, forEachMomentExportBatch, type MomentMedia, type ParsedMoment } from '../moments/moments.js'
 import { describeCdnResource, MomentsCdnCache, processMomentImageQueue, type CachedCdnImage, type CdnDescriptor } from '../moments/moments-cdn.js'
 import { SqlcipherReader } from '../reader/sqlcipher-reader.js'
+import { localAvatar } from '../reader/reader-avatar.js'
+import { textEmojiAsset } from '../messages/text-emojis.js'
 
 export type MomentWorkerInput = {
   account: string; databasePath: string; manifestPath: string; dataDir: string
@@ -22,14 +25,15 @@ type ZipFile = {
   on(event: 'error', handler: (error: Error) => void): void
   end(): void
 }
-type ArchiveMedia = { kind: 'image' | 'video'; label?: string; src?: string; poster?: string; picture?: number }
+type ArchiveMedia = { kind: 'image' | 'video'; label?: string; src?: string; poster?: string; picture?: number; remote?: string }
 type ArchiveMoment = {
-  date: string; author: string; text: string; location: string; link?: ParsedMoment['link']
+  date: string; author: string; avatar?: string; text: string; location: string; link?: ParsedMoment['link']
   likes: string[]; media: ArchiveMedia[]
-  comments: Array<{ author: string; reply?: string; text: string; stamp: string; media: ArchiveMedia[] }>
+  comments: Array<{ author: string; avatar?: string; reply?: string; text: string; stamp: string; media: ArchiveMedia[] }>
   gaps?: ParsedMoment['interaction_gaps']
 }
 type ViewerAssets = { virtual: string; preview: string; css: string }
+type Chapter = { name: string; year: string; first: string; last: string; count: number }
 type Picture = {
   saved?: CachedCdnImage
   downloads: Array<{ descriptor: CdnDescriptor; thumbnail: boolean; identity: string }>
@@ -44,6 +48,10 @@ const CSS = `
   input,button{font:inherit;border:1px solid #a8c6b4;border-radius:5px;padding:4px 8px}button{color:#215d47;background:#f1f7f3;cursor:pointer}button:disabled{opacity:.5;cursor:default}
   article{padding:20px 0;border-bottom:1px solid #d8e1d9}article p{margin:8px 0;white-space:pre-wrap;overflow-wrap:anywhere}
   .author{color:#28604c;font-weight:650}.gallery{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .byline{display:flex;gap:8px;align-items:center}
+  .avatar{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:5px;background:#dce8de;color:#365d4d;font-size:12px;object-fit:cover}
+  .text-emoji{width:1.35em;height:1.35em;object-fit:contain;vertical-align:-.28em}
+  .topic{color:#216b51}.chapter-nav{display:flex;gap:14px;padding-block:14px}.catalog-section h2{margin-bottom:4px}
   .gallery :is(img,video){max-width:min(100%,240px);max-height:375px;object-fit:contain}.gallery img{cursor:zoom-in}
   dialog{padding:12px;border:0;border-radius:10px;max-width:94vw;background:#f9fbf9}dialog::backdrop{background:#1b2924db}
   dialog img{display:block;max-height:85vh;max-width:89vw}dialog button{margin-bottom:6px}
@@ -58,6 +66,7 @@ const formatter = new Intl.DateTimeFormat('sv-SE', {
   dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai', hourCycle: 'h23',
 })
 const SLICE_BYTES = 2 * 1024 * 1024
+const AVATAR_HOSTS = ['wx.qlogo.cn', 'mmbiz.qpic.cn', 'wework.qpic.cn', 'thirdwx.qlogo.cn', 'shp.qpic.cn']
 const escaped = (input: string) => input.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
 const markdownText = (input: string) => input.replaceAll('<', '&lt;').replaceAll('>', '&gt;')
   .replace(/\[(?=[^\]\n]*\](?:\(|\[))/g, '\\[').replace(/^(\s{0,3})([#=+|\-]|\d+[.)](?=\s))/gm, '$1\\$2')
@@ -66,7 +75,7 @@ const scriptValue = (value: unknown) => JSON.stringify(value).replaceAll('<', '\
 
 function shell(input: MomentWorkerInput, additionalCss = '') {
   return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+    <meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' ${AVATAR_HOSTS.map(host => 'https://' + host).join(' ')}; media-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
     <title>${escaped(input.title)}</title><style>${CSS}${additionalCss}</style></head><body><header class="chat-title"><div class="heading"><h1>${escaped(input.title)}</h1><a href="index.html">年份目录</a><a href="total.html">查看全部动态</a></div>`
 }
 
@@ -94,16 +103,18 @@ class ArchiveFile {
     if (day && !this.#days.has(day)) this.#days.set(day, this.count)
     this.write((this.count++ ? ',' : '') + data)
   }
-  finish() {
+  finish(previous?: string, next?: string) {
     if (this.#closed) return
     this.#closed = true
     const months = new Map<string, string>()
     for (const day of this.#days.keys()) if (!months.has(day.slice(0, 7))) months.set(day.slice(0, 7), day)
     const nav = [...months.entries()].map(([month, day]) => `<a href="#day-${escaped(day)}">${escaped(month)}</a>`).join('')
     try {
+      const paging = previous || next ? `<nav class="chapter-nav" aria-label="切换分卷">${previous ? `<a href="${previous}">上一卷</a>` : ''}
+        ${next ? `<a href="${next}">下一卷</a>` : ''}</nav>` : ''
       this.write(`],"days":${scriptValue([...this.#days.entries()].reverse())}}</script>
         <aside class="months month-rail"><h2>月份目录</h2><nav aria-label="按月份浏览" id="months">${nav}</nav></aside>
-        <div class="reader-end"></div></main><script>${this.viewer.virtual}</script><script>${this.viewer.preview}</script></body></html>`)
+        ${paging}<div class="reader-end"></div></main><script>${this.viewer.virtual}</script><script>${this.viewer.preview}</script></body></html>`)
     } finally { closeSync(this.fd) }
   }
 }
@@ -120,25 +131,67 @@ function gallery(items: ArchiveMedia[]) {
     if (image) {
       return `<button type="button" class="media-preview" aria-label="查看${label}"><img src="${escaped(image)}" alt="${label}" loading="lazy"></button>`
     }
-    return `<span class="muted">${item.kind === 'video' ? '视频未归档' : '图片未归档'}</span>`
+    return `<span class="muted">${item.kind === 'video' ? '视频未归档' : '图片未归档'}${
+      item.remote ? ` · <a href="${escaped(item.remote)}" target="_blank" rel="noopener noreferrer">查看 CDN 资源</a>` : ''}</span>`
   })
   return `<div class="gallery">${rendered.join('')}</div>`
 }
 
-function article(row: ArchiveMoment) {
-  const comments = row.comments.map(comment =>
-    `<div class="comment"><span class="author">${escaped(comment.author)}</span>${comment.stamp ? ` · ${escaped(comment.stamp)}` : ''}
-      <p>${comment.reply ? `回复 ${escaped(comment.reply)}：` : ''}${escaped(comment.text)}</p>${gallery(comment.media)}</div>`,
-  ).join('')
+function avatar(name: string, file?: string) {
+  return file ? `<img class="avatar" alt="" loading="lazy" src="${escaped(file)}">`
+    : `<span class="avatar" aria-hidden="true">${escaped([...name][0] ?? '？')}</span>`
+}
+
+function webLink(value: string) {
+  try {
+    const url = new URL(value)
+    return ['https:', 'http:'].includes(url.protocol) && !url.username && !url.password ? url.href : ''
+  } catch { return '' }
+}
+
+function avatarUrl(value?: string) {
+  if (!value) return undefined
+  const safe = webLink(value)
+  if (!safe) return undefined
+  const url = new URL(safe)
+  if (!AVATAR_HOSTS.includes(url.host) || url.hash) return undefined
+  url.protocol = 'https:'
+  return url.href
+}
+
+async function formattedText(text: string, emoji: (label: string) => Promise<string | undefined>, links = false) {
+  const segments: string[] = []
+  let offset = 0
+  for (const token of text.matchAll(/https?:\/\/[^\s<>"“”，。！？、；（）【】]+|#[\p{L}\p{N}_]+#?|\[([^\[\]\r\n]{1,64})\]/gu)) {
+    segments.push(escaped(text.slice(offset, token.index)))
+    const value = token[0]
+    const image = token[1] ? await emoji(token[1]) : undefined
+    const urlText = value.replace(/[.,!?;:]+$/, '')
+    const url = links && /^https?:/i.test(urlText) ? webLink(urlText) : ''
+    if (image) segments.push(`<img class="text-emoji" alt="${escaped(value)}" src="${escaped(image)}">`)
+    else if (url) segments.push(`<a href="${escaped(url)}" target="_blank" rel="noopener noreferrer">${escaped(urlText)}</a>${escaped(value.slice(urlText.length))}`)
+    else segments.push(links && value.startsWith('#') ? `<span class="topic">${escaped(value)}</span>` : escaped(value))
+    offset = token.index + value.length
+  }
+  return segments.join('') + escaped(text.slice(offset))
+}
+
+async function article(row: ArchiveMoment, emoji: (label: string) => Promise<string | undefined>) {
+  const comments: string[] = []
+  for (const comment of row.comments) {
+    comments.push(`<div class="comment"><div class="byline">${avatar(comment.author, comment.avatar)}
+      <span class="author">${escaped(comment.author)}</span>${comment.stamp ? `<time>${escaped(comment.stamp)}</time>` : ''}</div>
+      <p>${comment.reply ? `回复 ${escaped(comment.reply)}：` : ''}${await formattedText(comment.text, emoji)}</p>${gallery(comment.media)}</div>`)
+  }
   const source = row.link?.source ? `<p class="source">${escaped(row.link.source)}</p>` : ''
-  const outbound = row.link?.url && /^https?:\/\//i.test(row.link.url)
-    ? ` <a href="${escaped(row.link.url)}" rel="noopener noreferrer" target="_blank">查看链接</a>` : ''
+  const shareUrl = row.link?.url ? webLink(row.link.url) : ''
+  const outbound = shareUrl ? ` <a href="${escaped(shareUrl)}" rel="noopener noreferrer" target="_blank">查看链接</a>` : ''
   const share = row.link ? `<div class="share">${escaped(row.link.title)}${source}${outbound}</div>` : ''
   const likes = row.likes.length ? `<p>点赞 ${escaped(row.likes.join('、'))}</p>` : ''
-  return `<article><div class="author">${escaped(row.author)}</div>
-    ${row.text ? `<p>${escaped(row.text)}</p>` : ''}${share}${gallery(row.media)}
+  return `<article><div class="byline">${avatar(row.author, row.avatar)}<div class="author">${escaped(row.author)}</div></div>
+    ${row.text ? `<p>${await formattedText(row.text, emoji, true)}</p>` : ''}${share}${gallery(row.media)}
     <time>${escaped(row.date || '发布时间未知')}</time>${row.location ? `<p class="muted">${escaped(row.location)}</p>` : ''}
-    ${likes || comments ? `<div class="interactions">${likes}${comments}</div>` : ''}
+    ${likes || comments.length ? `<div class="interactions">${likes}${comments.join('')}</div>` : ''}
     ${row.gaps ? '<p class="muted">部分互动未保存在本机记录中</p>' : ''}</article>`
 }
 
@@ -169,10 +222,14 @@ async function exportMoments(input: MomentWorkerInput) {
   const cache = input.format === 'html' ? cacheRoots(source) : []
   const cdn = new MomentsCdnCache(input.dataDir, source.accountRef)
   const assets = new Set<string>()
-  const parts: { name: string; year: string; date: string; count: number }[] = []
+  const parts: Chapter[] = []
+  const avatars = new Map<string, string | undefined>()
+  const emojis = new Map<string, string | undefined>()
   const pictures: Picture[] = []
   const aliases = new Map<string, number>()
   let count = 0
+  let firstDate: string | undefined
+  let lastDate: string | undefined
   mkdirSync(input.scratch, { recursive: true })
   const resource = (file: string) => readFileSync(new URL(file, archiveAssets), 'utf8')
   const viewer = input.format === 'html' ? {
@@ -191,6 +248,31 @@ async function exportMoments(input: MomentWorkerInput) {
       assets.add(file)
     }
     return file
+  }
+  function saveRaster(folder: 'avatar' | 'text-emoji', data: Buffer, mime: string) {
+    const digest = createHash('sha256').update(data).digest('hex')
+    const file = `resource/${folder}/${digest}.${mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1]}`
+    if (!assets.has(file)) {
+      mkdirSync(join(input.scratch, 'resource', folder), { recursive: true })
+      writeFileSync(join(input.scratch, file), data)
+      assets.add(file)
+    }
+    return file
+  }
+  function copyAvatar(username: string, remote?: string) {
+    if (!viewer || !username) return undefined
+    if (!avatars.has(username)) {
+      const file = localAvatar(source, username)
+      avatars.set(username, file ? saveRaster('avatar', file.data, file.mime) : undefined)
+    }
+    return avatars.get(username) ?? avatarUrl(remote)
+  }
+  async function copyEmoji(label: string) {
+    if (!emojis.has(label)) {
+      const file = await textEmojiAsset(input.dataDir, label)
+      emojis.set(label, file ? saveRaster('text-emoji', file, 'image/png') : undefined)
+    }
+    return emojis.get(label)
   }
 
   function register(media: MomentMedia, original?: CachedCdnImage, thumbnail?: CachedCdnImage) {
@@ -220,8 +302,9 @@ async function exportMoments(input: MomentWorkerInput) {
   }
 
   const copyMedia = (media: MomentMedia): ArchiveMedia => {
-    const base = { kind: media.kind, label: media.label }
+    const base: ArchiveMedia = { kind: media.kind, label: media.label }
     if (input.format === 'markdown') return base
+    base.remote = describeCdnResource({ url: media.remote?.url || media.remoteThumb?.url || '' })?.url.href
     const original = cachedMomentRendition(cache, cdn, media, false)
     const thumbnail = media.kind === 'video' || !original ? cachedMomentRendition(cache, cdn, media, true) : undefined
     if (media.kind === 'image') return { ...base, picture: register(media, original, thumbnail) }
@@ -253,12 +336,20 @@ async function exportMoments(input: MomentWorkerInput) {
       }
       for (const post of posts) {
         const row: ArchiveMoment = {
-          date: dateString(post.created_at), author: display(owner), text: post.text, location: post.location, link: post.link,
+          date: dateString(post.created_at), author: display(owner), avatar: copyAvatar(owner, profiles.get(owner)?.avatar_url),
+          text: post.text, location: post.location, link: post.link,
           media: post.media.map(copyMedia), likes: post.likes.map(like => display(like.username, like.name)), gaps: post.interaction_gaps,
           comments: post.comments.map(comment => ({
-            author: display(comment.username, comment.author), reply: display(comment.replyUser ?? '', comment.reply_to),
+            author: display(comment.username, comment.author),
+            avatar: copyAvatar(comment.username, profiles.get(comment.username)?.avatar_url || comment.avatar_url),
+            reply: display(comment.replyUser ?? '', comment.reply_to),
             text: comment.text, stamp: dateString(comment.created_at), media: comment.media.map(copyMedia),
           })),
+        }
+        const day = row.date.slice(0, 10)
+        if (day) {
+          if (!firstDate || day < firstDate) firstDate = day
+          if (!lastDate || day > lastDate) lastDate = day
         }
         if (markdown !== undefined) {
           const nextMonth = row.date ? row.date.slice(0, 7) : '发布时间未知'
@@ -325,31 +416,41 @@ async function exportMoments(input: MomentWorkerInput) {
         row.media = row.media.map(resolveMedia)
         for (const comment of row.comments) comment.media = comment.media.map(resolveMedia)
         const nextYear = row.date ? row.date.slice(0, 4) : 'unknown'
-        const data = scriptValue(article(row))
+        const data = scriptValue(await article(row, copyEmoji))
         const bytes = Buffer.byteLength(data)
         if (!chapter || nextYear !== year || chapterBytes + bytes > SLICE_BYTES) {
-          chapter?.finish()
+          const number = parts.filter(part => part.year === nextYear).length + 1
+          const name = `moments-${nextYear}-${String(number).padStart(3, '0')}.html`
+          chapter?.finish(parts.at(-2)?.name, name)
           chapter = undefined
           year = nextYear
-          const number = parts.filter(part => part.year === year).length + 1
-          const name = `moments-${year}-${String(number).padStart(3, '0')}.html`
           chapter = new ArchiveFile(join(input.scratch, name), input, viewer)
-          parts.push({ name, year, date: row.date.slice(0, 10), count: 0 })
+          parts.push({ name, year, first: row.date.slice(0, 10), last: '', count: 0 })
           chapterBytes = 0
         }
         total.push(data, row.date.slice(0, 10))
         chapter.push(data, row.date.slice(0, 10))
         chapterBytes += bytes
         parts.at(-1)!.count++
+        parts.at(-1)!.last = row.date.slice(0, 10)
       }
     } finally {
       lines.close()
-      chapter?.finish()
+      chapter?.finish(parts.at(-2)?.name)
       total.finish()
     }
-    const links = parts.map(part => `<li><a href="${part.name}">${escaped(part.date || '日期未知')} · ${part.count} 条</a></li>`).join('')
+    const sections = new Map<string, Chapter[]>()
+    for (const part of parts) {
+      const group = sections.get(part.year) ?? []
+      group.push(part)
+      sections.set(part.year, group)
+    }
+    const links = [...sections.entries()].map(([year, chapters]) => `<section class="catalog-section"><h2>${
+      year === 'unknown' ? '日期未知' : escaped(year) + ' 年'} · ${chapters.reduce((total, part) => total + part.count, 0)} 条</h2>
+      <ol class="catalog">${chapters.map(part => `<li><a href="${part.name}">${escaped(part.last && part.first !== part.last
+        ? part.last + ' 至 ' + part.first : part.first || '日期未知')}</a> · ${part.count} 条</li>`).join('')}</ol></section>`).join('')
     writeFileSync(join(input.scratch, 'index.html'), shell(input) + `<p class="muted">${escaped(input.scope)} · ${count} 条</p></header>
-      <main><ol class="catalog">${links}</ol></main></body></html>`)
+      <main>${links || '<p>没有符合条件的动态。</p>'}</main></body></html>`)
     const { ZipFile } = createRequire(import.meta.url)('yazl') as { ZipFile: new () => ZipFile }
     const zip = new ZipFile()
     const file = createWriteStream(input.target, { flags: 'wx' })
@@ -359,7 +460,7 @@ async function exportMoments(input: MomentWorkerInput) {
     zip.end()
     await complete
   }
-  return { count, missing_media: missingMedia }
+  return { count, missing_media: missingMedia, first_date: firstDate, last_date: lastDate }
 }
 
 if (parentPort) {

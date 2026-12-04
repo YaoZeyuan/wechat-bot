@@ -11,7 +11,7 @@ const source = computed(() => props.url ? readerImageUrl(props.url) : '')
   <span class="workspace-avatar" aria-hidden="true">
     <img v-if="source && source !== failedUrl" :key="source" :src="source" alt="" loading="lazy"
       referrerpolicy="no-referrer" @error="failedUrl = source" />
-    <span v-else>{{ name.trim().slice(0, 1) || '·' }}</span>
+    <span v-else>{{ name.trim().match(/^./u)?.[0] || '·' }}</span>
   </span>
 </template>
 

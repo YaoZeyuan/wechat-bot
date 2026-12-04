@@ -9,6 +9,9 @@
     "build": "node scripts/clean-dist.mjs && tsc -p tsconfig.json",
     "dev": "pnpm run build && node dist/main.js",
     "start": "node dist/main.js",
+    "verify:history": "node dist/reader/recent-history-cli.js",
+    "export:history": "node dist/exports/export-history-cli.js",
+    "preview:trial": "node dist/reports/trial-preview-cli.js",
     "test": "pnpm run build && node --test \"test/**/*.test.mjs\""
   },
   "dependencies": {
@@ -25,6 +28,9 @@
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",
     "yazl": "3.3.1"
+  },
+  "optionalDependencies": {
+    "@seankit/ffmpeg-win32-x64": "9.0.1"
   },
   "devDependencies": {
     "@types/express": "5.0.6",

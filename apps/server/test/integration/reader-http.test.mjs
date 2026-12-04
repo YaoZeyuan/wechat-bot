@@ -9,6 +9,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 import { Worker } from 'node:worker_threads'
+import { inflateRawSync } from 'node:zlib'
 import Database from 'better-sqlite3-multiple-ciphers'
 import { startServer } from '../../dist/main.js'
 import { ReaderState } from '../../dist/reader/reader-state.js'
@@ -19,6 +20,24 @@ const owner = 'fixture-owner'
 const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
 const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
 const pictureHash = createHash('md5').update(picture).digest('hex')
+
+function archiveEntries(file) {
+  const end = file.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]))
+  let central = file.readUInt32LE(end + 16)
+  const files = new Map()
+  for (let index = 0; index < file.readUInt16LE(end + 10); index++) {
+    const method = file.readUInt16LE(central + 10)
+    const bytes = file.readUInt32LE(central + 20)
+    const nameLength = file.readUInt16LE(central + 28)
+    const name = file.toString('utf8', central + 46, central + 46 + nameLength)
+    const local = file.readUInt32LE(central + 42)
+    const start = local + 30 + file.readUInt16LE(local + 26) + file.readUInt16LE(local + 28)
+    const contents = file.subarray(start, start + bytes)
+    files.set(name, (method === 8 ? inflateRawSync(contents) : contents).toString('utf8'))
+    central += 46 + nameLength + file.readUInt16LE(central + 30) + file.readUInt16LE(central + 32)
+  }
+  return files
+}
 
 function fixtureMoment(when, body, user = owner) {
   const stamp = Math.round(Date.parse(`${when}+08:00`) / 1000)
@@ -32,7 +51,7 @@ async function buildFixture(parent) {
     ['contact/contact.db', db => {
       db.exec(`CREATE TABLE contact (id INTEGER PRIMARY KEY, username TEXT, nick_name TEXT, remark TEXT, alias TEXT, local_type INTEGER);
         INSERT INTO contact VALUES (1, 'fixture-owner', '本机账号', '', '', 1), (2, 'fixture-member', '成员', '备注', '', 1),
-        (3, '${group}', '测试群', '', '', 1);
+        (3, '${group}', '测试群', '', '', 1), (4, 'other-contacts@chatroom', '未建会话群', '', '', 1);
         CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT);
         INSERT INTO chat_room VALUES (1, '${group}');
         CREATE TABLE chatroom_member (room_id INTEGER, member_id INTEGER);
@@ -204,6 +223,8 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
   const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
   assert.deepEqual(groups.items.map(row => row.id), [group])
+  const contactGroups = await (await fetch(`${base}/api/reader/groups?q=${encodeURIComponent('未建会话')}`)).json()
+  assert.deepEqual(contactGroups.items.map(row => row.sessionId), ['other-contacts@chatroom'])
   const recent = await (await fetch(`${base}/api/reader/recent?limit=2`)).json()
   assert.deepEqual(recent.items.map(row => row.text), ['第三条', '第二条'])
   const direct = await fetch(`${base}/api/reader/history/export?${new URLSearchParams({
@@ -255,7 +276,12 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     `${logs}?source=business&trace_id=${response.headers.get('x-trace-id')}`
   )).json()).items
   const toolLogs = await toolTrace(firstResponse)
-  assert.equal(toolLogs.length, 2)
+  assert.equal(toolLogs.filter(item => item.event.startsWith('mcp.query_group_history.')).length, 2)
+  const queryLog = toolLogs.find(item => item.event === 'sql.query.request')
+  assert.ok(queryLog)
+  const sqlPayload = await (await fetch(`${logs}/${queryLog.id}/payload`)).json()
+  assert.match(sqlPayload.text, /SELECT[\s\S]*FROM[\s\S]*参数/)
+  assert.ok(!sqlPayload.text.includes(first.items[0].text))
   const resultLog = toolLogs.find(item => item.event === 'mcp.query_group_history.result')
   const logDetail = await (await fetch(`${logs}/${resultLog.id}`)).json()
   assert.equal(logDetail.repository_path, location.repository_path)
@@ -308,10 +334,10 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal(requestLog.http_status, 200)
   assert.ok(requestLog.total_during_ms >= 0)
 
-  async function exportAndDownload(kind, format, extension) {
+  async function exportAndDownload(kind, format, extension, scope = { range: 'all' }) {
     const response = await fetch(`${endpoint}/${kind}`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ account_ref: selected.account_ref, session_id: group, format, range: 'all' }),
+      body: JSON.stringify({ account_ref: selected.account_ref, session_id: group, format, ...scope }),
     })
     let task = await response.json()
     assert.equal(response.status, 202, JSON.stringify(task))
@@ -330,14 +356,25 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
 
   const textExport = await exportAndDownload('chat', 'txt', 'txt')
   assert.equal(textExport.task.count, 3)
+  assert.equal(textExport.task.total_count, 3)
   assert.match(await textExport.file.text(), /第一条[\s\S]*第二条[\s\S]*第三条/)
   const zipExport = await exportAndDownload('chat', 'html', 'zip')
   const chatZip = Buffer.from(await zipExport.file.arrayBuffer())
   assert.equal(chatZip.subarray(0, 4).toString('hex'), '504b0304')
-  assert.match(chatZip.toString('latin1'), /index\.html/)
+  const chapters = archiveEntries(chatZip)
+  assert.match(chapters.get('index.html'), /0001\.html#latest.*直达最新消息/)
+  assert.match(chapters.get('index.html'), /1970-01-01","0002\.html"/)
+  assert.match(chapters.get('0001.html'), /href="0002\.html">上一卷/)
+  assert.match(chapters.get('0002.html'), /href="0001\.html">下一卷/)
   const momentExport = await exportAndDownload('moments', 'markdown', 'md')
   assert.equal(momentExport.task.count, 2)
+  assert.equal(momentExport.task.download_name, '本机账号-朋友圈记录-2026-03-02~2026-03-05-共2条.md')
+  assert.equal(decodeURIComponent(momentExport.file.headers.get('content-disposition').split("''")[1]), momentExport.task.download_name)
   assert.match(await momentExport.file.text(), /# 2026-03/)
+  const momentArchive = await exportAndDownload('moments', 'html', 'zip', { range: 'custom', start: '2026-02-28', end: '2026-03-03' })
+  assert.equal(momentArchive.task.download_name, '本机账号-朋友圈记录-2026-02-28~2026-03-03-共1条.zip')
+  assert.equal(decodeURIComponent(momentArchive.file.headers.get('content-disposition').split("''")[1]), momentArchive.task.download_name)
+  assert.equal(Buffer.from(await momentArchive.file.arrayBuffer()).subarray(0, 4).toString('hex'), '504b0304')
   const rosterScope = new URLSearchParams({ account_ref: selected.account_ref })
   const submitRoster = groupId => fetch(endpoint + '/roster', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -369,6 +406,7 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   instance = await boot(data, webDist)
   const restoredExports = await (await fetch(`${instance.base}/api/reader/exports/chat?${rosterScope}`)).json()
   for (const id of savedRosters) assert.ok(restoredExports.some(job => job.id === id && job.status === 'completed'))
+  assert.equal(restoredExports.find(job => job.id === momentExport.task.id)?.download_name, momentExport.task.download_name)
   const historyLogs = await (await fetch(`${instance.base}/api/runtime-logs?trace_id=${messageTrace}`)).json()
   assert.deepEqual(historyLogs.items.filter(item => item.step).map(item => item.step).sort(),
     ['account_source', 'media', 'message_query', 'sender_profiles', 'shard_query_decode'])

@@ -2,11 +2,13 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { List as ArcoList } from '@arco-design/web-vue'
-import { api, requestIdOf, type Conversation, type ConversationDetails, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
+import { api, readerImageUrl, requestIdOf, type Conversation, type ConversationDetails, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
 import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot, type TimelinePosition } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
 import HistoryMessageBody from './HistoryMessageBody.vue'
-import { isSystemMessage as isNotice, withReaderDirection } from './messageTypes'
+import ChatImageViewer from './ChatImageViewer.vue'
+import ChatHistoryHelp from './ChatHistoryHelp.vue'
+import { displayNickname, isSystemMessage as isNotice, withReaderDirection } from './messageTypes'
 import ConsoleIcon from './ConsoleIcon.vue'
 import WorkspaceAvatar from './WorkspaceAvatar.vue'
 import WorkspaceExport from './WorkspaceExport.vue'
@@ -46,6 +48,19 @@ const errorRequests = ref<Partial<Record<'account' | 'list' | 'message' | 'robot
 const messageWarnings = ref<string[]>([])
 const restoredHistory = ref(false)
 const ordered = computed(() => [...messages.value].reverse().map(message => withReaderDirection(message, activeAccount.value)))
+const openImageId = ref<string>()
+const chatImages = computed(() => ordered.value.filter(message => message.image?.url && !message.emoji))
+const openImageIndex = computed(() => chatImages.value.findIndex(message => message.messageId === openImageId.value))
+const openImageUrl = computed(() => {
+  const url = chatImages.value[openImageIndex.value]?.image?.url
+  return url ? readerImageUrl(url) : ''
+})
+
+function stepChatImage(step: -1 | 1) {
+  const image = chatImages.value[openImageIndex.value + step]
+  if (openImageIndex.value >= 0 && image) openImageId.value = image.messageId
+}
+
 const timelineItems = computed(() => {
   const items = ordered.value.map<{ key: string; message: HistoryMessage | null; index: number }>(
     (message, index) => ({ key: message.messageId, message, index }),
@@ -331,8 +346,9 @@ function startsDay(index: number) {
 
 function messageAuthor(message: HistoryMessage) {
   if (isNotice(message)) return '系统消息'
-  return withReaderDirection(message, activeAccount.value).direction === 'out' ? '我'
-    : message.sender.display_name || (selected.value?.kind === 'private' ? selected.value.name : '') || message.sender.username || '未知发送者'
+  if (withReaderDirection(message, activeAccount.value).direction === 'out') return '我'
+  const nickname = message.sender.display_name || (selected.value?.kind === 'private' ? selected.value.name : '')
+  return displayNickname(nickname) || message.sender.username || '未知发送者'
 }
 
 function senderAvatar(message: HistoryMessage) {
@@ -382,6 +398,7 @@ function invalidateDialogs() {
   memberList.value = []
   exportTarget.value = undefined
   taskDialog.value = undefined
+  openImageId.value = undefined
 }
 
 async function openConversation(conversation: Conversation, append = false) {
@@ -784,7 +801,8 @@ onBeforeUnmount(() => {
     <div v-if="!accountBusy && canRead" class="workspace" :class="{ reading: routeState().session }">
       <aside class="conversations" aria-label="会话列表">
         <div class="conversation-tools">
-          <div class="list-heading"><h1>聊天记录</h1>
+          <div class="list-heading">
+            <div class="list-title"><h1>聊天记录</h1><ChatHistoryHelp /></div>
             <details v-if="accountReference && !selected" ref="listMenu" class="more-menu" @focusout="dismissOutside($event.relatedTarget)" @keydown.esc.prevent="closeMoreMenu(true, listMenu)">
               <summary class="tool-button" aria-label="更多列表操作" title="更多列表操作"><ConsoleIcon name="more" /></summary>
               <div class="more-items"><button type="button" @click="openExportTasks()">导出任务</button></div>
@@ -820,9 +838,9 @@ onBeforeUnmount(() => {
           <button v-for="conversation in conversations" :key="conversation.id" class="conversation" :data-session="conversation.id"
             :class="{ active: selected?.id === conversation.id }" :aria-pressed="selected?.id === conversation.id"
             @click="chooseConversation(conversation)">
-            <WorkspaceAvatar :class="avatarTone(conversation.name)" :name="conversation.name" :url="conversation.avatar_url" />
+            <WorkspaceAvatar :class="avatarTone(conversation.name)" :name="displayNickname(conversation.name)" :url="conversation.avatar_url" />
             <span class="conversation-label">
-              <strong :title="conversation.name">{{ conversation.name }}</strong>
+              <strong :title="displayNickname(conversation.name)">{{ displayNickname(conversation.name) }}</strong>
               <small>{{ conversation.kind === 'group' ? '群聊' : '联系人' }}</small>
             </span>
             <time class="conversation-date" :title="date(conversation.timestamp_ms)">{{ shortDate(conversation.timestamp_ms) }}</time>
@@ -840,7 +858,7 @@ onBeforeUnmount(() => {
           <header class="chat-header">
             <button class="tool-button back-button" aria-label="返回会话列表" title="返回会话列表" @click="backToList"><ConsoleIcon name="back" /></button>
             <div class="chat-identity">
-              <h2 :title="selected.name">{{ selected.name }}</h2>
+              <h2 :title="displayNickname(selected.name)">{{ displayNickname(selected.name) }}</h2>
               <p>{{ selected.kind === 'group' ? '群聊' : '联系人' }}
                 <span v-if="selected.kind === 'group' && configuredGroup"> · 已配置机器人</span>
               </p>
@@ -936,7 +954,7 @@ onBeforeUnmount(() => {
                             <span v-else>{{ messageAuthor(message) }}</span>
                             <time v-if="message.timestampMs" :title="date(message.timestampMs)">{{ clockFormat.format(message.timestampMs) }}</time>
                           </small>
-                          <HistoryMessageBody :message="message" />
+                          <HistoryMessageBody :message="message" zoomable @preview="openImageId = message.messageId" />
                         </div>
                       </template>
                     </article>
@@ -974,6 +992,8 @@ onBeforeUnmount(() => {
         </div>
       </section>
     </div>
+    <ChatImageViewer v-if="openImageUrl" :source="openImageUrl" :index="openImageIndex"
+      :count="chatImages.length" @step="stepChatImage" @close="openImageId = undefined" />
     <WorkspaceExport v-if="exportTarget" :key="accountReference + exportTarget.id" :account-ref="accountReference"
       :session-id="exportTarget.id" :session-name="exportTarget.name" @close="exportTarget = undefined" @tasks="openExportTasks" />
     <WorkspaceExportTasks v-if="taskDialog && taskDialog.account === accountReference" :key="taskDialog.account"
@@ -986,13 +1006,13 @@ onBeforeUnmount(() => {
       <p v-else-if="membersBusy" role="status">正在读取群成员…</p>
       <template v-else-if="memberDetail">
         <a-button v-if="selected?.kind === 'group'" type="text" @click="showMembers(selected.id)">← 返回成员列表</a-button>
-        <div class="identity-profile"><WorkspaceAvatar :name="memberDetail.name" :url="memberDetail.avatar_url" /><strong>{{ memberDetail.name }}</strong></div>
+        <div class="identity-profile"><WorkspaceAvatar :name="displayNickname(memberDetail.name)" :url="memberDetail.avatar_url" /><strong>{{ displayNickname(memberDetail.name) }}</strong></div>
         <dl class="member-profile">
           <dt>成员 ID</dt><dd>{{ memberDetail.id }}</dd>
           <dt>微信号</dt><dd>{{ memberDetail.wechat_id || '未记录' }}</dd>
-          <dt>群昵称</dt><dd>{{ memberDetail.group_nickname || '未设置' }}</dd>
-          <dt>微信昵称</dt><dd>{{ memberDetail.original_name || '未设置' }}</dd>
-          <dt>本机备注</dt><dd>{{ memberDetail.remark || '未设置' }}</dd>
+          <dt>群昵称</dt><dd>{{ displayNickname(memberDetail.group_nickname || '未设置') }}</dd>
+          <dt>微信昵称</dt><dd>{{ displayNickname(memberDetail.original_name || '未设置') }}</dd>
+          <dt>本机备注</dt><dd>{{ displayNickname(memberDetail.remark || '未设置') }}</dd>
         </dl>
         <a-button v-if="selected?.kind === 'group' && accountReference" @click="showMemberMessages(memberDetail)">查看此人在本群的发言</a-button>
       </template>
@@ -1007,9 +1027,9 @@ onBeforeUnmount(() => {
             <thead><tr><th scope="col">成员 / ID</th><th scope="col">微信昵称</th><th scope="col">操作</th></tr></thead>
             <tbody>
               <tr v-for="member in filteredMembers" :key="member.id">
-                <td><div class="identity-profile"><WorkspaceAvatar :name="member.name" :url="member.avatar_url" />
-                  <div><strong>{{ member.name }}</strong><small>{{ member.id }}</small></div></div></td>
-                <td>{{ member.original_name || '—' }}</td>
+                <td><div class="identity-profile"><WorkspaceAvatar :name="displayNickname(member.name)" :url="member.avatar_url" />
+                  <div><strong>{{ displayNickname(member.name) }}</strong><small>{{ member.id }}</small></div></div></td>
+                <td>{{ displayNickname(member.original_name || '—') }}</td>
                 <td><a-button type="text" size="small" @click="memberDetail = member">查看详情</a-button></td>
               </tr>
               <tr v-if="!filteredMembers.length"><td colspan="3" class="member-empty">没有找到匹配的成员</td></tr>
@@ -1024,9 +1044,9 @@ onBeforeUnmount(() => {
         <TroubleshootingLink area="history-details" :detail="detailsError" :request-id="errorRequests.details" :session-id="selected?.id" />
       </a-alert>
       <dl v-else-if="details" class="details">
-        <dt>头像</dt><dd><WorkspaceAvatar :name="details.name" :url="details.avatar_url" /></dd>
-        <dt>{{ details.kind === 'group' ? '群名' : '昵称' }}</dt><dd>{{ details.original_name || '未记录' }}</dd>
-        <dt>备注名</dt><dd>{{ details.remark || '未设置' }}</dd>
+        <dt>头像</dt><dd><WorkspaceAvatar :name="displayNickname(details.name)" :url="details.avatar_url" /></dd>
+        <dt>{{ details.kind === 'group' ? '群名' : '昵称' }}</dt><dd>{{ displayNickname(details.original_name || '未记录') }}</dd>
+        <dt>备注名</dt><dd>{{ displayNickname(details.remark || '未设置') }}</dd>
         <dt>{{ details.kind === 'group' ? '群 ID' : '用户 ID' }}</dt><dd>{{ details.id }}</dd>
         <template v-if="details.kind === 'private'"><dt>微信号</dt><dd>{{ details.wechat_id || '未记录' }}</dd></template>
       </dl>
@@ -1050,6 +1070,7 @@ onBeforeUnmount(() => {
 .conversations { background: #fff; border-right: 1px solid var(--line); }
 .conversation-tools { padding: 22px 18px 12px; }
 .list-heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:16px; }
+.list-title { display: flex; align-items: center; gap: 6px; }
 .conversation-tools h1 { margin: 0; font-size: 24px; line-height: 1.3; letter-spacing: -.8px; }
 .search { display: flex; align-items: center; overflow: hidden; border: 1px solid #dfe6df; background: #f4f6f3; border-radius: 8px; }
 .search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px #21664e26; }
@@ -1182,7 +1203,7 @@ onBeforeUnmount(() => {
   .conversations { border: 0; }
   .back-button { display: inline-flex; }
   .conversation-tools { padding: 16px 16px 10px; }
-  .conversation-tools h1 { margin-bottom: 12px; font-size: 22px; }
+  .conversation-tools h1 { font-size: 22px; }
   .chat-header { min-height: 62px; padding: 8px 10px; }
   .chat-identity h2 { font-size: 16px; }
   .chat-actions { gap: 1px; }

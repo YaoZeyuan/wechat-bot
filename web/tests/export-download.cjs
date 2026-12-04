@@ -13,12 +13,12 @@ function load(name, deps, globals) {
   return exports
 }
 
-function harness(format, kind = 'chat', embedded = false) {
+function harness(format, kind = 'chat', embedded = false, nativeSave = false) {
   const account = 'a'.repeat(24)
   const id = 'b'.repeat(32)
   const requestId = 'c'.repeat(32)
   const selected = vue.shallowRef({ account_ref: account })
-  const requests = [], downloads = [], timers = new Set()
+  const requests = [], downloads = [], saves = [], timers = new Set()
   const session = kind === 'moments' ? null : 'fixture'
   const job = { id, kind, session_id: session ?? '', created_at: '2026-12-01T09:00:00+08:00', format, status: 'queued', can_cancel: true }
   let get = () => Response.json({ ...job, status: 'completed' })
@@ -33,14 +33,15 @@ function harness(format, kind = 'chat', embedded = false) {
   })
   const tracker = load('submittedExport', {
     vue, './readerContext': { selectedReaderAccount: selected }, './workspaceExports': api,
-    './dshWorkbench': { isDshWorkbench: embedded },
+    './dshWorkbench': { isDshWorkbench: embedded, hasDshFileSave: nativeSave },
+    './workspaceFileSave': { saveWorkspaceFile: (...args) => saves.push(args) },
   }, {
     setTimeout: fn => { timers.add(fn); return fn },
     clearTimeout: fn => timers.delete(fn),
     document: { body: { append() {} }, createElement: () => ({ click() { downloads.push(this.href) }, remove() {} }) },
   })
   return {
-    job, account, selected, requests, downloads, timers, api, requestId,
+    job, account, selected, requests, downloads, saves, timers, api, requestId,
     submit: (range = 'day', start = '', end = '') => tracker.submitExport(account, session, format, range, start, end),
     onGet: fn => { get = fn },
     onCancel: fn => { cancel = fn },
@@ -51,9 +52,11 @@ function harness(format, kind = 'chat', embedded = false) {
   }
 }
 
-test('DSH launch marker is removed from the address and retained only in the current tab', () => {
-  const address = new URL('http://127.0.0.1:8000/history?session=fixture#dsh-workbench')
+test('DSH launch grant is removed from the address and retained only in the current tab', async () => {
+  const grant = 'f'.repeat(64)
+  const address = new URL('http://127.0.0.1:8000/history?session=fixture#dsh-workbench=' + grant)
   const stored = new Map()
+  const requests = []
   const state = { position: 0 }
   const window = {
     location: address,
@@ -66,13 +69,151 @@ test('DSH launch marker is removed from the address and retained only in the cur
   const embedded = load('dshWorkbench', {}, { URL, window })
   embedded.initializeDshWorkbench()
   assert.equal(embedded.isDshWorkbench, true)
+  assert.equal(embedded.hasDshFileSave, true)
   assert.equal(address.href, 'http://127.0.0.1:8000/history?session=fixture')
-  const reload = load('dshWorkbench', {}, { URL, window })
+  const reload = load('dshWorkbench', {}, { URL, window, fetch: async (...request) => {
+    requests.push(request)
+    return Response.json({ status: 'saved' })
+  } })
   reload.initializeDshWorkbench()
   assert.equal(reload.isDshWorkbench, true)
+  assert.equal(reload.hasDshFileSave, true)
+  const id = 'b'.repeat(32)
+  const account = 'a'.repeat(24)
+  assert.equal(await reload.requestDshFileSave(id, account), 'saved')
+  const [[path, options]] = requests
+  assert.equal(path, '/api/reader/exports/native-save')
+  assert.equal(options.method, 'POST')
+  assert.equal(options.headers['X-Wechat-Workbench-Grant'], grant)
+  assert.equal(options.redirect, 'error')
+  assert.deepEqual(JSON.parse(options.body), { id, account_ref: account })
   const browser = load('dshWorkbench', {}, { URL, window: { ...window, sessionStorage: { getItem: () => null } } })
   browser.initializeDshWorkbench()
   assert.equal(browser.isDshWorkbench, false)
+  assert.equal(browser.hasDshFileSave, false)
+  await assert.rejects(browser.requestDshFileSave(id, account), /无法打开 DSH 保存窗口/)
+  address.hash = '#dsh-workbench'
+  reload.initializeDshWorkbench()
+  assert.equal(reload.isDshWorkbench, true)
+  assert.equal(reload.hasDshFileSave, false)
+  assert.match(reload.dshExportGuidance, /导出任务/)
+})
+
+test('the workspace help links send only the DSH launch grant to their local browser-opening endpoints', async () => {
+  const grant = 'a'.repeat(64)
+  const requests = []
+  const window = { location: new URL('http://127.0.0.1:8000/history#dsh-workbench=' + grant), history: { replaceState() {} } }
+  const bridge = load('dshWorkbench', {}, { URL, window, fetch: async (...args) => {
+    requests.push(args)
+    return new Response(null, { status: 204 })
+  } })
+  bridge.initializeDshWorkbench()
+  await bridge.requestDshDocs('project')
+  await bridge.requestDshDocs('chat-history')
+  const options = {
+    method: 'POST', headers: { 'X-Wechat-Workbench-Grant': grant },
+    credentials: 'omit', redirect: 'error', cache: 'no-store',
+  }
+  assert.deepEqual(requests, [['/api/workspace/docs/open', options], ['/api/workspace/docs/chat-history/open', options]])
+  window.location.hash = '#dsh-workbench'
+  bridge.initializeDshWorkbench()
+  await assert.rejects(bridge.requestDshDocs('chat-history'), /重新打开内嵌页面/)
+  assert.equal(requests.length, 2)
+})
+
+test('DSH panel launch persists inside the iframe without enabling host controls in the system browser', () => {
+  const grant = 'e'.repeat(64)
+  const address = new URL('http://127.0.0.1:8000/history#dsh-workbench-panel=' + grant)
+  const stored = new Map()
+  const window = {
+    parent: {}, location: address,
+    history: { replaceState(state, title, url) { address.href = url.href } },
+    sessionStorage: { getItem: key => stored.get(key), setItem: (key, value) => stored.set(key, value) },
+  }
+  for (const pathname of ['/history', '/service']) {
+    address.pathname = pathname
+    const embedded = load('dshWorkbench', {}, { URL, window })
+    embedded.initializeDshWorkbench()
+    assert.equal(embedded.isDshWorkbench, true)
+    assert.equal(embedded.isDshWorkbenchPanel, true)
+    assert.equal(embedded.hasDshFileSave, true)
+    assert.equal(address.hash, '')
+  }
+  window.parent = window
+  const browser = load('dshWorkbench', {}, { URL, window })
+  browser.initializeDshWorkbench()
+  assert.equal(browser.isDshWorkbenchPanel, false)
+  assert.equal(browser.hasDshFileSave, false)
+  address.hash = '#dsh-workbench-panel=' + grant
+  browser.initializeDshWorkbench()
+  assert.equal(browser.isDshWorkbench, false)
+  assert.equal(browser.hasDshFileSave, false)
+  assert.equal(address.hash, '')
+})
+
+test('DSH service status is accepted only from the managed parent with a matching address', () => {
+  const requests = [], states = []
+  const listeners = new Set()
+  const origin = 'dsh-app://app'
+  const url = 'http://127.0.0.1:8000'
+  const parent = { postMessage: (...args) => requests.push(args) }
+  const window = {
+    parent, location: new URL(url),
+    addEventListener: (type, listener) => { if (type === 'message') listeners.add(listener) },
+    removeEventListener: (type, listener) => { if (type === 'message') listeners.delete(listener) },
+  }
+  const data = { type: 'wechat-workbench:state', status: 'running', requestedPort: 8000, url }
+  const emit = event => { for (const listener of listeners) listener({ source: parent, origin, data, ...event }) }
+  const context = { isDshWorkbenchPanel: true }
+  const bridge = load('dshService', { './dshWorkbench': context }, { window })
+  const unsubscribe = bridge.watchDshService(state => states.push(state))
+  bridge.requestDshService('status')
+  bridge.requestDshService('stop')
+  assert.deepEqual(requests, [[{ type: 'wechat-workbench:status' }, '*'], [{ type: 'wechat-workbench:stop' }, '*']])
+  emit({ source: {} })
+  emit({ origin: 'https://unrelated.example' })
+  emit({ origin: 'null' })
+  emit({ data: { ...data, url: 'http://127.0.0.1:9000' } })
+  emit({ data: { ...data, requestedPort: '8000' } })
+  emit({ data: { ...data, status: 'stopped' } })
+  emit({ data: { ...data, error: { message: 'failed' } } })
+  assert.deepEqual(states, [])
+  emit({})
+  emit({ origin: 'http://localhost:5173', data: { ...data, status: 'stopping', requestedPort: 0 } })
+  assert.deepEqual(states, [
+    { status: 'running', requestedPort: 8000, url, error: undefined },
+    { status: 'stopping', requestedPort: 0, url, error: undefined },
+  ])
+  unsubscribe()
+  assert.equal(listeners.size, 0)
+  context.isDshWorkbenchPanel = false
+  bridge.watchDshService(state => states.push(state))
+  bridge.requestDshService('stop')
+  assert.equal(listeners.size, 0)
+  assert.equal(requests.length, 2)
+})
+
+test('DSH manual and automatic saves for the same job share progress and allow retry', async () => {
+  const account = 'a'.repeat(24)
+  const id = 'b'.repeat(32)
+  let calls = 0
+  let finish
+  const saves = load('workspaceFileSave', { vue, './dshWorkbench': { requestDshFileSave: () => {
+    calls++
+    return new Promise(resolve => { finish = resolve })
+  } } }, {})
+  const automatic = saves.saveWorkspaceFile(id, account)
+  await saves.saveWorkspaceFile(id, account)
+  assert.equal(calls, 1)
+  assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'pending')
+  finish('cancelled')
+  await automatic
+  assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'cancelled')
+  const retried = saves.saveWorkspaceFile(id, account)
+  assert.equal(calls, 2)
+  finish('saved')
+  await retried
+  assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'saved')
 })
 
 test('DSH roster submission queues a ready CSV for the current account and optional group', async () => {
@@ -97,7 +238,7 @@ test('DSH roster submission queues a ready CSV for the current account and optio
 })
 
 for (const [format, kind] of [['txt', 'chat'], ['html', 'moments']]) {
-  test('DSH 完成 ' + format + ' 导出后保留可领取任务，跳过内嵌自动下载', async () => {
+  test('尚未启用原生保存的 DSH 标签保留 ' + format + ' 导出任务', async () => {
     const h = harness(format, kind, true)
     const task = h.submit()
     await h.tick()
@@ -105,6 +246,21 @@ for (const [format, kind] of [['txt', 'chat'], ['html', 'moments']]) {
     assert.equal(task.pending, false)
     assert.equal(task.job.status, 'completed')
     assert.equal(task.job.id, h.job.id)
+    assert.deepEqual(h.downloads, [])
+    assert.deepEqual(h.saves, [])
+    assert.equal(h.timers.size, 0)
+  })
+
+  test('DSH ' + format + ' 导出完成后自动请求保存一次，可先关闭进度窗口', async () => {
+    const h = harness(format, kind, true, true)
+    const dialog = vue.effectScope()
+    const task = dialog.run(h.submit)
+    dialog.stop()
+    await h.tick()
+    await h.tick()
+    await h.tick()
+    assert.equal(task.job.status, 'completed')
+    assert.deepEqual(h.saves, [[h.job.id, h.account]])
     assert.deepEqual(h.downloads, [])
     assert.equal(h.timers.size, 0)
   })

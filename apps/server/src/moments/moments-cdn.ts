@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lookup } from 'node:dns/promises'
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { request } from 'node:https'
-import { isIP } from 'node:net'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ReaderError } from '../shared/input.js'
+import { abortable, dnsLookup, pinnedCdnRequest, requestPublicCdn } from '../shared/media-cdn.js'
+
+export { publicCdnAddress, type CdnTransport } from '../shared/media-cdn.js'
 
 const CDN_HOSTS = new Set([
   'mmsns.qpic.cn', 'shmmsns.qpic.cn', 'szmmsns.qpic.cn', 'vweixinthumb.tc.qq.com',
@@ -13,6 +13,7 @@ const CDN_HOSTS = new Set([
 ])
 const MAX_BYTES = 16 * 1024 * 1024
 const MAX_PIXELS = 40_000_000
+const JPEG_END = Buffer.from([0xff, 0xd9])
 const ISAAC_MASK = (1n << 64n) - 1n
 const RETRY_MS = 10_000
 const MAX_RETRIES = 3
@@ -20,12 +21,6 @@ export const MOMENT_EXPORT_WINDOW = 30
 
 export type CdnDescriptor = { url: string; token?: string; key?: string; index?: string; md5?: string }
 export type CachedCdnImage = { path: string; mime: string; digest: string }
-type Address = { address: string; family: number }
-type HttpResponse = { status: number; location?: string; data?: Buffer }
-export type CdnTransport = (
-  url: URL, address: Address, signal: AbortSignal,
-) => Promise<HttpResponse>
-
 function acceptedUrl(value: string, upgrade: boolean) {
   if (typeof value !== 'string' || value.length > 4096 || /[\\\s\x00-\x1f\x7f-\uffff]/.test(value)) return undefined
   const match = /^(https?):\/\/([^/#?]+)(\/[^#]*)$/i.exec(value)
@@ -68,84 +63,15 @@ export function describeCdnResource(descriptor?: CdnDescriptor) {
   return { url, identity: digest, mayDownload }
 }
 
-export function publicCdnAddress(address: string) {
-  if (isIP(address) === 4) {
-    const [a, b, c] = address.split('.').map(Number)
-    if ([0, 10, 127].includes(a) || a >= 224 || (a === 100 && b >= 64 && b <= 127)
-        || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)) return false
-    if ((a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99)))
-        || (a === 198 && ([18, 19].includes(b) || b === 51 && c === 100)) || (a === 203 && b === 0 && c === 113)) return false
-    return true
-  }
-  if (isIP(address) !== 6 || address.includes('%')) return false
-  const canonical = new URL(`https://[${address}]`).hostname.slice(1, -1)
-  const [a, b] = canonical.split(':').map(group => Number.parseInt(group || '0', 16))
-  return a >= 0x2000 && a <= 0x3fff && a !== 0x2002 && a !== 0x3fff
-    && !(a === 0x2001 && (b <= 0x1ff || b === 0xdb8))
-}
-
-const pinnedHTTPS: CdnTransport = (url, pinned, signal) => new Promise((resolve, reject) => {
-  const outgoing = request(url, {
-    method: 'GET', signal, family: pinned.family, servername: url.hostname, agent: false,
-    headers: { Accept: 'image/*', 'Accept-Encoding': 'identity' },
-    lookup: (_hostname, _options, respond) => respond(null, pinned.address, pinned.family),
-  }, response => {
-    const status = response.statusCode ?? 502
-    const location = response.headers.location
-    if (status !== 200) {
-      response.destroy()
-      resolve({ status, location })
-      return
-    }
-    const size = response.headers['content-length']
-    if ((size != null && (!/^\d+$/.test(size) || Number(size) > MAX_BYTES))
-        || (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity')) {
-      response.destroy()
-      reject(new ReaderError(502, '腾讯 CDN 返回的图片响应不可用'))
-      return
-    }
-    const chunks: Buffer[] = []
-    let received = 0
-    response.on('data', (part: Buffer) => {
-      received += part.length
-      if (received > MAX_BYTES) response.destroy(new ReaderError(502, '图片超过大小限制'))
-      else chunks.push(part)
-    })
-    response.on('error', reject)
-    response.on('end', () => {
-      if (!received || size !== undefined && received !== Number(size)) reject(new ReaderError(502, '图片传输不完整'))
-      else resolve({ status, data: Buffer.concat(chunks, received) })
-    })
-  })
-  outgoing.on('error', reject)
-  outgoing.end()
-})
-
-const dnsLookup = (host: string) => lookup(host, { all: true, order: 'ipv4first' })
-type ResolveAddresses = typeof dnsLookup
-
-function abortable<T>(work: Promise<T>, signal: AbortSignal) {
-  return new Promise<T>((resolve, reject) => {
-    const stopped = () => reject(signal.reason)
-    if (signal.aborted) { stopped(); return }
-    signal.addEventListener('abort', stopped, { once: true })
-    void work.then(resolve, reject).finally(() => signal.removeEventListener('abort', stopped))
-  })
-}
-
-export async function getCdnImage(url: URL, signal: AbortSignal, transport = pinnedHTTPS, resolver: ResolveAddresses = dnsLookup) {
+export async function getCdnImage(url: URL, signal: AbortSignal, transport = pinnedCdnRequest, resolver = dnsLookup) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(18_000)])
   let target: URL | undefined = url
   for (let hop = 0; hop < 4; hop++) {
     target = target && acceptedUrl(target.href, false)
     if (!target) throw new ReaderError(400, '图片地址不属于支持的腾讯 CDN')
-    let reply: HttpResponse
+    let reply: Awaited<ReturnType<typeof requestPublicCdn>>
     try {
-      const addresses = await abortable(resolver(target.hostname), deadline)
-      if (!addresses.length || addresses.some(entry => entry.family !== isIP(entry.address) || !publicCdnAddress(entry.address))) {
-        throw new ReaderError(502, '腾讯 CDN 解析结果不可用')
-      }
-      reply = await transport(target, addresses[0], AbortSignal.any([deadline, AbortSignal.timeout(8_000)]))
+      reply = await requestPublicCdn(target, deadline, transport, resolver, 8_000)
     } catch (error) {
       if (error instanceof ReaderError) throw error
       if (signal.aborted) throw new ReaderError(499, '图片任务已取消')
@@ -233,15 +159,18 @@ export function cdnRasterMime(data: Buffer) {
     if (data.toString('ascii', 12, 16) === 'IHDR' && data.readUInt32BE(8) === 13
         && data.toString('ascii', data.length - 8, data.length - 4) === 'IEND'
         && acceptableDimensions(data.readUInt32BE(16), data.readUInt32BE(20))) return 'image/png'
-  } else if (data.readUInt16BE(0) === 0xffd8 && data.readUInt16BE(data.length - 2) === 0xffd9) {
-    for (let offset = 2; offset + 8 < data.length;) {
+  } else if (data.readUInt16BE(0) === 0xffd8) {
+    // Moments CDN can append metadata after the JPEG end marker.
+    const end = data.lastIndexOf(JPEG_END)
+    if (end < 0 || data.length - end > 64) return undefined
+    for (let offset = 2; offset + 8 < end;) {
       if (data[offset] !== 255) break
-      while (data[offset] === 255) offset++
+      while (offset < end && data[offset] === 255) offset++
       const marker = data[offset++]
       if (marker === 218) break
-      if (offset + 2 > data.length) break
+      if (offset + 2 > end) break
       const size = data.readUInt16BE(offset)
-      if (size < 2 || offset + size > data.length) break
+      if (size < 2 || offset + size > end) break
       if ([192, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207].includes(marker) && size >= 8) {
         if (acceptableDimensions(data.readUInt16BE(offset + 5), data.readUInt16BE(offset + 3))) return 'image/jpeg'
         break

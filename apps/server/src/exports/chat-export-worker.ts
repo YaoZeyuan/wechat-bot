@@ -14,6 +14,7 @@ import { CARD_STYLES, escaped, offlineCard } from './offline-cards.js'
 import { localAvatar } from '../reader/reader-avatar.js'
 import { textEmojiAsset } from '../messages/text-emojis.js'
 import { readCachedSticker, stickerDigest } from '../messages/sticker-image.js'
+import { transcriptDetails } from '../messages/transcript.js'
 
 export type ChatWorkerInput = {
   account: string
@@ -65,6 +66,7 @@ type ZipFile = {
 type Row = ReturnType<SqlcipherReader['history']>['items'][number]
 type ArchiveRow = { timestamp: string; day: string; author: string; text: string; outgoing: boolean; system: boolean; url?: string;
   avatar?: string; image?: string; body?: string; stickerLabel?: string }
+type ArchivePart = { name: string; label: string; firstDay: string; lastDay: string; days: string[] }
 
 const PAGE_SIZE = 10_000
 const TEXT_BUDGET = 2 * 1024 * 1024
@@ -79,6 +81,7 @@ const INDEX_CSS = `
   a{color:#205e47}button,input{font:inherit;padding:4px 9px;border:1px solid #bfd2c5;border-radius:5px}
   ul{padding-left:20px}li{padding:7px}button{background:#eff5f1;color:#214635;cursor:pointer}
   .tools{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px}
+  .chapter-list{padding-block:15px}.chapter-list h2{margin-bottom:0;font-size:17px}.chapter-list ul{margin-top:4px}
   #chat-virtual{overflow-anchor:none}.virtual-message{display:flow-root}.virtual-spacer{pointer-events:none}
   .message{display:flex;gap:9px;width:fit-content;max-width:80%;margin:12px 0}.message img{display:block;width:auto;max-width:min(310px,100%);max-height:260px;border-radius:7px}
   .message.outgoing{margin-inline-start:auto;flex-direction:row-reverse;text-align:right}.message-content{min-width:0}
@@ -123,11 +126,12 @@ function offlineMessage(row: ArchiveRow) {
   return `<article class="message${row.outgoing ? ' outgoing' : ''}">${avatar}<div class="message-content"><div class="meta">${escaped(row.author)} · ${escaped(row.timestamp)}</div>${body}</div></article>`
 }
 
-function chapter(input: ChatWorkerInput, rows: ArchiveRow[], script: string, preview: string, previewCss: string) {
+function chapter(input: ChatWorkerInput, rows: ArchiveRow[], script: string, preview: string, previewCss: string, previous: string, next: string) {
   const days = new Map<string, number>()
   for (const [index, row] of rows.entries()) if (!days.has(row.day)) days.set(row.day, index)
   return shell(input.title, `<header class="chat-title"><h1>${escaped(input.title)}</h1><p>${escaped(input.scope)}</p>
     <div class="tools"><a href="index.html">返回目录</a>
+    ${previous ? `<a href="${previous}">上一卷</a>` : ''}${next ? `<a href="${next}">下一卷</a>` : ''}
     <form id="date-navigation" hidden><label>跳至日期 <input type="date" id="chat-jump-date"></label>
       <button type="submit">跳转</button> <output id="chat-jump-result"></output></form></div></header>
     <div id="chat-virtual"></div>
@@ -137,17 +141,47 @@ function chapter(input: ChatWorkerInput, rows: ArchiveRow[], script: string, pre
     <script>${script}</script><script>${preview}</script>`, previewCss)
 }
 
+function archiveIndex(input: ChatWorkerInput, parts: ArchivePart[], count: number) {
+  const byMonth = new Map<string, ArchivePart[]>()
+  const days = new Map<string, string>()
+  for (const part of parts) {
+    const month = part.firstDay.slice(0, 7)
+    const chapters = byMonth.get(month) ?? []
+    chapters.push(part)
+    byMonth.set(month, chapters)
+    for (const day of part.days) if (!days.has(day)) days.set(day, part.name)
+  }
+  const latest = parts.at(-1)
+  const tools = latest ? `<div class="tools"><a href="${latest.name}#latest">直达最新消息</a>
+    <form id="archive-date"><label>跳至日期 <input type="date" name="day" required min="${escaped(parts[0]!.firstDay)}" max="${escaped(latest.lastDay)}"></label>
+      <button type="submit">跳转</button></form></div>` : ''
+  const list = [...byMonth.entries()].map(([month, chapters]) => `<section><h2>${escaped(month)}</h2><ul>${
+    chapters.map(part => `<li><a href="${part.name}">${escaped(part.label)}</a></li>`).join('')}</ul></section>`).join('')
+  const script = latest ? `<script id="archive-date-data" type="application/json">${scriptData([...days.entries()].sort())}</script><script>
+    document.getElementById('archive-date').addEventListener('submit', event => {
+      event.preventDefault();
+      const requested = event.currentTarget.elements.day.value;
+      const days = JSON.parse(document.getElementById('archive-date-data').textContent);
+      const [day, page] = days.find(entry => entry[0] >= requested) || days.at(-1);
+      location.href = page + '?requested=' + encodeURIComponent(requested) + '#day-' + day;
+    });</script>` : ''
+  return shell(input.title, `<header><h1>${escaped(input.title)}</h1><p>${escaped(input.scope)} · ${count} 条</p>${tools}</header>
+    <div class="chapter-list">${list || '<p>没有符合条件的消息。</p>'}</div>${script}`)
+}
+
 async function exportChat(input: ChatWorkerInput) {
-  const { reader, prepareImages, viewer, preview, previewStyle } = await measureStep('prepare', async () => {
+  const { reader, prepareImages, viewer, preview, previewStyle, totalCount } = await measureStep('prepare', async () => {
     const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
     await mkdir(input.scratch, { recursive: true })
     const prepareImages = input.format === 'html' ? messageImageBatch(reader, input.dataDir, input.sessionId) : undefined
     const [viewer, preview, previewStyle] = input.format === 'html'
       ? await Promise.all(['virtual-list.js', 'image-preview.js', 'image-preview.css'].map(file => readFile(new URL(file, archiveAssets), 'utf8')))
       : ['', '', '']
-    return { reader, prepareImages, viewer, preview, previewStyle }
-  }, () => 0)
-  const parts: Array<{ name: string; label: string; firstDay: string; lastDay: string }> = []
+    const totalCount = reader.historyCount(input.sessionId, input)
+    return { reader, prepareImages, viewer, preview, previewStyle, totalCount }
+  }, result => result.totalCount)
+  parentPort?.postMessage({ type: 'progress', count: 0, total_count: totalCount })
+  const parts: ArchivePart[] = []
   let rows: ArchiveRow[] = []
   let months = ''
   let bytes = 0
@@ -194,17 +228,20 @@ async function exportChat(input: ChatWorkerInput) {
     return `<div class="bubble">${result.join('')}${escaped(raw.slice(offset))}</div>`
   }
 
-  async function closePart() {
+  async function closePart(hasOlder = false) {
     if (!rows.length) return
-    const name = `${String(parts.length + 1).padStart(4, '0')}.${input.format}`
+    const current = parts.length + 1
+    const filename = (index: number) => `${String(index).padStart(4, '0')}.${input.format}`
+    const name = filename(current)
     rows.reverse()
     const first = rows[0]!.day
     const last = rows.at(-1)!.day
     const label = (first === last ? first : first + ' 至 ' + last) + ` · ${rows.length} 条`
-    const content = input.format === 'html' ? chapter(input, rows, viewer!, preview!, previewStyle!)
-      : rows.map(row => `${row.timestamp} ${row.author}\n${row.text}${row.url ? '\n<' + row.url + '>' : ''}\n\n`).join('')
+    const content = input.format === 'html'
+      ? chapter(input, rows, viewer!, preview!, previewStyle!, hasOlder ? filename(current + 1) : '', parts.at(-1)?.name ?? '')
+      : rows.map(row => `${row.timestamp} ${row.author}\n${row.text}\n\n`).join('')
     await writeFile(join(input.scratch, name), content, 'utf8')
-    parts.push({ name, label, firstDay: first, lastDay: last })
+    parts.push({ name, label, firstDay: first, lastDay: last, days: [...new Set(rows.map(row => row.day))] })
     rows = []
     bytes = 0
   }
@@ -259,11 +296,11 @@ async function exportChat(input: ChatWorkerInput) {
           }
           mediaDuration += performance.now() - mediaStarted
           mediaStarted = undefined
-        }
+        } else row.text = transcriptDetails(message)
         const month = row.day.slice(0, 7)
         const incoming = Buffer.byteLength(JSON.stringify(row))
         if (rows.length && (bytes + incoming > TEXT_BUDGET || (input.format === 'html' && months !== month))) {
-          await closePart()
+          await closePart(true)
         }
         rows.push(row)
         bytes += incoming
@@ -281,7 +318,7 @@ async function exportChat(input: ChatWorkerInput) {
       if (prepareImages) reportStep('media_files', mediaDuration, rendered, mediaStarted !== undefined)
       reportStep('render_write', elapsed - mediaDuration, rendered, failed)
     }
-    parentPort?.postMessage({ type: 'progress', count })
+    parentPort?.postMessage({ type: 'progress', count, total_count: Math.max(totalCount, count) })
     if (!page.has_more || !page.last) break
     before = page.last
   }
@@ -309,8 +346,7 @@ async function exportChat(input: ChatWorkerInput) {
       const output = createWriteStream(input.target, { flags: 'wx' })
       archive.on('error', error => output.destroy(error))
       const done = pipeline(archive.outputStream, output)
-      const list = parts.map(part => `<li><a href="${part.name}">${escaped(part.label)}</a></li>`).join('')
-      archive.addBuffer(Buffer.from(shell(input.title, `<header><h1>${escaped(input.title)}</h1><p>${escaped(input.scope)} · ${count} 条</p></header><ul>${list}</ul>`)), 'index.html')
+      archive.addBuffer(Buffer.from(archiveIndex(input, parts, count)), 'index.html')
       for (const part of parts) archive.addFile(join(input.scratch, part.name), part.name)
       for (const [entry, path] of media) archive.addFile(path, entry)
       if (containsEmojiAssets) archive.addBuffer(Buffer.from('文字表情 PNG 来自导出者提供的本机素材。原图版权归各自权利人。\n'), 'resource/text-emoji/README.txt')

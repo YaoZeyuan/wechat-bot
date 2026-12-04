@@ -17,8 +17,12 @@ export function messageAuthor(row: Message) {
 }
 
 export function summaryMessage(row: Message) {
-  const text = messageText(row)
   const stamp = new Date(row.timestampMs + 8 * 3600 * 1000).toISOString().slice(0, 19).replace('T', ' ')
+  return `### ${messageAuthor(row)} · ${stamp}\n\n${transcriptDetails(row)}\n`
+}
+
+export function transcriptDetails(row: Message) {
+  const text = messageText(row)
   const detail = 'link' in row && record(row.link)
     ? [`[链接] ${row.link.title || '网页链接'}`, '', String(row.link.description ?? ''), '', `<${row.link.url}>`].join('\n')
     : 'file_name' in row && row.file_name ? `[文件] ${row.file_name}`
@@ -28,5 +32,11 @@ export function summaryMessage(row: Message) {
     const marker = '>'.repeat(index + 1)
     return (label + item.text).split('\n').map(line => `${marker} ${line}`)
   }).join('\n')
-  return `### ${messageAuthor(row)} · ${stamp}\n\n${detail}${quotes ? '\n\n' + quotes : ''}\n`
+  const forwarded = (row.forwarded ?? []).map(item => {
+    const indentation = '  '.repeat(Math.max(0, item.depth - 1))
+    const header = [item.sender, item.time].filter(Boolean).join(' · ')
+    const quoted = item.quotes.map(quote => `> ${[quote.sender, quote.text].filter(Boolean).join('：')}`)
+    return [header, item.text, ...quoted].filter(Boolean).join('\n').split('\n').map(line => indentation + line).join('\n')
+  }).filter(Boolean).join('\n\n')
+  return [detail, quotes, forwarded].filter(Boolean).join('\n\n')
 }

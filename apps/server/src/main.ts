@@ -13,12 +13,13 @@ import { RuntimeLogService } from './observability/runtime-logs.js'
 import { workspaceWebDist } from './paths.js'
 import { MAX_SENDER_ASSET } from './sender/sender-job-types.js'
 import { ReaderError } from './shared/input.js'
+import { verificationRoute } from './reader/recent-history-routes.js'
 import type { ServerSettings } from './shared/server-settings.js'
 
 const LOOPBACK = '127.0.0.1'
 const LOOPBACK_AUTHORITY = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i
 const SPA_ROUTES = new Set([
-  '/', '/setup', '/history', '/history-check', '/moments', '/troubleshooting', '/rules', '/group', '/plugins',
+  '/', '/setup', '/service', '/history', '/history-check', '/moments', '/troubleshooting', '/rules', '/group', '/plugins',
   '/sender', '/sender-history', '/runtime-logs', '/wireless-debug',
 ])
 
@@ -77,7 +78,7 @@ function loopbackOnly(request: Request, response: Response, next: NextFunction) 
   next()
 }
 
-export async function startServer(settings = environmentSettings(), { forceCloseConnections = false } = {}) {
+export async function startServer(settings = environmentSettings(), { forceCloseConnections = false, verificationOnly = false } = {}) {
   mkdirSync(settings.dataDir, { recursive: true })
   const logs = new RuntimeLogService(settings.dataDir)
   const startedAt = performance.now()
@@ -86,7 +87,7 @@ export async function startServer(settings = environmentSettings(), { forceClose
   logs.lifecycle({ ...startup, stage: '开始启动服务', status: 'running' })
   let app: NestExpressApplication
   try {
-    app = await NestFactory.create<NestExpressApplication>(AppModule.forSettings(settings, logs), {
+    app = await NestFactory.create<NestExpressApplication>(AppModule.forSettings(settings, logs, verificationOnly), {
       bodyParser: false, logger: false, abortOnError: false, forceCloseConnections,
     })
   } catch (error) {
@@ -97,6 +98,15 @@ export async function startServer(settings = environmentSettings(), { forceClose
   app.disable('x-powered-by')
   app.use(logs.middleware)
   app.use(loopbackOnly)
+  if (verificationOnly) {
+    app.use((request: Request, response: Response, next: NextFunction) => {
+      if (!verificationRoute(request.method, request.path)) {
+        response.status(404).json({ detail: '此入口只提供本机读取验证' })
+      } else if (request.path === '/') {
+        response.redirect('/history-check')
+      } else next()
+    })
+  }
   app.use('/mcp', express.raw({ type: 'application/json', limit: 64 * 1024 }))
   const rawAsset = express.raw({ type: () => true, limit: MAX_SENDER_ASSET })
   const senderJson = express.json({ limit: '6mb' })

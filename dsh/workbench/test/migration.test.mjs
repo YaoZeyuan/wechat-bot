@@ -82,7 +82,7 @@ test('DSH starts the built workbench, serves its pages and loopback MCP, then re
   assert.equal(health.runtime, 'node')
 
   const index = await readFile(join(runtime.webDist, 'index.html'), 'utf8')
-  for (const route of ['/history?session=fixture%40chatroom', '/moments', '/setup', '/runtime-logs']) {
+  for (const route of ['/history?session=fixture%40chatroom', '/moments', '/setup', '/service', '/runtime-logs']) {
     const response = await fetch(running.url + route, { signal: timeout() })
     assert.equal(response.status, 200, route)
     assert.equal(await response.text(), index)

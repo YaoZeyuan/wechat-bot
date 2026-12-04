@@ -16,9 +16,9 @@ Node 桌面版用 Pino 生成结构化日志，排障字段对照 Python Server 
 
 `step_during_ms` 表示当前步骤耗时，`total_during_ms` 表示截至该步骤的链路累计耗时。导出和发送任务的累计耗时包含排队。日志中有 `count` 时，它表示当前步骤处理的数量。HTTP 正文长度来自可用的 `Content-Length`。
 
-在「业务记录」按事件名筛选，模型调用查 `model.complete`，插件预览与监听执行查 `user_plugin.preview` 和 `user_plugin.execute`，MCP 工具查 `mcp.query_group_history` 或 `mcp.query_group_member_history`。这些调用带有 `.request`、`.result` 或 `.error` 后缀。MCP 即使返回 HTTP `200`，工具也可能执行失败。最近 12 条链路的业务详情可在当前进程内展开。每条链路最多保留 2,000,000 字符，每个详情块最多 240,000 字符。
+在「业务记录」按事件名筛选，模型调用查 `model.complete`，插件预览与监听执行查 `user_plugin.preview` 和 `user_plugin.execute`，MCP 工具查 `mcp.query_group_history` 或 `mcp.query_group_member_history`，消息分库查询查 `sql.query`。这些调用带有 `.request`、`.result` 或 `.error` 后缀。MCP 即使返回 HTTP `200`，工具也可能执行失败。SQL 详情包含语句模板、绑定参数及消息编号、类型和时间的抽样结果。每条链路最多保留 2,000,000 字符，每个详情块最多 240,000 字符。
 
-摘要位于「运行位置」所示数据目录的 `logs/server.log`，每行是一条 JSON。队列达到 1,000 条或最早一条等待满 5 秒时写盘，先满足的条件触发。正常退出会提交剩余记录。每份日志以 5 MiB 为轮转目标，保留四个备份。重启后仍可查询留存的摘要。请在本机查看业务详情，其中的模型输入、输出和插件参数可能含聊天内容。
+摘要位于「运行位置」所示数据目录的 `logs/server.log`，每行是一条 JSON。业务详情保存在同一数据目录的 `logs/node-business/index.sqlite`，可在重启后按链路查询最近 30 天的记录。两类队列分别在达到 1,000 条或最早一条等待满 5 秒时写盘，先满足的条件触发。正常退出会提交剩余记录。摘要以 5 MiB 为轮转目标，保留四个备份。请在本机查看业务详情，其中的模型输入、输出和插件参数可能含聊天内容。
 
 下方的合成超时教程及业务原文字段描述对应 Python 工作台。
 

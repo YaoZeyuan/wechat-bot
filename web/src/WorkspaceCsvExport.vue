@@ -1,20 +1,22 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { downloadRoster, ExportRequestError, submitRosterExport } from './workspaceExports'
-import { dshExportGuidance, isDshWorkbench } from './dshWorkbench'
+import { dshExportGuidance, hasDshFileSave, isDshWorkbench } from './dshWorkbench'
 import TroubleshootingLink from './TroubleshootingLink.vue'
+import WorkspaceExportSave from './WorkspaceExportSave.vue'
+import { saveWorkspaceFile } from './workspaceFileSave'
 
 const props = defineProps<{ accountRef: string; groupId?: string }>()
 const busy = ref(false)
 const error = ref('')
-const ready = ref(false)
+const readyJobId = ref('')
 const requestId = ref<string>()
 let request: AbortController | undefined
 
 function cancel() {
   request?.abort()
   error.value = ''
-  ready.value = false
+  readyJobId.value = ''
   requestId.value = undefined
   busy.value = false
 }
@@ -24,17 +26,20 @@ onBeforeUnmount(cancel)
 
 async function exportCsv() {
   if (!props.accountRef || busy.value) return
+  const { accountRef, groupId } = props
   const scope = request = new AbortController()
   busy.value = true
   error.value = ''
-  ready.value = false
+  readyJobId.value = ''
   requestId.value = undefined
   try {
     if (isDshWorkbench) {
-      await submitRosterExport(props.accountRef, props.groupId, scope.signal)
-      if (!scope.signal.aborted) ready.value = true
+      const job = await submitRosterExport(accountRef, groupId, scope.signal)
+      if (scope.signal.aborted) return
+      readyJobId.value = job.id
+      if (hasDshFileSave) void saveWorkspaceFile(job.id, accountRef)
     } else {
-      await downloadRoster(props.accountRef, props.groupId, scope.signal)
+      await downloadRoster(accountRef, groupId, scope.signal)
     }
   } catch (cause) {
     if (!scope.signal.aborted) {
@@ -52,7 +57,10 @@ async function exportCsv() {
     <a-button :disabled="!accountRef" :loading="busy" size="small" @click="exportCsv">
       {{ groupId ? '导出群成员 CSV' : '导出联系人 CSV' }}
     </a-button>
-    <span v-if="ready" role="status">CSV 已生成。{{ dshExportGuidance }}</span>
+    <template v-if="readyJobId">
+      <span role="status">CSV 已生成。{{ hasDshFileSave ? '' : dshExportGuidance }}</span>
+      <WorkspaceExportSave v-if="hasDshFileSave" :job-id="readyJobId" :account-ref="accountRef" format="csv" />
+    </template>
     <span v-if="error" role="alert">{{ error }}
       <TroubleshootingLink :area="groupId ? 'members-export' : 'contacts-export'" :detail="error" :session-id="groupId" :request-id="requestId" />
     </span>

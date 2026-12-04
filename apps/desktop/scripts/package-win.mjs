@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import builder from 'electron-builder'
+import { verifyPackagedWxgfDecoder } from '../../server/dist/messages/wxgf-image.js'
 
 const desktop = fileURLToPath(new URL('../', import.meta.url))
 const root = resolve(desktop, '../..')
@@ -74,6 +75,7 @@ async function packageWindows(serverRuntime) {
         shippedImport.resolve('@nestjs/core')
         shippedImport.resolve('koffi')
         await Promise.all([
+          verifyPackagedWxgfDecoder(shippedServer),
           access(join(shippedModules, 'better-sqlite3-multiple-ciphers', 'prebuilds', 'win32-x64.node')),
           access(join(shippedModules, '@wechat-bot', 'builtin-plugins', 'dist', 'index.mjs')),
           ...['virtual-list.js', 'image-preview.js', 'image-preview.css'].map(filename =>
