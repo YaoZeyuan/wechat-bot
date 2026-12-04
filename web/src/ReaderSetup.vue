@@ -142,7 +142,7 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
     activeAccount.value = result.selected
     note.value = result.note ?? ''
     refreshedAt.value = result.refreshed_at ?? null
-    if (result.items.length && (force || prepare === true)) {
+    if (result.items.length && (force || prepare === true || (prepare === 'auto' && result.selected && !result.selected.keys_available))) {
       busy.value = 'keys'
       try {
         const initialized = await api.refreshLocalReaderKeys(force)
@@ -170,11 +170,22 @@ async function discoverAccounts(prepare: boolean | 'auto' = false, force = false
 
 async function applySelection(candidate: LocalReaderAccount) {
   begin('select')
-  const selection = await api.selectLocalReaderAccount(candidate)
+  let preparationNote = ''
+  let selection = await api.selectLocalReaderAccount(candidate)
   clearHistoryWorkspace()
   setReaderAccount(selection)
   if (disposed) return
   activeAccount.value = selection
+  if (!selection.keys_available) {
+    begin('keys')
+    const initialized = await api.refreshLocalReaderKeys()
+    preparationNote = initialized.note ?? ''
+    const latest = await refreshReaderContext(true)
+    selection = latest.selected ?? selection
+    activeAccount.value = selection
+    accounts.value = latest.items
+    setReaderAccount(selection)
+  }
   accounts.value = accounts.value.map(item => readerIdentity(item) === readerIdentity(selection) ? selection : item)
   checked.value = false
   readinessError.value = ''
@@ -183,7 +194,7 @@ async function applySelection(candidate: LocalReaderAccount) {
   previewError.value = ''
   previewWarnings.value = []
   warnings.value = []
-  note.value = props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'
+  note.value = [preparationNote, props.standalone ? '' : '读取账号已切换。群与插件配置是本机共享设置，请核对后再启动监听。'].filter(Boolean).join(' ')
   switchTarget.value = null
   await checkAccount(selection)
 }
@@ -294,7 +305,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
       <h2>准备开始</h2>
       <p>查看聊天：在 Windows 微信登录测试小号，并等待本地数据准备完成。已有有效缓存时，也可浏览离线记录。</p>
       <p>机器人回复：还需要连接测试手机、配置发送服务和群插件，再到「群机器人」启动监听。读取账号、机器人身份和手机登录账号需要分别核对。</p>
-      <p v-if="supportsImport">在桌面版选择账号的数据目录和已有的逐库密钥 JSON，即可开始只读验证。</p>
+      <p v-if="supportsImport">首次准备数据会尝试读取当前登录账号的逐库密钥，并保存到本机供后续复用。也可选择数据目录和已有的逐库密钥 JSON 进行导入。</p>
       <p v-else>开发环境可在项目根目录运行 <code>pnpm dev:server</code>。完整安装步骤见项目 README。</p>
       <RouterLink v-if="!standalone" to="/wireless-debug">前往设备连接 →</RouterLink>
     </section>
@@ -346,8 +357,8 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           <p v-if="busy" class="elapsed" role="status">{{ stage }} · 已等待 {{ elapsed }} 秒<span v-if="busy === 'keys'">，首次准备可能需要一分钟以上</span></p>
           <div v-if="!busy || busy === 'recent'" class="readiness-actions">
             <RouterLink v-if="canBrowse && !standalone" to="/history" class="primary-link">进入聊天记录 <span aria-hidden="true">→</span></RouterLink>
-            <a-button v-if="activeAccount && !canBrowse && supportsImport" type="primary" :disabled="!!busy" @click="openImport">导入密钥清单</a-button>
-            <a-button v-if="activeAccount && !canBrowse && !supportsImport" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
+            <a-button v-if="activeAccount && !canBrowse && supportsImport" :disabled="!!busy" @click="openImport">导入密钥清单</a-button>
+            <a-button v-if="activeAccount && !canBrowse" type="primary" :disabled="!!busy" @click="discoverAccounts(true)">准备 / 重试读取</a-button>
             <a-button v-if="canBrowse" :disabled="!!busy" @click="checkAccount(activeAccount!)">重新验证当前账号</a-button>
           </div>
         </div>
@@ -384,7 +395,7 @@ onUnmounted(() => { disposed = true; window.clearInterval(clock) })
           </ol>
           </details>
         </section>
-        <details v-if="!supportsImport" class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表只更新账号资料；当前账号读取失败时，可复用已保存密钥重试准备。仍然失败时再重新获取，不会重启或操作微信界面。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
+        <details class="diagnostic"><summary>读取诊断与恢复</summary><p>刷新账号列表会更新账号资料与登录标记。当前账号读取失败时，可复用已保存密钥重试准备，或重新获取缺失密钥。</p><div class="row"><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true)">重试准备当前账号</a-button><a-button :disabled="!!busy || !accounts.length" @click="discoverAccounts(true, true)">重新获取密钥</a-button></div></details>
       </section>
     </div>
     <p class="setup-footnote">群与插件配置由本机共享。切换账号后，请重新核对机器人身份和运行条件。</p>

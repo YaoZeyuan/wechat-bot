@@ -7,6 +7,7 @@ import { zstdDecompressSync } from 'node:zlib'
 import type { Response } from 'express'
 import { ReaderState, serverSettings, type ServerSettings } from './reader-state.js'
 import { ReaderError, record, type SqlcipherReader } from './sqlcipher-reader.js'
+import { ensureImageKeys } from './image-keys.js'
 
 const IMAGE_LIMIT = 64 * 1024 * 1024
 const V1 = Buffer.from([7, 8, 86, 49, 8, 7])
@@ -98,6 +99,14 @@ function imageKeys(dataDir: string, account: string): ImageKeys {
   } catch {
     return {}
   }
+}
+
+function derivedImageKeys(reader: SqlcipherReader, dataDir: string) {
+  const keys = ensureImageKeys(reader, dataDir, (sample, candidate) => !!decodeImage(sample, {
+    aes: Buffer.from(candidate.image_aes_key, 'ascii'), xor: candidate.image_xor_key,
+  }))
+  return { ...(keys.image_aes_key ? { aes: Buffer.from(keys.image_aes_key, keys.image_aes_key.length === 32 ? 'hex' : 'ascii') } : {}),
+    ...(keys.image_xor_key !== undefined ? { xor: keys.image_xor_key } : {}) }
 }
 
 function xmlDigests(raw: unknown, tag: 'img' | 'videomsg') {
@@ -195,12 +204,21 @@ function batchResourceDigests(reader: SqlcipherReader, session: string, rows: Me
 export function messageImageBatch(reader: SqlcipherReader, dataDir: string, session: string) {
   const root = parse(reader.root).base.toLowerCase() === 'db_storage' ? dirname(reader.root) : reader.root
   const hash = createHash('md5').update(session).digest('hex')
-  const keys = imageKeys(dataDir, reader.account)
+  let keys = imageKeys(dataDir, reader.account)
+  let attemptedDerivation = false
   return (rows: Map<string, MediaRow>) => {
     const digests = batchResourceDigests(reader, session, [...rows.values()])
     return (messageId: string) => {
       const row = rows.get(messageId)
-      return row ? readImageRow(root, hash, keys, row, () => digests.get(`${row.localId}:${row.stamp}`) ?? '') : undefined
+      if (!row) return undefined
+      const digest = () => digests.get(`${row.localId}:${row.stamp}`) ?? ''
+      let result = readImageRow(root, hash, keys, row, digest)
+      if (!result && !attemptedDerivation && (!keys.aes || keys.xor === undefined)) {
+        attemptedDerivation = true
+        keys = { ...keys, ...derivedImageKeys(reader, dataDir) }
+        result = readImageRow(root, hash, keys, row, digest)
+      }
+      return result
     }
   }
 }
@@ -222,9 +240,14 @@ export function readMessageImage(reader: SqlcipherReader, dataDir: string, sessi
   if (!row || typeof row.local_type !== 'bigint' || typeof row.create_time !== 'bigint'
       || Number(BigInt.asUintN(32, row.local_type)) !== requestedType) return undefined
   const stamp = row.create_time
-  return readImageRow(root, hash, imageKeys(dataDir, reader.account), {
+  const mediaRow = {
     localId, type: requestedType, stamp, content: row.message_content, alternate: row.compress_content, packed: row.packed_info_data,
-  }, () => resourceDigest(reader, session, localId, stamp))
+  }
+  const keys = imageKeys(dataDir, reader.account)
+  const result = readImageRow(root, hash, keys, mediaRow, () => resourceDigest(reader, session, localId, stamp))
+  if (result || (keys.aes && keys.xor !== undefined)) return result
+  return readImageRow(root, hash, { ...keys, ...derivedImageKeys(reader, dataDir) }, mediaRow,
+    () => resourceDigest(reader, session, localId, stamp))
 }
 
 function readImageRow(root: string, hash: string, keys: ImageKeys, row: MediaRow, resourceDigestForRow: () => string): ImageFile | undefined {

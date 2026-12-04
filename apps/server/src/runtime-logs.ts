@@ -29,6 +29,7 @@ const knownSteps = new Map([
   ['shard_query_decode', '分库查询与解码'], ['sender_profiles', '读取发送者资料'],
   ['verify_query_account', '核对查询账号'], ['media', '解析媒体'],
   ['avatar_links', '生成头像链接'], ['verify_response_account', '核对响应账号'],
+  ['key_refresh', '准备账号密钥'],
 ])
 const exportStages = { queued: '已排队', running: '开始导出', completed: '导出完成', cancelled: '导出已取消', failed: '导出失败' } as const
 type ExportStage = keyof typeof exportStages

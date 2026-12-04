@@ -67,7 +67,7 @@ export class ReaderController {
 
   @Post('reader/local-accounts/refresh')
   @HttpCode(200)
-  refreshAccounts() { return this.state.list(true) }
+  refreshAccounts() { return this.state.refreshAccounts() }
 
   @Get('reader/local-account/check')
   checkAccount() { return this.state.check() }
@@ -77,7 +77,15 @@ export class ReaderController {
 
   @Post('reader/local-keys/refresh')
   @HttpCode(200)
-  refreshLocalKeys() { return this.state.refreshKeys() }
+  async refreshLocalKeys(@Query('force') force: unknown) {
+    if (force !== undefined && !['true', 'false', '1', '0'].includes(String(force))) throw new ReaderError(422, 'force 必须是布尔值')
+    const started = performance.now()
+    try {
+      return await this.state.refreshKeys(force === 'true' || force === '1')
+    } finally {
+      this.logs.step('key_refresh', started)
+    }
+  }
 
   @Get('reader/history/details')
   details(@Query('session_id') sessionId: unknown, @Query('account_ref') accountRef: unknown) {

@@ -1,6 +1,6 @@
 {
   "name": "@wechat-bot/desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "微信工作台",

@@ -93,11 +93,19 @@ async function buildFixture(parent) {
   return { manifestPath, root }
 }
 
-async function boot(directory, webDist) {
+async function boot(directory, webDist, attempt = 0) {
   const app = await startServer({ dataDir: directory, port: 0, webDist })
   const { port, address } = app.getHttpServer().address()
   assert.equal(address, '127.0.0.1')
-  return { app, base: `http://127.0.0.1:${port}` }
+  const base = `http://127.0.0.1:${port}`
+  try {
+    await fetch(base + '/api/health')
+  } catch (error) {
+    await app.close()
+    if (error.cause?.message === 'bad port' && attempt < 4) return boot(directory, webDist, attempt + 1)
+    throw error
+  }
+  return { app, base }
 }
 
 function rpc(base, method, params = {}, headers = {}) {
@@ -140,11 +148,15 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   await mkdir(webDist)
   await writeFile(join(webDist, 'index.html'), '<!doctype html><title>workspace fixture</title>')
   const data = join(workspace, 'data')
+  const previousWechatDirectory = process.env.WECHAT_DATA_DIR
+  process.env.WECHAT_DATA_DIR = join(workspace, 'empty-wechat-data')
   process.env.WECHAT_BOT_DATA_DIR = data
   let instance
   t.after(async () => {
     await instance?.app.close()
     delete process.env.WECHAT_BOT_DATA_DIR
+    if (previousWechatDirectory === undefined) delete process.env.WECHAT_DATA_DIR
+    else process.env.WECHAT_DATA_DIR = previousWechatDirectory
     await rm(workspace, { recursive: true, force: true })
   })
   const fixture = await buildFixture(workspace)
@@ -179,6 +191,12 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   base = instance.base
   assert.equal((await (await fetch(`${base}/api/reader/local-accounts`)).json()).selected.account_ref, selected.account_ref)
   assert.equal((await fetch(`${base}/api/reader/local-account/check`)).status, 200)
+  const keyRefresh = await fetch(`${base}/api/reader/local-keys/refresh`, { method: 'POST' })
+  const keyState = await keyRefresh.json()
+  assert.equal(keyRefresh.status, 200, JSON.stringify(keyState))
+  assert.equal(keyState.scanned, false)
+  assert.equal(keyState.accounts[0].missing_databases, 0)
+  assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
   const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
   assert.deepEqual(groups.items.map(row => row.id), [group])
   const recent = await (await fetch(`${base}/api/reader/recent?limit=2`)).json()

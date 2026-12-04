@@ -19,6 +19,7 @@
     "@wechat-bot/builtin-plugins": "workspace:*",
     "better-sqlite3-multiple-ciphers": "13.2.0",
     "express": "5.2.1",
+    "koffi": "3.4.0",
     "qrcode": "1.5.4",
     "reflect-metadata": "0.2.2",
     "rxjs": "7.8.2",

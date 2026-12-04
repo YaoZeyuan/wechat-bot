@@ -72,6 +72,7 @@ async function packageWindows(serverRuntime) {
         })
         const shippedImport = createRequire(join(shippedServer, 'package.json'))
         shippedImport.resolve('@nestjs/core')
+        shippedImport.resolve('koffi')
         await Promise.all([
           access(join(shippedModules, 'better-sqlite3-multiple-ciphers', 'prebuilds', 'win32-x64.node')),
           access(join(shippedModules, '@wechat-bot', 'builtin-plugins', 'dist', 'index.mjs')),
@@ -79,6 +80,21 @@ async function packageWindows(serverRuntime) {
             access(join(shippedServer, 'assets', 'archive', filename))
           ),
         ])
+        if (process.platform === 'win32') {
+          const checked = spawnSync(join(appOutDir, 'wechat-bot.exe'), [
+            join(desktop, 'scripts', 'check-native-ffi.cjs'), shippedServer, '--self-contained',
+          ], {
+            env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+            windowsHide: true,
+            timeout: 15000,
+            encoding: 'utf8',
+          })
+          if (checked.error || checked.status !== 0) {
+            throw new Error('安装包中的 Windows API 运行时加载校验失败。')
+          }
+          const summary = JSON.parse(checked.stdout.trim())
+          if (!summary.windows_ffi) throw new Error('安装包中的 Windows API 校验未返回结果。')
+        }
       },
       extraResources: [
         { from: serverRuntime, to: 'server', filter: ['dist/**/*', 'assets/**/*', 'package.json'] },
@@ -121,6 +137,8 @@ try {
   const entries = [
     ['@nestjs/core', stagedImport.resolve('@nestjs/core')],
     ['better-sqlite3-multiple-ciphers', stagedImport.resolve('better-sqlite3-multiple-ciphers')],
+    ['koffi', stagedImport.resolve('koffi')],
+    ['@koromix/koffi-win32-x64', createRequire(stagedImport.resolve('koffi')).resolve('@koromix/koffi-win32-x64')],
     ['@wechat-bot/builtin-plugins', join(serverRuntime, 'node_modules', '@wechat-bot', 'builtin-plugins', 'dist', 'index.mjs')],
   ]
   for (const [dependency, filename] of entries) {

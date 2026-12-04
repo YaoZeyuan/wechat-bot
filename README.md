@@ -13,7 +13,7 @@ pnpm test
 pnpm package:win
 ```
 
-x64 安装包生成在 `apps/desktop/artifacts/`。启动后从「账号与读取」导入已有逐库密钥清单和数据目录。本机 MCP 默认地址为 `http://127.0.0.1:8000/mcp`。旧版服务占用该端口时，先结束旧版，或在启动前用 `WECHAT_BOT_PORT` 指定其他端口。旧配置可按[演练说明](apps/desktop/README.md)用离线备份验证。
+x64 安装包生成在 `apps/desktop/artifacts/`。Windows 微信登录后，从「账号与读取」准备数据，单账号自动选中，多账号可选择。密钥验证通过后按账号保存在本机，后续复用，也支持导入已有逐库清单。数据目录可用 `WECHAT_DATA_DIR` 指定。本机 MCP 默认地址为 `http://127.0.0.1:8000/mcp`。旧版服务占用该端口时，先结束旧版，或在启动前用 `WECHAT_BOT_PORT` 指定其他端口。旧配置可按[演练说明](apps/desktop/README.md)用离线备份验证。
 
 桌面版正分阶段迁移。验收范围及剩余事项见[任务 7](plan/任务列表/任务7-整体迁移为ts与electron方便分发/任务7-实施与验收计划.md)。下文保留 Python 版的操作说明，用于迁移对照。
 
