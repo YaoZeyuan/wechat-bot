@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
-import { runInNewContext } from 'node:vm'
+import { createContext, runInContext, runInNewContext } from 'node:vm'
 
 const client = await readFile(new URL('../dist/desktop/client.js', import.meta.url), 'utf8')
 const turn = () => new Promise((resolve) => setImmediate(resolve))
@@ -118,6 +118,14 @@ function session(fetch, fileActions = {}) {
 const stopped = { status: 'stopped', requestedPort: 8000, checks: { listenerReady: false } }
 const running = { status: 'running', requestedPort: 8000, url: 'http://127.0.0.1:8000', checks: { listenerReady: true } }
 
+test('reloading the classic desktop script registers the new revision in the same window', () => {
+  const ids = []
+  const page = createContext({ window: { __ModuleLoader__: { load(entry) { ids.push(entry.id) } } } })
+  runInContext(client, page)
+  runInContext(client, page)
+  assert.deepEqual(ids, ['dsh-wechat-workbench-desktop', 'dsh-wechat-workbench-desktop'])
+})
+
 test('the standalone sidebar row opens a project tab and has an accessible collapsed button', t => {
   const renderer = session(() => assert.fail('navigation should not contact the service'))
   t.after(renderer.dispose)
@@ -205,6 +213,70 @@ test('the same tab opens the workbench on startup and restores its settings on s
   await turn()
   assert.equal(requests.at(-1).path, '/wechat-workbench/stop')
   assert.equal(button(renderer.view(), '启动服务').props.disabled, false)
+})
+
+test('the stopped and failed panels can open and refresh logs without launching a second service', async t => {
+  const requests = []
+  const failed = { ...stopped, status: 'failed', error: '端口 8000 已被占用' }
+  let snapshot = stopped
+  let logs = []
+  const renderer = session(async (path, options) => {
+    requests.push(path)
+    if (path.endsWith('/status')) return Response.json(snapshot)
+    if (path.endsWith('/start')) return Response.json(snapshot = failed)
+    assert.equal(path, '/wechat-workbench/logs')
+    assert.equal(options.cache, 'no-store')
+    assert.equal(options.credentials, 'same-origin')
+    return Response.json({ items: logs })
+  })
+  t.after(renderer.dispose)
+  renderer.view()
+  await turn()
+  const initial = renderer.view()
+  assert.equal(button(initial, '启动服务').props.disabled, false)
+  assert.equal(find(initial, node => node?.type === 'input').props.value, '8000')
+  button(initial, '运行日志').props.onClick()
+  renderer.view()
+  await turn()
+  assert.match(text(renderer.view()), /暂无运行日志/)
+  button(renderer.view(), '返回服务控制').props.onClick()
+  button(renderer.view(), '启动服务').props.onClick()
+  await turn()
+  logs = [{ source: 'plugin', timestamp: '2026-12-20T10:00:00.000Z', level: 'error', message: failed.error }]
+  const failure = renderer.view()
+  assert.match(text(failure), /启动或运行失败/)
+  button(failure, '查看运行日志').props.onClick()
+  renderer.view()
+  await turn()
+  assert.match(text(renderer.view()), /工作台插件错误端口 8000 已被占用/)
+  logs.push({ ...logs[0], source: 'server', message: '监听端口失败 · EADDRINUSE' })
+  button(renderer.view(), '刷新日志').props.onClick()
+  renderer.view()
+  await turn()
+  assert.match(text(renderer.view()), /本机服务错误监听端口失败 · EADDRINUSE/)
+  button(renderer.view(), '服务控制').props.onClick()
+  assert.equal(button(renderer.view(), '启动服务').props.disabled, false)
+  assert.equal(requests.filter(path => path.endsWith('/start')).length, 1)
+})
+
+test('status and log request failures leave the panel diagnostics and log location accessible', async t => {
+  const renderer = session(async path => {
+    const status = path.endsWith('/status') ? 500 : 503
+    return Response.json({ error: '接口异常' }, { status })
+  })
+  t.after(renderer.dispose)
+  renderer.view()
+  await turn()
+  const failure = renderer.view()
+  assert.match(text(failure), /状态暂不可读/)
+  assert.equal(button(failure, '启动服务').props.disabled, true)
+  button(failure, '运行日志').props.onClick()
+  renderer.view()
+  await turn()
+  const panel = renderer.view()
+  assert.match(text(panel), /控制页错误读取服务状态失败.*HTTP 500/)
+  assert.match(text(panel), /无法更新日志.*HTTP 503.*server\.log/)
+  assert.equal(button(panel, '刷新日志').props.disabled, false)
 })
 
 test('native-capable DSH opens the workbench with a host-issued save grant', async (t) => {

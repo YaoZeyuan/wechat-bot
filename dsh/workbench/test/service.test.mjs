@@ -148,6 +148,20 @@ test('distinguishes startup prerequisites with the failing path and filesystem c
   }
 })
 
+test('an early child failure reports the exit and Node error code without leaking stderr', async t => {
+  const { service, options } = await fixture(t)
+  await writeFile(options.entry, `
+    console.error('sensitive startup details')
+    await import('./missing-module.mjs')
+  `)
+  assert.equal((await service.start(0)).status, 'failed')
+  const logs = await service.logs()
+  assert.match(logs.items[0].message, /退出码 1.*ERR_MODULE_NOT_FOUND/)
+  assert.doesNotMatch(JSON.stringify(logs), /sensitive|missing-module/)
+  await service.stop()
+  assert.ok((await service.logs()).items.some(item => item.level === 'error'))
+})
+
 test('unload interrupts a startup in progress and prevents subsequent starts', async t => {
   const { service, launches } = await fixture(t, true)
   const starting = service.start(0)

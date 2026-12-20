@@ -4,8 +4,10 @@ import { access, mkdir, realpath, stat } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { NativeSaveBridge } from './native-save.js'
+import { readServerLogs } from './server-logs.js'
 
 type Status = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
+type PluginLog = { timestamp: string; level: 'info' | 'error'; message: string }
 
 export interface WorkbenchSnapshot {
   status: Status
@@ -33,6 +35,13 @@ interface OwnedChild {
 }
 
 const defaultPort = 8000
+const transitions = {
+  starting: '开始检查服务入口和数据目录',
+  running: '本机服务已就绪',
+  stopping: '正在停止本机服务',
+  stopped: '本机服务已停止',
+  failed: '本机服务运行失败',
+}
 
 async function readableFile(path: string) {
   const actual = await realpath(path)
@@ -80,9 +89,15 @@ function waitForExit(child: OwnedChild, durationMs: number): Promise<boolean> {
 function readyPort(child: OwnedChild, requestedPort: number, signal: AbortSignal): Promise<number> {
   return new Promise((resolvePort, reject) => {
     const process = child.process
+    // Errors loading Node modules can precede server.log. Only report the error code.
+    let startupStderr = ''
+    function onStderr(chunk: string) {
+      if (startupStderr.length < 8192) startupStderr += chunk.slice(0, 8192 - startupStderr.length)
+    }
     function cleanup() {
       process.off('message', onMessage)
       process.off('close', onClose)
+      process.stderr?.off('data', onStderr).resume()
       signal.removeEventListener('abort', onAbort)
     }
     function fail(message: string) {
@@ -90,7 +105,9 @@ function readyPort(child: OwnedChild, requestedPort: number, signal: AbortSignal
       reject(new Error(message))
     }
     function onClose() {
-      fail('本机服务在就绪前退出。请核对插件安装与服务日志。')
+      const code = /\b(ERR_[A-Z0-9_]{1,60}|MODULE_NOT_FOUND|EACCES|EPERM|ENOENT|SyntaxError)\b/.exec(startupStderr)?.[1]
+      const reason = process.signalCode ?? '退出码 ' + process.exitCode
+      fail(`本机服务在就绪前退出（${[reason, code].filter(Boolean).join(' · ')}）。请查看运行日志。`)
     }
     function onAbort() {
       fail('等待本机服务就绪超时。')
@@ -114,6 +131,7 @@ function readyPort(child: OwnedChild, requestedPort: number, signal: AbortSignal
     }
     if (signal.aborted) return onAbort()
     if (child.exited) return onClose()
+    process.stderr?.setEncoding('utf8').on('data', onStderr)
     process.on('message', onMessage)
     process.once('close', onClose)
     signal.addEventListener('abort', onAbort, { once: true })
@@ -135,6 +153,7 @@ async function healthy(url: string, dataDir: string, signal: AbortSignal) {
 
 export class WorkbenchService {
   readonly #options: WorkbenchOptions
+  readonly #history: PluginLog[] = []
   readonly #pendingStarts = new Set<AbortController>()
   #queue: Promise<void> = Promise.resolve()
   #child?: OwnedChild
@@ -153,6 +172,21 @@ export class WorkbenchService {
 
   status(): WorkbenchSnapshot {
     return { ...this.#snapshot, checks: { ...this.#snapshot.checks } }
+  }
+
+  #record(message: string, level: PluginLog['level'] = 'info') {
+    this.#history.unshift({ timestamp: new Date().toISOString(), level, message })
+    if (this.#history.length > 50) this.#history.pop()
+  }
+
+  async logs() {
+    const server = await readServerLogs(this.#options.dataDir)
+    const items = [
+      ...this.#history.map(item => ({ ...item, source: 'plugin' })),
+      ...server.items.map(item => ({ ...item, source: 'server' })),
+    ]
+    items.sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    return { items, error: server.error }
   }
 
   nativeSave() {
@@ -187,6 +221,11 @@ export class WorkbenchService {
   }
 
   #set(status: Status, fields: { requestedPort?: number; url?: string; error?: string } = {}) {
+    if (status !== this.#snapshot.status || fields.error) {
+      const port = fields.requestedPort === 0 ? '自动选择端口' : fields.requestedPort && '端口 ' + fields.requestedPort
+      const message = [transitions[status], fields.url, port].filter(Boolean).join(' · ')
+      this.#record(fields.error ?? message, status === 'failed' ? 'error' : 'info')
+    }
     this.#snapshot = {
       status,
       requestedPort: fields.requestedPort ?? this.#snapshot.requestedPort,
@@ -204,7 +243,7 @@ export class WorkbenchService {
       cwd: dirname(entry),
       execPath: execPath ?? globalThis.process.execPath,
       execArgv: [],
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+      stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       windowsHide: true,
       env: {
         ...globalThis.process.env,
@@ -235,8 +274,9 @@ export class WorkbenchService {
         })
       }),
     }
-    // ChildProcess emits errors as well as close on spawn failure.
-    process.on('error', () => undefined)
+    process.on('error', (error: NodeJS.ErrnoException) => {
+      this.#record('服务子进程异常 · ' + (error.code ?? error.name), 'error')
+    })
     process.on('message', message => nativeSave.receive(message, result => {
       if (process.connected) process.send(result, () => undefined)
     }))
@@ -276,6 +316,7 @@ export class WorkbenchService {
     let signal: AbortSignal
     try {
       signal = AbortSignal.any([cancellation, AbortSignal.timeout(startupMs)])
+      this.#record('正在启动本机服务进程')
       child = this.#launch(serverEntry, requestedPort, lease)
     } catch {
       lease.close()
@@ -284,6 +325,7 @@ export class WorkbenchService {
     try {
       const port = await readyPort(child, requestedPort, signal)
       const url = `http://127.0.0.1:${port}`
+      this.#record('正在检查服务健康状态 · ' + url)
       if (!(await healthy(url, dataDir, signal)) || child.exited || signal.aborted) {
         throw new Error('本机服务健康检查失败。')
       }

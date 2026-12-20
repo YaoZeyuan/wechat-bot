@@ -41,11 +41,59 @@ test('exposes read-only service discovery and registers the control route withou
     webServer: { register(value) { route = value; return () => { released = true } } },
   })
   assert.equal(route.path, '/wechat-workbench')
+  assert.equal(route.auth, 'required')
   assert.equal(typeof route.handler, 'function')
   assert.deepEqual(Object.keys(capability), ['status'])
   assert.deepEqual(capability.status(), { status: 'stopped', requestedPort: 8000, checks: { listenerReady: false } })
   await shutdown()
   assert.equal(released, true)
+})
+
+test('DSH passes the authenticated owner to the panel, and missing or non-owner peers cannot read logs or start', async t => {
+  let route, dispose
+  const dataDir = await mkdtemp(join(tmpdir(), 'wechat-workbench-host-'))
+  apply({
+    connection: { admit() { assert.fail('WebServer already admitted this request') } },
+    provide() {},
+    effect(setup) { dispose = setup() },
+    webServer: { register(value) { route = value; return () => {} } },
+  }, { dataDir, runtimeDir: dataDir })
+  const server = createServer((request, response) => {
+    const kind = request.headers['x-test-peer']
+    return route.handler(request, response, kind ? { principal: { kind } } : undefined)
+  })
+  t.after(async () => {
+    server.close()
+    await dispose()
+    await rm(dataDir, { recursive: true, force: true })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const base = `http://127.0.0.1:${server.address().port}/wechat-workbench`
+  const owner = { 'x-test-peer': 'owner' }
+  const start = headers => fetch(base + '/start', {
+    method: 'POST', headers: { 'X-Wechat-Workbench': '1', 'Content-Type': 'application/json', ...headers }, body: '{}',
+  })
+  for (const headers of [{}, { 'x-test-peer': 'guest' }]) {
+    assert.equal((await fetch(base + '/status', { headers })).status, 403)
+    assert.equal((await fetch(base + '/logs', { headers })).status, 403)
+    assert.equal((await start(headers)).status, 403)
+  }
+  const status = await fetch(base + '/status', { headers: owner })
+  assert.equal(status.status, 200)
+  assert.deepEqual(await status.json(), { status: 'stopped', requestedPort: 8000, checks: { listenerReady: false } })
+  assert.equal((await fetch(base + '/logs', { headers: { ...owner, origin: 'https://outside.invalid' } })).status, 403)
+  assert.deepEqual(await (await fetch(base + '/logs', { headers: owner })).json(), { items: [] })
+  const failed = await (await start(owner)).json()
+  assert.equal(failed.status, 'failed')
+  assert.match(failed.error, /ENOENT/)
+  const logs = await fetch(base + '/logs', { headers: owner })
+  assert.equal(logs.headers.get('cache-control'), 'no-store')
+  const { items } = await logs.json()
+  assert.equal(items[0].message, failed.error)
+  assert.equal(items[0].level, 'error')
+  assert.equal(items[0].source, 'plugin')
+  assert.match(items.at(-1).message, /开始检查/)
 })
 
 test('checks request locality and input before changing the service state', async t => {

@@ -12,14 +12,15 @@ export const inject = ['webServer', 'connection']
 const PATH = '/wechat-workbench'
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i
 const MAX_BODY_BYTES = 1024
-type Handler = (request: IncomingMessage, response: ServerResponse) => Promise<void>
+type Peer = { principal: { kind: string } }
+type Handler = (request: IncomingMessage, response: ServerResponse, peer?: Peer) => Promise<void>
 type Authorize = (request: IncomingMessage) => 401 | 403 | undefined
-type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status'> & Partial<Pick<WorkbenchService, 'nativeSave'>>
+type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status' | 'logs'> & Partial<Pick<WorkbenchService, 'nativeSave'>>
 type Context = {
-  connection: { requestRejection: Authorize }
+  connection: { requestRejection?: Authorize }
   provide(name: 'wechatWorkbench', value: Pick<Service, 'status'>): void
   webServer: {
-    register(route: { kind: 'prefix'; path: string; handler: Handler }): () => void
+    register(route: { kind: 'prefix'; path: string; auth: 'required'; handler: Handler }): () => void
   }
   effect(setup: () => () => Promise<void>): void
 }
@@ -109,15 +110,24 @@ async function nativeSaveControl(action: string, service: Service, request: Inco
   return json(response, 200, { ok: true })
 }
 
-export function createWorkbenchRoute(service: Service, requestRejection: Authorize): Handler {
-  return async (request, response) => {
+export function createWorkbenchRoute(service: Service, legacyAuthorize?: Authorize): Handler {
+  return async (request, response, peer) => {
     try {
       checkRequest(request)
-      const rejection = requestRejection(request)
-      if (rejection) throw httpError(rejection, '请在 DSH 中打开微信工作台面板')
+      // Older DSH hosts authenticate inside the handler and don't pass a Peer.
+      if (peer === undefined && legacyAuthorize) {
+        const rejection = legacyAuthorize(request)
+        if (rejection) throw httpError(rejection, '请在 DSH 中打开微信工作台面板')
+      } else if (peer?.principal?.kind !== 'owner') {
+        throw httpError(403, '仅允许 DSH 所有者操作微信工作台')
+      }
       const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
       if (request.method === 'GET' && path === PATH + '/status') {
         json(response, 200, service.status())
+        return
+      }
+      if (request.method === 'GET' && path === PATH + '/logs') {
+        json(response, 200, await service.logs())
         return
       }
       if (request.method === 'POST' && (path === PATH + '/start' || path === PATH + '/stop')) {
@@ -188,7 +198,8 @@ export function apply(ctx: Context, config: Config = {}) {
   ctx.provide('wechatWorkbench', { status: () => service.status() })
   ctx.effect(() => {
     const unregister = ctx.webServer.register({
-      kind: 'prefix', path: PATH, handler: createWorkbenchRoute(service, request => ctx.connection.requestRejection(request)),
+      kind: 'prefix', path: PATH, auth: 'required',
+      handler: createWorkbenchRoute(service, ctx.connection.requestRejection?.bind(ctx.connection)),
     })
     return async () => {
       unregister()

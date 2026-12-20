@@ -51,12 +51,18 @@ test('DSH starts the built workbench, serves its pages and loopback MCP, then re
   })
 
   apply({
-    connection: { requestRejection: request => request.headers['x-test-user'] === '1' ? undefined : 401 },
+    connection: {},
     provide(name, value) { assert.equal(name, 'wechatWorkbench'); discovery = value },
     effect(setup) { dispose = setup() },
     webServer: { register(route) { handler = route.handler; return () => {} } },
   }, { dataDir })
-  host = createServer(handler)
+  host = createServer((request, response) => {
+    if (request.headers['x-test-user'] !== '1') {
+      response.writeHead(401).end()
+      return
+    }
+    return handler(request, response, { principal: { kind: 'owner' } })
+  })
   host.listen(0, '127.0.0.1')
   await once(host, 'listening')
   const control = `http://127.0.0.1:${host.address().port}/wechat-workbench`
@@ -121,4 +127,9 @@ test('DSH starts the built workbench, serves its pages and loopback MCP, then re
   const log = await readFile(join(dataDir, 'logs', 'server.log'), 'utf8')
   assert.match(log, /"event":"server_startup"/)
   assert.match(log, /"event":"server_shutdown"/)
+  const logs = await fetch(control + '/logs', { headers: { 'X-Test-User': '1' }, signal: timeout() })
+  const { items } = await logs.json()
+  assert.ok(items.some(item => item.source === 'server' && item.message.includes('服务已开始监听')))
+  assert.ok(items.some(item => item.source === 'server' && item.message.includes('server_shutdown')))
+  assert.ok(items.some(item => item.source === 'plugin' && item.message.includes('本机服务已停止')))
 })

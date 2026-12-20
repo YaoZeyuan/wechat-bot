@@ -8,6 +8,18 @@ interface WechatWorkbenchSnapshot {
   checks: { listenerReady: boolean }
 }
 
+interface WechatWorkbenchLog {
+  timestamp: string
+  level: string
+  source: 'panel' | 'plugin' | 'server'
+  message: string
+}
+
+interface WechatWorkbenchLogs {
+  items: WechatWorkbenchLog[]
+  error?: string
+}
+
 interface WechatWorkbenchExport {
   id: string
   title: string
@@ -121,9 +133,19 @@ async function wechatWorkbenchRequest(path: string, signal: AbortSignal, body?: 
   const payload: unknown = await response.json().catch(() => undefined)
   if (!response.ok && !wechatWorkbenchSnapshot(payload)) {
     const error = wechatWorkbenchRecord(payload)?.error
-    throw new Error(typeof error === 'string' ? error : 'DSH 插件接口暂不可用。')
+    const message = typeof error === 'string' ? error : 'DSH 插件接口暂不可用。'
+    throw new Error(`${message}（HTTP ${response.status}）`)
   }
   return payload
+}
+
+function wechatWorkbenchLogs(value: unknown): WechatWorkbenchLogs {
+  const logs = wechatWorkbenchRecord(value)
+  if (!Array.isArray(logs?.items)) throw new Error('运行日志响应格式不正确。')
+  const items = logs.items.filter((item): item is WechatWorkbenchLog =>
+    (item?.source === 'plugin' || item?.source === 'server') && typeof item.message === 'string'
+    && typeof item.level === 'string' && typeof item.timestamp === 'string' && Number.isFinite(Date.parse(item.timestamp)))
+  return { items, error: typeof logs.error === 'string' ? logs.error : undefined }
 }
 
 function wechatWorkbenchExport(value: unknown): WechatWorkbenchExport | undefined {
@@ -157,6 +179,9 @@ const wechatWorkbenchCss = `
 .wxwb-nav-group{margin:0 0 20px}
 .wxwb-nav-group p{margin:0;padding:0 9px 7px;color:#a7c1b5;font-size:11px;font-weight:600}
 .wxwb-nav-item{display:block;padding:8px 9px;border-radius:7px;color:#e3ede6;font-size:13px}
+.wxwb-nav button{box-sizing:border-box;width:100%;background:none;border:0;text-align:left;cursor:pointer;font-family:inherit;line-height:inherit}
+.wxwb-nav button:hover{background:#295448}
+.wxwb-nav button:focus-visible{outline:2px solid #b6e1c6;outline-offset:1px}
 .wxwb-nav-item[aria-disabled="true"]{color:#a7bdb3}
 .wxwb-nav-item[aria-current="page"]{background:#d9efdf;color:#173f32;font-weight:650}
 .wxwb-panel{--wxwb-surface:#fff;--wxwb-border:#d4dfd6;--wxwb-text:#22332c;--wxwb-muted:#576d61;--wxwb-accent:#236750;--wxwb-error:#943932;box-sizing:border-box;overflow:auto;padding:24px 20px}
@@ -181,7 +206,16 @@ const wechatWorkbenchCss = `
 .wxwb-input{display:inline-flex;align-items:center;gap:8px}
 .wxwb-input input{color:var(--wxwb-text);background:var(--wxwb-surface);border:1px solid var(--wxwb-border);border-radius:8px;padding:7px 9px;width:82px}
 .wxwb-subtle{color:var(--wxwb-muted)}
-.wxwb-error{color:var(--wxwb-error)}
+.wxwb-error{color:var(--wxwb-error);overflow-wrap:anywhere}
+.wxwb-log-link{color:var(--wxwb-accent);background:none;border:0;padding:0;cursor:pointer;text-decoration:underline;text-underline-offset:3px}
+.wxwb-log-list{list-style:none;margin:0;padding:0;min-width:0;user-select:text}
+.wxwb-log-list li{padding:12px 0;overflow-wrap:anywhere}
+.wxwb-log-list li+li{border-top:1px solid var(--wxwb-border)}
+.wxwb-log-list li:first-child{padding-top:0}
+.wxwb-log-list li:last-child{padding-bottom:0}
+.wxwb-log-meta{display:flex;flex-wrap:wrap;gap:4px 12px;color:var(--wxwb-muted);font-size:12px;font-variant-numeric:tabular-nums;margin-bottom:4px}
+.wxwb-log-level{font-weight:600}
+.wxwb-log-level[data-level="warning"]{color:#855413}
 @media(max-width:620px){.wxwb-panel{padding-right:14px;padding-left:14px}.wxwb-card{padding:14px}}
 `
 
@@ -323,6 +357,12 @@ wechatWorkbenchLoader.load({
           const [actionError, setActionError] = useState<string | undefined>(undefined)
           const [action, setAction] = useState<'start' | 'stop' | undefined>(undefined)
           const [frame, setFrame] = useState<{ origin: string; src: string } | undefined>(undefined)
+          const [showLogs, setShowLogs] = useState(false)
+          const [logRevision, setLogRevision] = useState(0)
+          const [logs, setLogs] = useState<WechatWorkbenchLogs | undefined>(undefined)
+          const [logError, setLogError] = useState('')
+          const [loadingLogs, setLoadingLogs] = useState(false)
+          const [panelError, setPanelError] = useState<WechatWorkbenchLog | undefined>(undefined)
           const iframe = useRef<HTMLIFrameElement | null>(null)
           const editedPort = useRef(false)
           const inFlight = useRef(false)
@@ -330,7 +370,14 @@ wechatWorkbenchLoader.load({
 
           function showSnapshot(next: WechatWorkbenchSnapshot) {
             setState(next)
+            if (next.status === 'running') setShowLogs(false)
             if (!editedPort.current) setPort(String(next.requestedPort))
+          }
+
+          function requestFailure(operation: string, error: unknown) {
+            const message = wechatWorkbenchError(error)
+            setPanelError({ timestamp: new Date().toISOString(), level: 'error', source: 'panel', message: operation + ' · ' + message })
+            return message
           }
 
           useEffect(() => {
@@ -349,7 +396,7 @@ wechatWorkbenchLoader.load({
                 setConnectionError(undefined)
               } catch (error) {
                 if (!lifetime.signal.aborted && generation.current === revision) {
-                  setConnectionError(wechatWorkbenchError(error))
+                  setConnectionError(requestFailure('读取服务状态失败', error))
                 }
               } finally {
                 pending = false
@@ -379,7 +426,7 @@ wechatWorkbenchLoader.load({
               showSnapshot(next)
               setConnectionError(undefined)
             } catch (error) {
-              setActionError(wechatWorkbenchError(error))
+              setActionError(requestFailure(command === 'start' ? '启动请求失败' : '停止请求失败', error))
             } finally {
               inFlight.current = false
               setAction(undefined)
@@ -389,6 +436,22 @@ wechatWorkbenchLoader.load({
           const origin = state?.status === 'running' && state.checks.listenerReady ? state.url : undefined
           const status = action === 'start' ? 'starting' : action === 'stop' ? 'stopping' : state?.status
           const details = actionError ?? connectionError ?? state?.error
+          useEffect(() => {
+            if (!showLogs) return
+            const lifetime = new AbortController()
+            const signal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
+            setLoadingLogs(true)
+            setLogError('')
+            void wechatWorkbenchRequest('/logs', signal).then(wechatWorkbenchLogs).then(result => {
+              if (!lifetime.signal.aborted) setLogs(result)
+            }).catch(error => {
+              if (!lifetime.signal.aborted) setLogError(wechatWorkbenchError(error))
+            }).finally(() => {
+              if (!lifetime.signal.aborted) setLoadingLogs(false)
+            })
+            return () => lifetime.abort()
+          }, [showLogs, logRevision, status])
+
           useEffect(() => {
             if (!origin) {
               setFrame(undefined)
@@ -438,21 +501,52 @@ wechatWorkbenchLoader.load({
           const busy = status === 'starting' || status === 'stopping' || Boolean(origin)
           const statusText = connectionError ? '状态暂不可读' : origin ? '正在加载工作台'
             : status ? wechatWorkbenchMessages[status] : '正在读取状态'
+
+          function logPanel() {
+            const sources = { panel: '控制页', plugin: '工作台插件', server: '本机服务' }
+            const items = logs?.items.slice() ?? []
+            if (panelError) {
+              items.push(panelError)
+              items.sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+            }
+            return h('section', { className: 'wxwb-card', 'aria-label': '运行日志', 'aria-busy': loadingLogs },
+              h('div', { className: 'wxwb-row' },
+                h('button', { type: 'button', className: 'wxwb-log-link', onClick: () => setShowLogs(false) }, '返回服务控制'),
+                h('button', { type: 'button', className: 'wxwb-button', disabled: loadingLogs,
+                  onClick: () => setLogRevision(logRevision + 1) }, loadingLogs ? '刷新中…' : '刷新日志')),
+              logError ? h('p', { className: 'wxwb-error', role: 'alert' }, '无法更新日志。' + logError,
+                h('br', null), '服务日志默认位置为 %LOCALAPPDATA%\\wechat-bot\\dsh-workbench\\logs\\server.log') : null,
+              logs?.error ? h('p', { className: 'wxwb-error', role: 'alert' }, logs.error) : null,
+              logError && state?.error ? h('p', { className: 'wxwb-error' }, state.error) : null,
+              !items.length && logs && !loadingLogs && !logs.error && !logError
+                ? h('p', { className: 'wxwb-subtle' }, '暂无运行日志。') : null,
+              h('ol', { className: 'wxwb-log-list' }, ...items.map((item, index) => {
+                const failed = item.level === 'error' || item.level === 'critical'
+                return h('li', { key: item.timestamp + '-' + index },
+                  h('div', { className: 'wxwb-log-meta' },
+                    h('time', { dateTime: item.timestamp }, new Date(item.timestamp).toLocaleString('zh-CN', { hour12: false })),
+                    h('span', null, sources[item.source]),
+                    h('span', { className: 'wxwb-log-level' + (failed ? ' wxwb-error' : ''), 'data-level': item.level },
+                      failed ? '错误' : item.level === 'warning' ? '警告' : '信息')),
+                  h('p', null, item.message))
+              })))
+          }
+
+          const pageTitle = showLogs ? '运行日志' : '服务控制'
           return h('div', { className: 'wxwb-shell' },
             h('style', null, wechatWorkbenchCss),
             h('nav', { className: 'wxwb-nav', 'aria-label': '工作台导航' },
               h('div', { className: 'wxwb-brand' }, wechatWorkbenchTitle),
               ...wechatWorkbenchNavigation.map(({ label, items }) => h('section', { className: 'wxwb-nav-group', key: label },
                 h('p', null, label),
-                ...items.map(item => h('span', {
-                  key: item,
-                  className: 'wxwb-nav-item',
-                  ...(item === '服务控制' ? { 'aria-current': 'page' } : { role: 'link', 'aria-disabled': true }),
-                }, item))))),
+                ...items.map(item => item === '服务控制' || item === '运行日志'
+                  ? h('button', { key: item, className: 'wxwb-nav-item', type: 'button',
+                      'aria-current': item === pageTitle ? 'page' : undefined, onClick: () => setShowLogs(item === '运行日志') }, item)
+                  : h('span', { key: item, className: 'wxwb-nav-item', role: 'link', 'aria-disabled': true }, item))))),
             h('main', { className: 'wxwb-panel', 'aria-labelledby': 'wxwb-service-title' },
               h('div', { className: 'wxwb-body' },
-                h('h1', { id: 'wxwb-service-title' }, '服务控制'),
-                h('section', { className: 'wxwb-card', 'aria-label': '本机服务' },
+                h('h1', { id: 'wxwb-service-title' }, pageTitle),
+                showLogs ? logPanel() : h('section', { className: 'wxwb-card', 'aria-label': '本机服务' },
                   h('div', { className: 'wxwb-row' },
                     h('h2', null, '本机服务'),
                     h('span', { className: 'wxwb-status', role: 'status' },
@@ -474,8 +568,10 @@ wechatWorkbenchLoader.load({
                       disabled: !state || busy || Boolean(connectionError),
                       onClick: () => { void control('start') },
                     }, h('span', { className: 'wxwb-switch-track', 'aria-hidden': 'true' }), busy ? statusText : '启动服务')),
-                  details ? h('p', { role: 'alert', className: 'wxwb-error' }, details)
-                    : h('p', { className: 'wxwb-subtle' }, '服务启动后可浏览聊天记录和朋友圈。')))))
+                  h('div', { className: 'wxwb-row' },
+                    details ? h('p', { role: 'alert', className: 'wxwb-error' }, details)
+                      : h('p', { className: 'wxwb-subtle' }, '服务启动后可浏览聊天记录和朋友圈。'),
+                    h('button', { type: 'button', className: 'wxwb-log-link', onClick: () => setShowLogs(true) }, '查看运行日志'))))))
         }
       },
     }
