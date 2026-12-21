@@ -1,4 +1,5 @@
 import type { Forwarded, ForwardedRecord } from './api'
+import { webUrl } from './web-url.ts'
 
 export function recordTitle(record: ForwardedRecord) {
   const title = record.text.trim()
@@ -13,11 +14,28 @@ function isImage(entry: Forwarded) {
   return entry.kind === 'image' || !!entry.image_url || (!entry.kind && entry.text.startsWith('[图片]'))
 }
 
+function forwardedLink(entry: Forwarded) {
+  const url = webUrl(entry.url)
+  if (entry.kind !== 'link' && !url) return
+  const [title, ...rest] = entry.text.replace(/^(?:\[链接\]\s*)+/, '').trim().split(/\r?\n/)
+  const cover = entry.cover_url?.startsWith('/api/reader/recent/forwarded-image?') ? entry.cover_url : undefined
+  const description = rest.join('\n').trim()
+  if (url?.hostname === 'mp.weixin.qq.com') {
+    const article = {
+      ...(entry.article ?? { title: title || '', description, source: '' }),
+      url: url.href, cover: '', local_cover: cover,
+    }
+    return { href: url.href, title: article.title, description: article.description, article, cover }
+  }
+  return { href: url?.href, title: title || url?.href || '网页链接', description, cover }
+}
+
 export function recordSummary(record: ForwardedRecord) {
   const entries = record.forwarded ?? []
   return entries.slice(0, 3).map(entry => {
+    const link = forwardedLink(entry)
     const text = entry.kind === 'record' || entry.forwarded?.length ? '[聊天记录]'
-      : isImage(entry) ? '[图片]' : entry.text.replace(/\s+/g, ' ').trim()
+      : isImage(entry) ? '[图片]' : link ? '[链接] ' + link.title : entry.text.replace(/\s+/g, ' ').trim()
     return (entry.sender ? entry.sender + '：' : '') + text.slice(0, 150)
   }).join('\n') + (entries.length > 3 ? '…' : '')
 }
@@ -27,14 +45,6 @@ function splitTime(time: string) {
   return match
     ? { day: match[1] + '年' + Number(match[2]) + '月' + Number(match[3]) + '日', clock: match[4] || '' }
     : { day: '', clock: time }
-}
-
-function externalLink(value?: string) {
-  if (!value) return
-  try {
-    const url = new URL(value)
-    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) return url.href
-  } catch { /* Leave an invalid link as plain text. */ }
 }
 
 // Only the opened record needs a timeline. Do not walk descendants or fetch their media here.
@@ -49,12 +59,11 @@ export function recordPage(record: ForwardedRecord) {
     const image = isImage(entry)
     const source = image && entry.image_url?.startsWith('/api/reader/') ? entry.image_url : ''
     const imageIndex = source ? images.push(source) - 1 : -1
-    const link = externalLink(entry.url)
-    const [title, ...description] = link ? entry.text.replace(/^\[链接\]\s*/, '').split('\n') : []
+    const card = forwardedLink(entry)
     return {
-      entry, day, clock, newDay, image, source, imageIndex, link,
-      text: image ? imageCaption(entry) : link ? title || link : entry.text,
-      description: description.join('\n'),
+      entry, day, clock, newDay, image, source, imageIndex, link: card?.href, isLink: !!card,
+      text: image ? imageCaption(entry) : card?.title ?? entry.text,
+      description: card?.description, cover: card?.cover, article: card?.article,
       avatar: entry.avatar_url?.startsWith('/api/reader/') ? entry.avatar_url : undefined,
       showAvatar: newDay || !entry.sender || entry.sender !== entries[index - 1]?.sender,
     }

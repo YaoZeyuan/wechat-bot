@@ -5,6 +5,7 @@ import { recordPage } from './forwarded'
 import ChatImageViewer from './ChatImageViewer.vue'
 import ConsoleIcon from './ConsoleIcon.vue'
 import MessageForwardCard from './MessageForwardCard.vue'
+import MessageLinkCard from './MessageLinkCard.vue'
 import TextWithEmoji from './TextWithEmoji.vue'
 import WorkspaceAvatar from './WorkspaceAvatar.vue'
 
@@ -72,10 +73,16 @@ function back() {
                 <span v-else class="forward-missing"><ConsoleIcon name="photo" />图片暂不可用</span>
                 <p v-if="row.text"><TextWithEmoji :text="row.text" /></p>
               </template>
-              <a v-else-if="row.link" :href="row.link" target="_blank" rel="noopener noreferrer" class="forward-link">
-                <span><TextWithEmoji :text="row.text" /></span>
-                <small v-if="row.description"><TextWithEmoji :text="row.description" /></small>
-              </a>
+              <MessageLinkCard v-else-if="row.article" :link="row.article" />
+              <component v-else-if="row.isLink" :is="row.link ? 'a' : 'div'" class="forward-link"
+                :href="row.link" :target="row.link ? '_blank' : undefined" :rel="row.link ? 'noopener noreferrer' : undefined">
+                <span class="forward-link-copy">
+                  <span><TextWithEmoji :text="row.text" /></span>
+                  <small v-if="row.description"><TextWithEmoji :text="row.description" /></small>
+                </span>
+                <img v-if="row.cover && !failed.has(row.cover)" :src="readerImageUrl(row.cover)" alt=""
+                  loading="lazy" width="62" height="62" referrerpolicy="no-referrer" @error="failed.add(row.cover)" />
+              </component>
               <p v-else><TextWithEmoji :text="row.text" /></p>
               <blockquote v-for="(quote, i) in row.entry.quotes" :key="i">
                 <span v-if="quote.sender">{{ quote.sender }}：</span><TextWithEmoji :text="quote.text" />
@@ -124,10 +131,16 @@ function back() {
 .forward-image { display: block; max-width: 100%; background: none; border: 0; padding: 0; cursor: zoom-in; }
 .forward-image img { display: block; max-width: min(100%, 42vw, 226px); max-height: 265px; object-fit: contain; }
 .forward-missing { display: inline-flex; align-items: center; gap: 6px; padding: 12px; border-radius: 4px; background: #f6f6f6; color: #767676; font-size: 14px; }
-.forward-link { display: block; width: min(260px, 100%); background: #f6f6f6; color: inherit; border-radius: 5px; padding: 10px 12px; }
-.forward-link:hover { background: #eee; text-decoration: none; }
-.forward-link span, .forward-link small { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; -webkit-line-clamp: 2; }
-.forward-link small { color: #777; margin-top: 4px; }
+.forward-link { display: flex; align-items: center; gap: 12px; box-sizing: border-box; width: min(292px, 100%);
+  background: #f7f7f7; color: #191919; border-radius: 8px; padding: 12px;
+  font-size: 16px; line-height: 1.45; text-decoration: none; }
+a.forward-link:hover { background: #eee; text-decoration: none; }
+.forward-link:focus-visible { outline: 2px solid #237055; outline-offset: 2px; }
+.forward-link-copy { flex: 1; min-width: 0; }
+.forward-link-copy > * { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; -webkit-line-clamp: 2; }
+.forward-link-copy > :only-child { -webkit-line-clamp: 3; }
+.forward-link-copy small { color: #777; margin-top: 4px; font-size: 13px; }
+.forward-link > img { flex: none; width: 62px; height: 62px; object-fit: cover; border-radius: 5px; }
 .forward-body .forward-card { background: #f6f6f6; border: none; }
 @media (max-width: 520px) {
   .forward-viewer { width: 100vw; height: 100dvh; border-radius: 0; }

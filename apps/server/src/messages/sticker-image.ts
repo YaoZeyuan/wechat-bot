@@ -209,7 +209,7 @@ export function readCachedSticker(source: StickerSource, dataDir: string, input:
 }
 
 function messageStickerDescriptor(source: SqlcipherReader, session: string, message: string) {
-  const match = /^(message_\d{1,10}):(\d{1,19})$/.exec(message)
+  const match = /^((?:biz_)?message_\d{1,10}):(\d{1,19})$/.exec(message)
   if (!match || BigInt(match[2]) > (1n << 63n) - 1n) return undefined
   const table = 'Msg_' + checksum(session)
   const row = source.open(`message/${match[1]}.db`, db => {

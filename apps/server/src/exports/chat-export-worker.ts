@@ -277,7 +277,7 @@ async function exportChat(input: ChatWorkerInput) {
           mediaStarted = performance.now()
           let cover: string | undefined
           if (type === 3 || message.video_card || message.channel_post || message.mini_program
-              || message.link || message.location_card || message.music_card || message.profile_card) {
+              || message.link || message.articles?.length || message.location_card || message.music_card || message.profile_card) {
             const image = findImage?.(message.messageId)
             if (image) {
               const entry = await addImage('img', image.body, image.mediaType)

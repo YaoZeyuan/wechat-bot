@@ -7,6 +7,7 @@ import type { decodeMessage } from '../messages/message-content.js'
 import { boundedInt, boundedText, ReaderError } from '../shared/input.js'
 import { serverDirectory, serverEntry } from '../paths.js'
 import { ReaderState } from './reader-state.js'
+import { desktopConversations } from './desktop-conversations.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { summaryMessage } from '../messages/transcript.js'
@@ -99,10 +100,18 @@ export class ReaderController {
   conversations(@Query() query: Record<string, unknown>) {
     const kind = query.kind ?? 'all'
     if (kind !== 'all' && kind !== 'private' && kind !== 'group') throw new ReaderError(422, '会话类型无效')
-    return this.logs.readStep('conversation_list', () => this.state.selected(ref(query.account_ref)).conversations(
-      boundedText(query.q ?? '', '搜索词', 100, true), kind, numberQuery(query.offset, 0, '偏移量', 0, 100000),
-      numberQuery(query.limit, 50, '每页条数', 1, 100),
-    ), result => result.items.length)
+    const { view } = query
+    const q = boundedText(query.q ?? '', '搜索词', 100, true)
+    const offset = numberQuery(query.offset, 0, '偏移量', 0, 100000)
+    const limit = numberQuery(query.limit, 50, '每页条数', 1, 100)
+    if (view !== undefined && (q || kind !== 'all' ||
+      (view !== 'desktop' && view !== 'folded' && view !== 'official' && view !== 'service'))) {
+      throw new ReaderError(422, '会话列表视图或筛选条件无效')
+    }
+    return this.logs.readStep('conversation_list', () => {
+      const reader = this.state.selected(ref(query.account_ref))
+      return view ? desktopConversations(reader, view, offset, limit) : reader.conversations(q, kind, offset, limit)
+    }, result => result.items.length)
   }
 
   @Get('reader/groups')

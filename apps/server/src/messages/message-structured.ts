@@ -9,10 +9,12 @@ type Quote = { sender: string; text: string }
 export type Forwarded = {
   sender: string; time: string; text: string; quotes: Quote[]
   kind?: 'image' | 'record' | 'link' | 'text' | 'other'
-  image_url?: string; avatar_url?: string; url?: string; forwarded?: Forwarded[]
+  article?: { title: string; description: string; source: string }
+  image_url?: string; avatar_url?: string; cover_url?: string; url?: string; forwarded?: Forwarded[]
 }
 export type ForwardedMedia = {
-  dataId?: string; md5?: string; thumbMd5?: string; sourceId?: string
+  publisherId?: string
+  dataId?: string; md5?: string; thumbMd5?: string; sourceId?: string; originalImageId?: string
   senderId?: string; senderHash?: string; sourceTime?: string; roomId?: string; avatarUrl?: string
 }
 
@@ -22,6 +24,7 @@ type QuoteLookup = (serverId: string) => string | undefined
 
 type StructuredMessage = {
   kind?: string; text?: string; message_label?: string | null; file_name?: string | null; is_system_notice?: boolean
+  articles?: Array<{ title: string; description: string; url: string; cover: string; pictures?: string[]; picture_count?: number }>
   link?: { title: string; url: string; description: string; source: string; cover: string; has_local_thumbnail?: boolean }
   quotes?: Quote[]; forwarded?: Forwarded[]
   video_card?: { duration?: string; cover_url?: string }
@@ -238,7 +241,9 @@ function recordMedia(item: Element): ForwardedMedia {
   const id = (value: string) => /^[\w@.-]{1,256}$/.test(value) && value !== '.' && value !== '..' ? value : undefined
   const digest = (...values: string[]) => values.find(value => /^[0-9a-f]{32}$/i.test(value))?.toLowerCase()
   const senders = ['realchatname', 'sourceusername', 'fromusr', 'sourceuserid'].map(name => id(value(name)))
+  const imageId = field(item, 'group/fileid')
   return {
+    ...(/^[a-f0-9]{32,512}$/i.test(imageId) ? { originalImageId: imageId } : {}),
     dataId: id(value('dataid')),
     md5: digest(value('fullmd5'), value('datamd5'), value('md5'), attr(fields.get('img'), 'md5')),
     thumbMd5: digest(value('thumbfullmd5'), value('thumbmd5'), value('cdnthumbmd5')),
@@ -292,10 +297,26 @@ function forwarded(root?: Element, depth = 1, budget = { remaining: MAX_RECORD_I
       entry.forwarded = forwarded(inner, depth + 1, budget)
     } else {
       entry.kind = type === '2' ? 'image' : type === '1' ? 'text' : type === '5' ? 'link' : 'other'
-      entry.text = recordBody(type, field(item, 'datatitle'), field(item, 'datadesc'))
+      const web = entry.kind === 'link' ? child(item, 'weburlitem') : undefined
+      const title = field(item, 'datatitle') || field(web, 'title')
+      const description = field(item, 'datadesc') || field(web, 'desc')
+      entry.text = recordBody(type, title, description)
       if (entry.kind === 'link') {
-        const url = webUrl(field(item, 'link') || field(item, 'weburlitem/link') || field(item, 'url'))
+        // WeChat's forwarded articles can carry the destination only in streamweburl.
+        const url = ['link', 'streamweburl', 'weburlitem/link', 'weburlitem/url', 'url']
+          .map(path => webUrl(field(item, path))).find(Boolean)
         if (url) entry.url = url
+        if (url && new URL(url).hostname === 'mp.weixin.qq.com') {
+          // Keep empty fields distinct. Splitting the transcript would promote a lone description to a title.
+          const clean = (value: string) => value.replace(/^(?:\[链接\]\s*)+/, '').trim()
+          const publisher = field(item, 'brandid') || field(web, 'brandid')
+          if (/^gh_[\w-]{1,128}$/.test(publisher)) media.publisherId = publisher
+          entry.article = {
+            title: clean(title).slice(0, 300),
+            description: clean(description).slice(0, 600),
+            source: (field(item, 'sourcedisplayname') || field(web, 'sourcedisplayname') || field(item, 'brandname')).slice(0, 120),
+          }
+        }
       }
     }
     forwardedMedia.set(entry, media)
@@ -395,7 +416,29 @@ function nativeProjection(type: number, root: Element | undefined, raw: string):
   return {}
 }
 
-function appProjection(root: Element | undefined, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0): StructuredMessage {
+function accountArticles(app: Element) {
+  const reader = child(app, 'mmreader')
+  const items = children(reader).filter(node => node.localName === 'category')
+    .flatMap(category => children(category).filter(node => node.localName === 'item')).slice(0, 32)
+  const picture = (url: string) => resourceUrl(url, ['qpic.cn'])
+  return items.map((item, index) => {
+    const title = (field(item, 'title') || field(item, 'title_v2') || field(item, 'text_title')).slice(0, 300)
+    // For picture posts appmsg/des can contain the full post, not the preview.
+    const description = (field(item, 'digest') || field(item, 'summary')).slice(0, 600)
+    const url = webUrl(field(item, 'url')) || webUrl(field(item, 'longurl')) || webUrl(field(item, 'shorturl'))
+      || (items.length === 1 ? webUrl(field(app, 'url')) : '')
+    const cover = picture(field(item, index === 0 ? 'cover_235_1' : 'cover_1_1')) || picture(field(item, 'cover'))
+      || picture(field(item, 'cover_16_9')) || picture(field(item, 'cover_1_1'))
+    const collage = children(child(item, 'multi_picture_cover')).filter(node => node.localName === 'cover_url')
+    const originals = children(child(item, 'pic_urls')).filter(node => node.localName === 'pic_url')
+    const pictures = (collage.length ? collage : originals).slice(0, 3).map(node => picture(text(node))).filter(Boolean)
+    const count = field(item, 'pic_num')
+    const total = Math.max(/^\d{1,4}$/.test(count) ? Number(count) : 0, originals.length, pictures.length)
+    return { title, description, url, cover, ...(pictures.length ? { pictures } : {}), ...(total > 1 ? { picture_count: total } : {}) }
+  }).filter(entry => entry.title || entry.description || entry.cover || entry.pictures?.length)
+}
+
+function appProjection(root: Element | undefined, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0, business = false): StructuredMessage {
   const app = root?.localName === 'appmsg' ? root : child(root, 'appmsg')
   const type = Number(field(app, 'type')) || encodedSubtype
   if (type === 19 || (!type && recordContainer(app))) {
@@ -410,6 +453,10 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
     return template && search(template, 'memberlist') ? { message_label: '系统消息', text: templateNotice(template), is_system_notice: true } : {}
   }
   const title = field(app, 'title')
+  if (business && type === 5) {
+    const articles = accountArticles(app)
+    if (articles.length) return { kind: 'link', message_label: null, text: articles.map(a => a.title).filter(Boolean).join('\n'), articles }
+  }
   if (type === 33 || type === 36) {
     return { kind: 'mini_program', text: title.slice(0, 300), mini_program: {
       title: title.slice(0, 300), name: (field(app, 'sourcedisplayname') || field(app, 'weappinfo/nickname')).slice(0, 120),
@@ -476,6 +523,7 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
       || ['thumburl', 'appattach/thumburl', 'appattach/cdnthumburl', 'cdnthumburl'].map(path =>
         resourceUrl(field(app, path), [...COVER_HOSTS, 'xhscdn.com'])).find(Boolean) || ''
     const source = /(?:^|\.)(?:xiaohongshu\.com|xhslink\.com)$/.test(domain) ? '小红书'
+      : domain === 'mp.weixin.qq.com' ? field(app, 'sourcedisplayname') || field(app, 'brandname')
       : field(app, 'sourcedisplayname') || field(app, 'appname') || field(root, 'appinfo/appname') || domain
     return { message_label: null, link: { ...base.link, title: title.slice(0, 300), description: field(app, 'des').slice(0, 600),
       cover, source: source.slice(0, 120), has_local_thumbnail: /^[a-f0-9]{32}$/i.test(field(app, 'appattach/cdnthumbmd5') || field(app, 'cdnthumbmd5')) } }
@@ -483,9 +531,9 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
   return {}
 }
 
-export function projectStructuredMessage(type: number, raw: string, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0): StructuredMessage {
+export function projectStructuredMessage(type: number, raw: string, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0, business = false): StructuredMessage {
   if (!XML_MESSAGE_TYPES.has(type)) return {}
   const content = raw.replace(/^[^\s:]+@chatroom:\r?\n/, '')
   const root = xml(type === 47 && content.includes('<') ? content.slice(content.indexOf('<')) : content) ?? undefined
-  return type === 49 ? appProjection(root, base, lookup, encodedSubtype) : nativeProjection(type, root, content)
+  return type === 49 ? appProjection(root, base, lookup, encodedSubtype, business) : nativeProjection(type, root, content)
 }

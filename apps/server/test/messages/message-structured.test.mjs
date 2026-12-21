@@ -9,6 +9,40 @@ import { transcriptDetails } from '../../dist/messages/transcript.js'
 const app = (type, body) => `<msg><appmsg><type>${type}</type>${body}</appmsg></msg>`
 const plain = (content, type) => decodeMessage(content, null, BigInt(type), null)
 
+test('business digests preserve individual headlines, article URLs and square thumbnails, separate from shares', () => {
+  const content = app(5, `<title>分享标题</title><url>https://mp.weixin.qq.com/s/original</url>
+    <mmreader><category>
+    <item><title>头条 &amp; 新闻</title><url>https://mp.weixin.qq.com/s/first</url>
+      <cover_235_1>http://mmbiz.qpic.cn/lead</cover_235_1><digest>第一篇介绍</digest></item>
+    <item><title_v2>第二篇</title_v2><cover>https://mmbiz.qpic.cn/wide</cover>
+      <cover_1_1>https://mmecoa.qpic.cn/square</cover_1_1><url>https://mp.weixin.qq.com/s/next</url></item>
+    <item><title>第三篇</title><url>javascript:alert(1)</url><cover>https://badqpic.cn/track</cover></item>
+    </category></mmreader>`)
+  assert.equal(plain(content, 49).articles, undefined)
+  const push = decodeMessage(zstdCompressSync(Buffer.from(content)), null, 21474836529n, 'gh_sample', undefined, true)
+  assert.equal(push.articles.length, 3)
+  assert.equal(push.articles[0].cover, 'https://mmbiz.qpic.cn/lead')
+  assert.equal(push.articles[1].cover, 'https://mmecoa.qpic.cn/square')
+  assert.equal(push.articles[2].url, '')
+  assert.equal(push.articles[2].cover, '')
+  const html = offlineCard(push)
+  assert.match(html, /头条 &amp; 新闻/)
+  assert.equal((html.match(/<a href=/g) || []).length, 2)
+  assert.doesNotMatch(html, /qpic\.cn|javascript:|s\/original/)
+  assert.match(transcriptDetails(push), /第一篇介绍[\s\S]+s\/first[\s\S]+第二篇[\s\S]+s\/next/)
+})
+
+test('a seven-picture push uses the three preview pictures and the original count', () => {
+  const urls = [1, 2, 3].map(n => `https://mmecoa.qpic.cn/${n}`)
+  const content = app(5, `<mmreader><category><item><title>图集</title><pic_num>7</pic_num>
+    <pic_urls><pic_url>https://mmbiz.qpic.cn/original</pic_url></pic_urls>
+    <multi_picture_cover>${urls.map(u => '<cover_url>' + u + '</cover_url>').join('')}</multi_picture_cover>
+    </item></category></mmreader>`)
+  const { articles } = decodeMessage(content, null, 49n, 'gh_sample', undefined, true)
+  assert.deepEqual(articles[0].pictures, urls)
+  assert.equal(articles[0].picture_count, 7)
+})
+
 test('message projection keeps business fields and avoids resource credentials', () => {
   const compressed = zstdCompressSync(Buffer.from('wxid_fixture:\n可读取的文本'))
   const message = decodeMessage(compressed, '<msgsource><atuserlist>group_target,self</atuserlist></msgsource>', 1n, 'wxid_fixture')
@@ -108,6 +142,41 @@ test('nested records decode XML entities, CDATA and direct children without flat
   assert.equal(forwardedMedia.get(nested.forwarded[0]).dataId, 'child-image')
   assert.equal(nested.forwarded[1].url, 'https://example.org/?a=1&b=2')
   assert.match(transcriptDetails(msg), /\n  两人的聊天记录\n    \[图片\] 设计稿\n\n    \[链接\] 文档\n    <https:\/\/example.org\/\?a=1&b=2>\n\n最外层$/)
+})
+
+test('forwarded articles preserve streamweburl query parameters at every depth and validate each candidate', () => {
+  const article = `<dataitem datatype="5"><datatitle>文章标题</datatitle><datadesc>文章摘要</datadesc>
+    <sourcedisplayname>社区手记</sourcedisplayname>
+    <streamweburl>https://mp.weixin.qq.com/s?__biz=demo&amp;mid=1&amp;idx=2#rd</streamweburl>
+    <weburlitem><title>备用标题</title><desc>备用摘要</desc></weburlitem></dataitem>`
+  const body = record(article + `<dataitem datatype="17"><recordxml>${escapeXml(record(article))}</recordxml></dataitem>
+    <dataitem datatype="5"><link>javascript:alert(1)</link><weburlitem><title>备选</title><desc>简介</desc>
+    <link>https://example.org/post</link></weburlitem></dataitem>
+    <dataitem datatype="5"><datatitle>只读</datatitle><streamweburl>https://u:p@evil.invalid/</streamweburl></dataitem>`)
+  const { forwarded } = plain(app(19, `<recorditem>${body}</recorditem>`), 49)
+  for (const entry of [forwarded[0], forwarded[1].forwarded[0]]) {
+    assert.equal(entry.kind, 'link')
+    assert.equal(entry.text, '[链接] 文章标题\n文章摘要')
+    assert.deepEqual(entry.article, { title: '文章标题', description: '文章摘要', source: '社区手记' })
+    assert.equal(entry.url, 'https://mp.weixin.qq.com/s?__biz=demo&mid=1&idx=2#rd')
+  }
+  assert.equal(forwarded[2].text, '[链接] 备选\n简介')
+  assert.equal(forwarded[2].url, 'https://example.org/post')
+  assert.equal(forwarded[2].article, undefined)
+  assert.equal(forwarded[3].url, undefined)
+})
+
+test('公众号文章的缺失字段保留为空，来源账号标识只在本机查找昵称', () => {
+  const url = '<url>https://mp.weixin.qq.com/s/demo</url>'
+  const content = '<dataitem datatype="5"><sourcename>转发人</sourcename><brandid>gh_demo</brandid>'
+    + '<weburlitem><desc>只有简介</desc></weburlitem>' + url + '</dataitem>'
+  const { forwarded } = plain(app(19, '<recorditem>' + record(content) + '</recorditem>'), 49)
+  assert.deepEqual(forwarded[0].article, { title: '', description: '只有简介', source: '' })
+  assert.equal(forwardedMedia.get(forwarded[0]).publisherId, 'gh_demo')
+  assert.doesNotMatch(JSON.stringify(forwarded), /gh_demo/)
+  const direct = plain(app(5, '<title>只有标题</title><appname>微信</appname>' + url), 49)
+  assert.equal(direct.link.source, '')
+  assert.equal(direct.link.description, '')
 })
 
 test('forwarded records handle missing content, untrusted resources and incomplete lists', () => {

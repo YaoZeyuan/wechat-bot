@@ -9,7 +9,7 @@ const MAX_INT64 = (1n << 63n) - 1n
 
 function decodeCursor(cursor: string, scope: string): CursorPosition {
   const decoded = /^[A-Za-z0-9_-]+$/.test(cursor) ? Buffer.from(cursor, 'base64url').toString('utf8') : ''
-  const match = /^\["([a-f0-9]{64})",(-?\d+),(-?\d+),"(message_\d+)"\]$/.exec(decoded)
+  const match = /^\["([a-f0-9]{64})",(-?\d+),(-?\d+),"((?:biz_)?message_\d+)"\]$/.exec(decoded)
   if (!match) throw new ReaderError(422, '分页游标格式无效')
   const [ordering, id] = [BigInt(match[2]), BigInt(match[3])]
   if ([ordering, id].some(value => value < -MAX_INT64 - 1n || value > MAX_INT64)) {

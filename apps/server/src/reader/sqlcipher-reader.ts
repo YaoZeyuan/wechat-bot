@@ -272,7 +272,7 @@ export class SqlcipherReader {
       if (isAbsolute(location) || location === '..' || location.startsWith(`..${sep}`)) {
         throw new ReaderError(502, '数据库路径超出所选账号目录')
       }
-      const shard = /^message\/message_\d+\.db$/.test(name)
+      const shard = /^message\/(?:biz_)?message_\d+\.db$/.test(name)
       const salt = shard || credentials.salt ? databaseSalt(file) : undefined
       if (credentials.salt && credentials.salt !== salt) {
         throw new ReaderError(502, `${name} 与逐库密钥清单不匹配，请核对账号和数据库副本`)
@@ -391,7 +391,8 @@ export class SqlcipherReader {
       const order = columns.has('sort_timestamp') ? 'sort_timestamp' : 'last_timestamp'
       const sessions = db.prepare<string[], Row>(`
         SELECT username, last_timestamp FROM SessionTable
-        WHERE username <> '' AND substr(username, 1, 3) <> 'gh_' AND username <> 'brandsessionholder'
+        WHERE username <> '' AND substr(username, 1, 3) <> 'gh_'
+          AND username NOT IN ('brandsessionholder', 'brandservicesessionholder', '@placeholder_foldgroup')
           AND (?='all' OR (username LIKE '%@chatroom') = (?='group'))
         ORDER BY ${order} DESC, username`)
       const batch: Row[] = []
@@ -425,38 +426,55 @@ export class SqlcipherReader {
     return [...this.contacts(ids, groupId).values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
   }
 
-  #messageShards() {
+  #messageShards(sessionId?: string) {
+    let files: string[]
     try {
-      const shards = readdirSync(join(this.root, 'message')).filter(name => /^message_\d+\.db$/.test(name)).sort()
-      if (shards.length) return shards
+      files = readdirSync(join(this.root, 'message'))
     } catch {
-      // The same user-facing reason applies to a missing message directory.
+      files = []
     }
+    const business = files.filter(name => /^biz_message_\d+\.db$/.test(name))
+    // Some service accounts have a named ID instead of gh_*. Keep the general
+    // recent-message stream and ordinary chats independent of the business shards.
+    if (sessionId && business.length && !sessionId.endsWith('@chatroom') &&
+        (sessionId.startsWith('gh_') || this.open('contact/contact.db', db =>
+          tableExists(db, 'biz_info') && db.prepare('SELECT 1 FROM biz_info WHERE username = ? LIMIT 1').get(sessionId)))) {
+      return business.sort()
+    }
+    const shards = files.filter(name => /^message_\d+\.db$/.test(name)).sort()
+    if (shards.length) return shards
     throw new ReaderError(502, '未找到微信消息分库')
   }
 
-  // An embedded room ID belongs to the source conversation, not the destination chat.
-  #nameForwardedRooms(messages: { text: string; forwarded?: Forwarded[] }[]) {
-    const pending = new Map<string, { text: string }[]>()
+  // Resolve the original room and publisher together, once per page, including nested records.
+  #nameForwardedSources(messages: { text: string; forwarded?: Forwarded[] }[]) {
+    const roomsById = new Map<string, { text: string }[]>()
+    const articlesById = new Map<string, NonNullable<Forwarded['article']>[]>()
     function collect(record: { text: string; forwarded?: Forwarded[] }) {
       if (!record.forwarded?.length) return
       const rooms = new Set<string>()
       for (const item of record.forwarded) {
-        const room = forwardedMedia.get(item)?.roomId
-        if (room) rooms.add(room)
+        const { roomId, publisherId } = forwardedMedia.get(item) ?? {}
+        if (roomId) rooms.add(roomId)
+        if (publisherId && item.article && !item.article.source) {
+          if (!articlesById.has(publisherId)) articlesById.set(publisherId, [])
+          articlesById.get(publisherId)!.push(item.article)
+        }
         if (item.forwarded) collect(item)
       }
       if (record.text !== '群聊的聊天记录' || rooms.size !== 1) return
       const id = [...rooms][0]!
-      if (!pending.has(id)) pending.set(id, [])
-      pending.get(id)!.push(record)
+      if (!roomsById.has(id)) roomsById.set(id, [])
+      roomsById.get(id)!.push(record)
     }
     for (const message of messages) collect(message)
-    if (!pending.size) return
+    if (!roomsById.size && !articlesById.size) return
     try {
-      for (const [id, group] of this.contacts([...pending.keys()])) {
-        const name = group.original_name || group.remark
-        if (name && name !== id) for (const record of pending.get(id)!) record.text = name + '的聊天记录'
+      for (const [id, contact] of this.contacts([...roomsById.keys(), ...articlesById.keys()])) {
+        const name = contact.original_name || contact.remark
+        if (!name || name === id) continue
+        for (const record of roomsById.get(id) ?? []) record.text = name + '的聊天记录'
+        for (const article of articlesById.get(id) ?? []) article.source = contact.original_name
       }
     } catch (error) {
       if (!(error instanceof ReaderError)) throw error
@@ -467,7 +485,7 @@ export class SqlcipherReader {
   localMessageId(sessionId: string, serverId: string) {
     if (!/^[1-9]\d{0,19}$/.test(serverId) || BigInt(serverId) >= 1n << 64n) return
     const table = 'Msg_' + createHash('md5').update(sessionId).digest('hex')
-    for (const shard of this.#messageShards()) {
+    for (const shard of this.#messageShards(sessionId)) {
       const row = this.open('message/' + shard, db => {
         if (!tableExists(db, table)) return
         const columns = db.prepare<[], Row>('PRAGMA table_info("' + table + '")').all()
@@ -484,7 +502,7 @@ export class SqlcipherReader {
     const { conditions, parameters } = messageDates(range)
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
     let count = 0
-    for (const shard of this.#messageShards()) {
+    for (const shard of this.#messageShards(sessionId)) {
       count += this.open(`message/${shard}`, db => tableExists(db, table)
         ? db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
         : 0)
@@ -503,7 +521,7 @@ export class SqlcipherReader {
     const queryStarted = performance.now()
     const gathered: Array<{ row: Row; position: CursorPosition }> = []
     const quoteShards: Array<{ name: string; fields: string; join: string }> = []
-    for (const shard of this.#messageShards()) {
+    for (const shard of this.#messageShards(sessionId)) {
       const stem = shard.slice(0, -3)
       const rows = this.open(`message/${shard}`, db => {
         if (!tableExists(db, table)) return []
@@ -585,10 +603,10 @@ export class SqlcipherReader {
           ? { username, display_name: profile.name, avatar_url: profile.avatar_url, original_name: profile.original_name,
               remark: profile.remark, wechat_id: profile.wechat_id, group_nickname: profile.group_nickname }
           : { username, display_name: username },
-        ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, lookupQuote),
+        ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, lookupQuote, position[2].startsWith('biz_')),
       }
     })
-    this.#nameForwardedRooms(items)
+    this.#nameForwardedSources(items)
     options.measure?.('shard_query_decode', queryStarted + decodeStarted - profilesStarted)
     return { items, has_more: gathered.length > options.offset + options.limit, last: page.at(-1)?.position }
   }
@@ -656,7 +674,7 @@ export class SqlcipherReader {
         warnings.push(`${name}：${error.message}`)
       }
     }
-    this.#nameForwardedRooms(best.map(row => row.item))
+    this.#nameForwardedSources(best.map(row => row.item))
     if (!readable) throw new ReaderError(502, '没有可读的消息分库。' + warnings.join('；'))
     const items = best.map(entry => entry.item)
     const sessionNames = new Map(items.filter(item => item.session_id).map(item => [item.session_hash, item.session_id]))

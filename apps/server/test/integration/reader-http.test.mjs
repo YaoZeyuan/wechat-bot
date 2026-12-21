@@ -18,6 +18,7 @@ const syntheticKey = '41'.repeat(32)
 const group = 'test-room@chatroom'
 const owner = 'fixture-owner'
 const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
+const serviceTable = `Msg_${createHash('md5').update('city-service').digest('hex')}`
 const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
 const pictureHash = createHash('md5').update(picture).digest('hex')
 
@@ -55,12 +56,41 @@ async function buildFixture(parent) {
         CREATE TABLE chat_room (id INTEGER PRIMARY KEY, username TEXT);
         INSERT INTO chat_room VALUES (1, '${group}');
         CREATE TABLE chatroom_member (room_id INTEGER, member_id INTEGER);
-        INSERT INTO chatroom_member VALUES (1, 1), (1, 2);`)
+        INSERT INTO chatroom_member VALUES (1, 1), (1, 2);
+        ALTER TABLE contact ADD COLUMN flag INTEGER DEFAULT 3;
+        UPDATE contact SET flag = 2051 WHERE username = 'fixture-member';
+        INSERT INTO contact (username, nick_name, flag) VALUES
+          ('old@chatroom', '折叠群', 268435458), ('gh_author', '读书会', 2051),
+          ('city-service', '市民服务', 3), ('gh_bank', '银行', 3), ('gh_3dfda90e39d6', '微信支付', 3);
+        CREATE TABLE biz_info (username TEXT, type INTEGER);
+        INSERT INTO biz_info VALUES ('gh_author', 0), ('city-service', 1), ('gh_bank', 1), ('gh_3dfda90e39d6', 1);`)
     }],
     ['session/session.db', db => {
       db.exec(`CREATE TABLE SessionTable (username TEXT, last_timestamp INTEGER, sort_timestamp INTEGER);
-        INSERT INTO SessionTable VALUES ('${group}', 1710000003, 1710000003);`)
+        INSERT INTO SessionTable VALUES ('${group}', 1710000003, 1710000003);
+        ALTER TABLE SessionTable ADD COLUMN is_hidden INTEGER DEFAULT 0;
+        ALTER TABLE SessionTable ADD COLUMN summary TEXT;
+        ALTER TABLE SessionTable ADD COLUMN last_sender_display_name TEXT;
+        INSERT INTO SessionTable VALUES
+          ('fixture-member', 5, 5, 0, '旧消息', ''),
+          ('old@chatroom', 1710000001, 9, 0, '周五见', '小林'),
+          ('@placeholder_foldgroup', 1710000001, 0, 0, '群消息', ''),
+          ('brandsessionholder', 1710000004, 1, 0, '读书会：新书', ''),
+          ('gh_author', 4, 4, 0, '本地旧文', ''),
+          ('city-service', 1710000002, 0, 0, '办事指引', ''),
+          ('gh_bank', 8, 9999, 0, '通知', ''),
+          ('gh_3dfda90e39d6', 6, 7, 0, '付款', ''),
+          ('hidden', 1710000005, 1710000005, 1, '已隐藏', '');`)
     }],
+    ...[0, 1].map(index => [`message/biz_message_${index}.db`, db => {
+      db.exec(`CREATE TABLE ${serviceTable} (local_id INTEGER PRIMARY KEY, sort_seq INTEGER, create_time INTEGER,
+        local_type INTEGER, message_content TEXT);
+        INSERT INTO ${serviceTable} VALUES (1, 10, 1710000002, 21474836529,
+          '<msg><appmsg><type>5</type><mmreader><category>
+            <item><title>头条${index}</title><url>https://mp.weixin.qq.com/s/a</url></item>
+            <item><title>次条</title><url>https://mp.weixin.qq.com/s/b</url></item>
+          </category></mmreader></appmsg></msg>');`)
+    }]),
     ['message/message_0.db', db => {
       db.exec(`CREATE TABLE Name2Id (user_name TEXT);
         INSERT INTO Name2Id VALUES ('fixture-owner'), ('fixture-member'), ('${group}');
@@ -223,6 +253,28 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
   const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
   assert.deepEqual(groups.items.map(row => row.id), [group])
+  await t.test('desktop folders precede pagination and business messages keep their own shard cursors', async () => {
+    const list = async view => (await fetch(`${base}/api/reader/history/conversations?view=${view}`)).json()
+    const first = await list('desktop&limit=3')
+    assert.equal(first.has_more, true)
+    assert.equal(first.items[0].pinned, true)
+    assert.deepEqual(first.items.map(x => x.name), ['备注', '公众号', '测试群'])
+    const next = await list('desktop&offset=3')
+    assert.equal(next.has_more, false)
+    assert.deepEqual(next.items.map(x => x.name), ['服务号', '折叠的聊天', '微信支付'])
+    assert.equal(next.items[0].timestamp_ms, 1710000002000)
+    assert.equal(next.items[1].summary, '群消息')
+    assert.deepEqual((await list('service')).items.map(x => x.name), ['市民服务', '银行'])
+    assert.deepEqual((await list('official')).items.map(x => x.name), ['读书会'])
+    assert.deepEqual((await list('folded')).items.map(x => x.summary), ['小林：周五见'])
+    assert.equal((await fetch(`${base}/api/reader/history/conversations?view=other`)).status, 422)
+    const url = `${base}/api/reader/history/messages?account_ref=${selected.account_ref}&session_id=city-service&limit=1`
+    const newest = await (await fetch(url)).json()
+    assert.deepEqual(newest.items[0].articles.map(x => x.title), ['头条1', '次条'])
+    const older = await (await fetch(url + '&cursor=' + newest.next_cursor)).json()
+    assert.equal(older.items[0].messageId, 'biz_message_0:1')
+    assert.equal(older.next_cursor, null)
+  })
   const contactGroups = await (await fetch(`${base}/api/reader/groups?q=${encodeURIComponent('未建会话')}`)).json()
   assert.deepEqual(contactGroups.items.map(row => row.sessionId), ['other-contacts@chatroom'])
   const recent = await (await fetch(`${base}/api/reader/recent?limit=2`)).json()

@@ -34,6 +34,10 @@ function forwardedTranscript(entries: Forwarded[], indentation = ''): string {
 }
 
 export function transcriptDetails(row: Message) {
+  if (row.articles?.length) {
+    return row.articles.map(({ title, description, url }) =>
+      [title, description !== title && description, url && `<${url}>`].filter(Boolean).join('\n')).join('\n\n')
+  }
   const text = messageText(row)
   const detail = 'link' in row && record(row.link)
     ? [`[链接] ${row.link.title || '网页链接'}`, '', String(row.link.description ?? ''), '', `<${row.link.url}>`].join('\n')

@@ -2,9 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { List as ArcoList } from '@arco-design/web-vue'
-import { api, readerImageUrl, requestIdOf, type Conversation, type ConversationDetails, type ForwardedRecord, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
-import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type HistoryWorkspaceSnapshot, type TimelinePosition } from './historyWorkspaceState'
+import { api, readerImageUrl, requestIdOf, type Conversation, type ConversationDetails, type ConversationFolder, type ForwardedRecord, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
+import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type FolderPage, type HistoryWorkspaceSnapshot, type TimelinePosition } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
+import AccountPush from './AccountPush.vue'
+import ConversationRow from './ConversationRow.vue'
 import HistoryMessageBody from './HistoryMessageBody.vue'
 import ChatImageViewer from './ChatImageViewer.vue'
 import ForwardedViewer from './ForwardedViewer.vue'
@@ -32,6 +34,11 @@ const filters = [
 const query = ref('')
 const kind = ref('all')
 const conversations = ref<Conversation[]>([])
+const folderTitles = { folded: '折叠的聊天', official: '我关注的公众号', service: '我关注的服务号' }
+const folder = ref<FolderPage>()
+const folderList = ref<HTMLElement>()
+const accountChat = computed(() => folder.value?.view === 'service' || folder.value?.view === 'official')
+const backLabel = computed(() => folder.value ? '返回' + folderTitles[folder.value.view] : '返回会话列表')
 const selected = ref<Conversation>()
 const messages = ref<HistoryMessage[]>([])
 const timeline = ref<HTMLElement>()
@@ -280,15 +287,17 @@ async function onTimelineMediaLoad() {
 }
 
 function routeState() {
+  const view = route.query.folder
   return {
     query: typeof route.query.q === 'string' ? route.query.q.slice(0, 100).trim() : '',
     kind: filters.some(item => item.key === route.query.kind) ? String(route.query.kind) : 'all',
     session: typeof route.query.session === 'string' ? route.query.session : '',
+    folder: typeof view === 'string' && Object.hasOwn(folderTitles, view) ? view as ConversationFolder : undefined,
   }
 }
 
-function historyQuery(session = selected.value?.id, search = query.value.trim(), filter = kind.value) {
-  return { session: session || undefined, q: search || undefined, kind: filter === 'all' ? undefined : filter }
+function historyQuery(session = selected.value?.id, search = query.value.trim(), filter = kind.value, view = folder.value?.view) {
+  return { session: session || undefined, q: search || undefined, kind: filter === 'all' ? undefined : filter, folder: view }
 }
 
 async function applySearch() {
@@ -310,20 +319,24 @@ async function clearFilters() {
   await router.push({ path: '/history', query: historyQuery(selected.value?.id, '', 'all') })
 }
 
-async function chooseConversation(conversation: Conversation) {
-  if (selected.value?.id === conversation.id) return
-  await router.push({ path: '/history', query: historyQuery(conversation.id, appliedQuery) })
+async function chooseConversation(conversation: Conversation, inside?: ConversationFolder) {
+  const target = { ...historyQuery(conversation.folder ? '' : conversation.id, appliedQuery), folder: conversation.folder ?? inside }
+  await router.push({ path: '/history', query: target })
   await nextTick()
-  if (chatPanel.value && window.matchMedia('(max-width: 760px)').matches) chatPanel.value.focus({ preventScroll: true })
+  if (chatPanel.value && (inside || window.matchMedia('(max-width: 760px)').matches)) chatPanel.value.focus({ preventScroll: true })
 }
 
 async function backToList() {
-  const previousId = routeState().session
-  await router.push({ path: '/history', query: historyQuery('', appliedQuery) })
+  const { session, folder: view } = routeState()
+  const inside = session && view
+  await router.push({ path: '/history', query: { ...historyQuery('', appliedQuery), folder: inside || undefined } })
   await nextTick()
-  const rows = conversationList.value?.querySelectorAll<HTMLButtonElement>('.conversation')
-  const row = Array.from(rows ?? []).find(item => item.dataset.session === previousId)
-  if (row) row.focus()
+  const list = inside ? folderList.value : conversationList.value
+  if (!list) return
+  const row = [...list.querySelectorAll<HTMLButtonElement>('.conversation')].find(item =>
+    session ? item.dataset.session === session : item.dataset.folder === view)
+  if (row) row.focus({ preventScroll: true })
+  else if (inside) chatPanel.value?.focus()
   else document.getElementById('session-search')?.focus()
 }
 
@@ -332,15 +345,6 @@ function date(value: number) {
 }
 
 const clockFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
-const monthDay = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' })
-function shortDate(value: number) {
-  if (!value) return ''
-  const today = new Date()
-  const day = new Date(value)
-  if (day.toDateString() === today.toDateString()) return clockFormat.format(day)
-  if (day.getFullYear() !== today.getFullYear()) return day.toLocaleDateString('zh-CN')
-  return monthDay.format(day)
-}
 
 function startsDay(index: number) {
   const current = ordered.value[index].timestampMs
@@ -375,9 +379,8 @@ async function loadConversations(append = false) {
     moreConversations.value = false
   }
   try {
-    const result = accountReference.value
-      ? await api.conversations(appliedQuery, kind.value, conversationOffset, accountReference.value)
-      : await api.conversations(appliedQuery, kind.value, conversationOffset)
+    const view = !appliedQuery && kind.value === 'all' ? 'desktop' : undefined
+    const result = await api.conversations(appliedQuery, kind.value, conversationOffset, accountReference.value, view)
     if (disposed || version !== listVersion) return
     const known = new Set(conversations.value.map(item => item.id))
     conversations.value.push(...result.items.filter(item => !known.has(item.id)))
@@ -391,6 +394,33 @@ async function loadConversations(append = false) {
   } finally {
     if (!disposed && version === listVersion) listBusy.value = false
   }
+}
+
+async function loadFolder(view: ConversationFolder, append = false) {
+  if (!canRead.value) return
+  if (!append) folder.value = { view, items: [], offset: 0, more: false, scrollTop: 0, busy: false }
+  const page = folder.value
+  if (!page || page.view !== view || page.busy) return
+  page.busy = true
+  page.error = undefined
+  try {
+    const result = await api.conversations('', 'all', page.offset, accountReference.value, view)
+    if (disposed || page !== folder.value) return
+    const known = new Set(page.items.map(item => item.id))
+    page.items.push(...result.items.filter(item => !known.has(item.id)))
+    page.offset += result.items.length
+    page.more = result.has_more
+  } catch (error) {
+    if (disposed || page !== folder.value) return
+    page.error = (error as Error).message
+    page.requestId = requestIdOf(error)
+  } finally {
+    if (!disposed && page === folder.value) page.busy = false
+  }
+}
+
+function rememberFolderScroll() {
+  if (folder.value && folderList.value && !routeState().session) folder.value.scrollTop = folderList.value.scrollTop
 }
 
 function invalidateDialogs() {
@@ -436,6 +466,7 @@ async function openConversation(conversation: Conversation, append = false) {
       clearHistoryWorkspace()
       messages.value = []
       conversations.value = []
+      folder.value = undefined
       moreMessages.value = moreConversations.value = false
       accountError.value = '读取账号已切换，请在「账号与读取」确认后重新进入。'
       errorRequests.value.account = undefined
@@ -479,6 +510,10 @@ async function syncRoute() {
   query.value = state.query
   kind.value = state.kind
   if (listChanged) void loadConversations()
+  if (state.folder !== folder.value?.view) {
+    if (state.folder) void loadFolder(state.folder)
+    else folder.value = undefined
+  }
   if (state.session === selected.value?.id) return
   messageVersion++
   positioningTimeline = false
@@ -493,11 +528,13 @@ async function syncRoute() {
   invalidateDialogs()
   if (!state.session) {
     openingSession.value = false
+    await nextTick()
+    if (version === navigationVersion && folder.value && folderList.value) folderList.value.scrollTop = folder.value.scrollTop
     return
   }
   openingSession.value = true
   try {
-    const existing = conversations.value.find(item => item.id === state.session)
+    const existing = (folder.value?.items ?? conversations.value).find(item => !item.folder && item.id === state.session)
     const conversation = existing ?? { ...(await api.conversationDetails(state.session, accountReference.value || undefined)), timestamp_ms: 0 }
     if (disposed || version !== navigationVersion) return
     openingSession.value = false
@@ -512,7 +549,7 @@ async function syncRoute() {
   }
 }
 
-watch(() => [route.path, route.query.session, route.query.q, route.query.kind], () => void syncRoute())
+watch(() => [route.path, route.query.session, route.query.folder, route.query.q, route.query.kind], () => void syncRoute())
 
 const robotGroups = ref<MonitoredGroup[]>()
 const robotBusy = ref(false)
@@ -670,6 +707,10 @@ async function restoreWorkspace(snapshot: HistoryWorkspaceSnapshot) {
   moreConversations.value = snapshot.moreConversations
   listError.value = snapshot.listError
   errorRequests.value.list = snapshot.listRequestId
+  if (snapshot.folder && snapshot.folder.view === routeState().folder) {
+    folder.value = { ...snapshot.folder, items: snapshot.folder.items.slice(), busy: false }
+    if (snapshot.folder.busy) void loadFolder(snapshot.folder.view, !!snapshot.folder.items.length)
+  }
   if (routeState().session === snapshot.selected?.id) {
     selected.value = snapshot.selected
     messages.value = snapshot.messages.slice()
@@ -721,6 +762,7 @@ async function initialize() {
     if (accountKey && accountKey !== nextKey) {
       clearHistoryWorkspace()
       conversations.value = []
+      folder.value = undefined
       messages.value = []
       selected.value = undefined
       clearMessageFilter()
@@ -728,8 +770,8 @@ async function initialize() {
     }
     accountKey = nextKey
     const snapshot = readHistoryWorkspace(accountKey)
-    if (!route.query.session && !route.query.q && !route.query.kind && snapshot) {
-      await router.replace({ path: '/history', query: historyQuery(snapshot.selected?.id, snapshot.query, snapshot.kind) })
+    if (!route.query.session && !route.query.q && !route.query.kind && !route.query.folder && snapshot) {
+      await router.replace({ path: '/history', query: historyQuery(snapshot.selected?.id, snapshot.query, snapshot.kind, snapshot.folder?.view) })
       if (disposed || version !== accountVersion) return
     }
     const state = routeState()
@@ -763,6 +805,7 @@ onBeforeUnmount(() => {
     saveHistoryWorkspace({
       accountKey, query: appliedQuery, kind: kind.value,
       conversations: conversations.value.slice(), conversationOffset, moreConversations: moreConversations.value,
+      folder: folder.value && { ...folder.value, items: folder.value.items.slice() },
       listPending: listBusy.value,
       selected: messagesBusy.value ? undefined : selected.value,
       messages: messages.value.slice(), messageOffset, messageCursor, messageFilter: messageFilter.value, moreMessages: moreMessages.value,
@@ -803,7 +846,7 @@ onBeforeUnmount(() => {
       </div>
     </section>
 
-    <div v-if="!accountBusy && canRead" class="workspace" :class="{ reading: routeState().session }">
+    <div v-if="!accountBusy && canRead" class="workspace" :class="{ reading: routeState().session || folder }">
       <aside class="conversations" aria-label="会话列表">
         <div class="conversation-tools">
           <div class="list-heading">
@@ -840,16 +883,9 @@ onBeforeUnmount(() => {
             <a-button v-if="isFiltered" size="small" @click="clearFilters">清空筛选</a-button>
             <a-button v-else size="small" @click="loadConversations()">刷新列表</a-button>
           </div>
-          <button v-for="conversation in conversations" :key="conversation.id" class="conversation" :data-session="conversation.id"
-            :class="{ active: selected?.id === conversation.id }" :aria-pressed="selected?.id === conversation.id"
-            @click="chooseConversation(conversation)">
-            <WorkspaceAvatar :class="avatarTone(conversation.name)" :name="displayNickname(conversation.name)" :url="conversation.avatar_url" />
-            <span class="conversation-label">
-              <strong :title="displayNickname(conversation.name)">{{ displayNickname(conversation.name) }}</strong>
-              <small>{{ conversation.kind === 'group' ? '群聊' : '联系人' }}</small>
-            </span>
-            <time class="conversation-date" :title="date(conversation.timestamp_ms)">{{ shortDate(conversation.timestamp_ms) }}</time>
-          </button>
+          <ConversationRow v-for="conversation in conversations" :key="conversation.id" :conversation="conversation"
+            :active="folder ? folder.view === conversation.folder : selected?.id === conversation.id"
+            @click="chooseConversation(conversation)" />
           <a-button v-if="moreConversations" class="more-conversations" long :loading="listBusy"
             @click="loadConversations(true)">加载更多会话</a-button>
         </div>
@@ -858,13 +894,38 @@ onBeforeUnmount(() => {
         </footer>
       </aside>
 
-      <section ref="chatPanel" class="chat" aria-label="消息时间线" tabindex="-1">
+      <section ref="chatPanel" class="chat" :class="{ 'account-chat': accountChat }"
+        :aria-label="folder && !routeState().session ? folderTitles[folder.view] : '消息时间线'" tabindex="-1">
+        <div v-if="folder" v-show="!routeState().session" class="folder-panel">
+          <header class="chat-header">
+            <button class="tool-button" aria-label="返回会话列表" title="返回会话列表" @click="backToList"><ConsoleIcon name="back" /></button>
+            <div class="chat-identity"><h2>{{ folderTitles[folder.view] }}</h2></div>
+            <button class="tool-button" aria-label="刷新分类" title="刷新分类" :disabled="folder.busy" @click="loadFolder(folder.view)">
+              <ConsoleIcon name="refresh" />
+            </button>
+          </header>
+          <div ref="folderList" class="folder-items" :aria-busy="folder.busy" @scroll.passive="rememberFolderScroll">
+            <ConversationRow v-for="conversation in folder.items" :key="conversation.id" :conversation="conversation"
+              :inside="folder.view" @click="chooseConversation(conversation, folder.view)" />
+            <div v-if="folder.error" class="inline-state error-state" role="alert">
+              <strong>分类读取失败</strong>
+              <p>{{ folder.error }}</p>
+              <a-button size="small" @click="loadFolder(folder.view, !!folder.items.length)">重试</a-button>
+              <TroubleshootingLink area="history-conversations" :detail="folder.error" :request-id="folder.requestId" />
+            </div>
+            <div v-else-if="folder.busy" class="inline-state" role="status">正在读取…</div>
+            <div v-else-if="!folder.items.length" class="inline-state">暂无可读的会话</div>
+            <a-button v-else-if="folder.more" class="more-conversations" long @click="loadFolder(folder.view, true)">加载更多会话</a-button>
+          </div>
+        </div>
         <template v-if="selected">
           <header class="chat-header">
-            <button class="tool-button back-button" aria-label="返回会话列表" title="返回会话列表" @click="backToList"><ConsoleIcon name="back" /></button>
+            <button class="tool-button" :class="{ 'back-button': !folder }" :aria-label="backLabel" :title="backLabel" @click="backToList">
+              <ConsoleIcon name="back" />
+            </button>
             <div class="chat-identity">
               <h2 :title="displayNickname(selected.name)">{{ displayNickname(selected.name) }}</h2>
-              <p>{{ selected.kind === 'group' ? '群聊' : '联系人' }}
+              <p v-if="!accountChat">{{ selected.kind === 'group' ? '群聊' : '联系人' }}
                 <span v-if="selected.kind === 'group' && configuredGroup"> · 已配置机器人</span>
               </p>
             </div>
@@ -939,6 +1000,8 @@ onBeforeUnmount(() => {
                 <div class="timeline-item">
                   <a-button v-if="!message" class="older" :loading="messagesBusy"
                     @click="openConversation(selected, true)">加载更早消息</a-button>
+                  <AccountPush v-else-if="message.articles?.length" :message="message"
+                    :data-message-id="message.messageId" :data-message-index="index" />
                   <template v-else>
                     <div v-if="startsDay(index)" class="day-marker"><time>{{ new Date(message.timestampMs).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }) }}</time></div>
                     <article class="message-row" :data-message-id="message.messageId" :data-message-index="index"
@@ -973,8 +1036,10 @@ onBeforeUnmount(() => {
             <span v-if="restoredHistory">已恢复上次浏览位置</span>
           </footer>
         </template>
-        <div v-else class="empty-chat">
-          <button v-if="routeState().session" class="tool-button back-button" @click="backToList"><ConsoleIcon name="back" />返回会话列表</button>
+        <div v-else-if="!folder || routeState().session" class="empty-chat">
+          <button v-if="routeState().session" class="tool-button back-button" :class="{ 'folder-back': folder }" @click="backToList">
+            <ConsoleIcon name="back" />{{ backLabel }}
+          </button>
           <template v-if="openingSession">
             <span class="loading-ring" aria-hidden="true"></span>
             <h2>正在打开会话</h2>
@@ -1089,15 +1154,9 @@ onBeforeUnmount(() => {
 .filters { display: flex; margin-top: 10px; padding: 3px; border-radius: 7px; background: #f1f4f0; }
 .filters button { flex: 1; padding: 4px; min-width: 0; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: 13px; }
 .filters button.selected { background: #fff; color: var(--accent); font-weight: 650; box-shadow: 0 1px 4px #20352e18; }
-.conversation-items { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 9px 10px; scrollbar-width: thin; scrollbar-color: #c3cdc4 transparent; }
-.conversation { display: flex; width: 100%; align-items: center; gap: 11px; padding: 11px 10px; text-align: left; background: transparent; border: 1px solid transparent; border-radius: 8px; --avatar-size: 39px; }
-.conversation:hover { background: #f1f5ef; }
-.conversation.active { background: #e2eee3; border-color: #d5e4d6; }
-.conversation-label { flex: 1; min-width: 0; }
-.conversation-label strong, .conversation-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.conversation-label strong { color: #263a30; font-size: 14px; font-weight: 600; }
-.conversation-label small { margin-top: 2px; color: #64756b; font-size: 12px; }
-.conversation-date { flex: none; align-self: flex-start; margin-top: 2px; color: #63746b; font-size: 11px; font-variant-numeric: tabular-nums; }
+.conversation-items, .folder-items { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 10px; scrollbar-width: thin; scrollbar-color: #c3cdc4 transparent; }
+.conversation-items { background: #f3f4f5; }
+.folder-panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .tone-0 { background: #e0eade; color: #365c45; } .tone-1 { background: #efdfcf; color: #7c4c33; }
 .tone-2 { background: #dde8ed; color: #3c5968; } .tone-3 { background: #e8e2ef; color: #685477; } .tone-4 { background: #eee8cf; color: #695d2d; }
 .more-conversations { margin-top: 8px; }
@@ -1115,6 +1174,7 @@ onBeforeUnmount(() => {
 .tool-button:hover, .tool-button.applied { background: #e9f1e7; color: var(--accent); }
 .filter-toggle i { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .back-button { display: none; }
+.folder-back { display: inline-flex; }
 .more-menu { position: relative; }
 .more-menu summary { cursor: pointer; list-style: none; }
 .more-menu summary::-webkit-details-marker { display: none; }
@@ -1157,6 +1217,10 @@ onBeforeUnmount(() => {
 .notice-label { color: #62736a; font-size: 11px; }
 .notice :deep(.bubble) { max-width: min(100%, 640px); padding: 1px 5px; border: 0; background: transparent; color: #52675a; font-size: 13px; }
 .chat-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 20px; border-top: 1px solid #dce4dc; background: #f7f9f5; color: #5b6c61; font-size: 11px; }
+.folder-panel, .account-chat { background: #fafafa; }
+.account-chat .chat-footer { background: #fafafa; border-color: #ececed; color: #737982; }
+.folder-panel .chat-header, .account-chat .chat-header { min-height: 58px; gap: 4px; padding: 10px 12px; background: #fafafa; border-color: #ececed; }
+.folder-panel .chat-identity h2, .account-chat .chat-identity h2 { font-size: 16px; font-weight: 500; color: #1c2125; }
 .inline-state { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--muted); }
 .inline-state strong { display: block; color: #364c40; }
 .inline-state p { margin: 8px 0 14px; overflow-wrap: anywhere; }

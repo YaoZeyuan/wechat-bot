@@ -60,10 +60,10 @@
   });
 
   // A partial extraction may have lost files that existed at export time.
-  dialog.addEventListener('error', event => {
+  document.querySelector('main').addEventListener('error', event => {
     const image = event.target;
-    if (image.matches('.forwarded-avatar img')) image.remove();
-    if (image.matches('.media-preview img')) {
+    if (image.matches('.forwarded-avatar img, .forwarded-link img, .official-article img')) image.remove();
+    if (image.matches('.forwarded-page .media-preview img')) {
       const notice = document.createElement('span');
       notice.className = 'forwarded-missing';
       notice.textContent = '图片暂不可用';

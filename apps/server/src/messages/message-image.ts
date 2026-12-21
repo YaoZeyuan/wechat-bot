@@ -239,14 +239,17 @@ export function messageImageBatch(reader: SqlcipherReader, dataDir: string, sess
 
 export function readMessageImage(reader: SqlcipherReader, dataDir: string, session: string, messageId: string, requestedType: number): ImageFile | undefined {
   const row = readMediaRow(reader, session, messageId, requestedType)
-  if (!row) return undefined
+  return row && readMessageImageRow(reader, dataDir, session, row)
+}
+
+export function readMessageImageRow(reader: SqlcipherReader, dataDir: string, session: string, row: MediaRow) {
   const hash = createHash('md5').update(session).digest('hex')
   return messageImageReader(reader, dataDir, hash)(row,
     () => resourceDigest(reader, session, row.localId, row.stamp))
 }
 
 export function readMediaRow(reader: SqlcipherReader, session: string, messageId: string, requestedType: number) {
-  const id = /^(message_\d{1,10}):(\d{1,19})$/.exec(messageId)
+  const id = /^((?:biz_)?message_\d{1,10}):(\d{1,19})$/.exec(messageId)
   if (!id || BigInt(id[2]!) > (1n << 63n) - 1n) return undefined
   const localId = BigInt(id[2]!)
   const hash = createHash('md5').update(session).digest('hex')
@@ -310,7 +313,8 @@ function readImageRow(root: string, hash: string, row: MediaRow, resourceDigestF
     const decoded = raw && decode(raw)
     return decoded ? { ...decoded, status } : undefined
   }
-  const bubble = join(root, 'cache', month, 'Message', hash, 'Bubble')
+  const cache = join(root, 'cache', month, 'Message', hash)
+  const bubble = join(cache, 'Bubble')
   const directory = join(root, 'msg', 'attach', hash, month, 'Img')
   if (type === 43) {
     const digests = new Set([...xmlDigests(row.content, 'videomsg'), ...xmlDigests(row.alternate, 'videomsg')])
@@ -327,7 +331,8 @@ function readImageRow(root: string, hash: string, row: MediaRow, resourceDigestF
   if (type !== 3) {
     const saved = read(join(bubble, `${localId}_${stamp}_b.dat`), 'preview')
     if (saved || type !== 49) return saved
-    const thumb = read(join(directory, `${localId}_${stamp}_t.dat`), 'thumbnail')
+    const thumb = read(join(cache, 'Thumb', `${localId}_${stamp}_thumb.jpg`), 'thumbnail')
+      ?? read(join(directory, `${localId}_${stamp}_t.dat`), 'thumbnail')
     if (thumb) return thumb
     for (const digest of cardThumbnailDigests(row)) {
       for (const suffix of ['_t', '_thumb', '']) {

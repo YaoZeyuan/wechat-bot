@@ -137,6 +137,7 @@ test('restores local video, webpage, and larger Bubble preview candidates', asyn
   const attach = join(directory, 'msg', 'attach', hash, '2026-04', 'Img')
   await putImage(join(directory, 'msg', 'video', '202604', digest + '_thumb.jpg'))
   await putImage(join(attach, '2_' + stamp + '_t.dat'))
+  await putImage(join(directory, 'cache', '2026-04', 'Message', hash, 'Thumb', '4_' + stamp + '_thumb.jpg'))
   await putImage(join(attach, digest + '_t.dat'))
   // Only the size metadata is relevant to which of the existing copies wins.
   const larger = Buffer.from(PNG)
@@ -147,10 +148,12 @@ test('restores local video, webpage, and larger Bubble preview candidates', asyn
     ['message_0:1', { localId: 1n, stamp, type: 43, content: '<msg><videomsg><md5>' + digest + '</md5></videomsg></msg>' }],
     ['message_0:2', { localId: 2n, stamp, type: 49, content: '<msg><appmsg><type>5</type></appmsg></msg>' }],
     ['message_0:3', { localId: 3n, stamp, type: 3, content: '<img md5="' + digest + '" />' }],
+    ['message_0:4', { localId: 4n, stamp, type: 49, content: '<appmsg><type>5</type><url>https://mp.weixin.qq.com/s/test</url></appmsg>' }],
   ]))
   assert.deepEqual(read('message_0:1'), { body: PNG, mediaType: 'image/png', status: 'thumbnail' })
   assert.deepEqual(read('message_0:2'), { body: PNG, mediaType: 'image/png', status: 'thumbnail' })
   assert.deepEqual(read('message_0:3'), { body: larger, mediaType: 'image/png', status: 'preview' })
+  assert.deepEqual(read('message_0:4'), { body: PNG, mediaType: 'image/png', status: 'thumbnail' })
 })
 
 test('HTML batch reuses validated CDN cache by original message URL or digest, isolated by account', async t => {

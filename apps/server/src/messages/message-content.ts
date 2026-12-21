@@ -61,7 +61,7 @@ function safeUrl(raw: string) {
 }
 
 export function decodeMessage(content: unknown, source: unknown, rawType: bigint, sender: string | null,
-                              lookup?: (serverId: string) => { content: unknown; sender: string } | undefined) {
+                              lookup?: (serverId: string) => { content: unknown; sender: string } | undefined, business = false) {
   const primary = Number(BigInt.asUintN(32, rawType))
   const encodedSubtype = Number((rawType >> 32n) & 0xffffffffn)
   let text = asText(content)
@@ -121,5 +121,5 @@ export function decodeMessage(content: unknown, source: unknown, rawType: bigint
     if (!stored) return undefined
     const decoded = asText(stored.content)
     return stored.sender && decoded.startsWith(`${stored.sender}:\n`) ? decoded.slice(stored.sender.length + 2) : decoded
-  } : undefined, encodedSubtype)) }
+  } : undefined, encodedSubtype, business)) }
 }

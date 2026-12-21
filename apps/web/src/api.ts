@@ -62,12 +62,17 @@ export interface AiChatRoute {
   model: { id: string; thinking: 'enabled' | 'disabled' | null; web_search: boolean }
 }
 
+export type ConversationFolder = 'folded' | 'official' | 'service'
+
 export interface Conversation {
   id: string
   name: string
   kind: 'group' | 'private'
   timestamp_ms: number
   avatar_url?: string
+  pinned?: boolean
+  summary?: string
+  folder?: ConversationFolder
 }
 
 export interface LocalReaderAccount {
@@ -199,7 +204,9 @@ export interface Forwarded {
   text: string
   quotes: { sender: string; text: string }[]
   kind?: 'image' | 'record' | 'link' | 'text' | 'other'
+  article?: Pick<NonNullable<HistoryMessage['link']>, 'title' | 'description' | 'source'>
   image_url?: string
+  cover_url?: string
   avatar_url?: string
   url?: string
   forwarded?: Forwarded[]
@@ -233,6 +240,7 @@ export function isMessageCardKind(kind: string): kind is MessageCardKind {
 export interface HistoryMessage extends ActivityMessage {
   messageId: string
   timestampMs: number
+  articles?: Array<{ title: string; description: string; url: string; cover: string; pictures?: string[]; picture_count?: number }>
   direction: 'in' | 'out'
   kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'channel_post' | 'voice' | 'video' | 'location_share' | 'location' | 'transfer' | 'other' | MessageCardKind
   quotes?: { sender: string; text: string }[]
@@ -528,9 +536,9 @@ export const api = {
     request<{ items: { sessionId: string; displayName: string; original_name: string; remark: string }[]; hasMore: boolean }>(
       `/reader/groups?${new URLSearchParams({ q })}`,
     ),
-  conversations: (q: string, kind: string, offset: number, account_ref?: string) =>
+  conversations: (q: string, kind: string, offset: number, account_ref?: string, view?: 'desktop' | ConversationFolder) =>
     request<{ items: Conversation[]; has_more: boolean }>(
-      `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset), ...(account_ref ? { account_ref } : {}) })}`,
+      `/reader/history/conversations?${new URLSearchParams({ q, kind, offset: String(offset), ...(account_ref ? { account_ref } : {}), ...(view ? { view } : {}) })}`,
     ),
   conversationMessages: (session_id: string, offset: number, query?: HistoryQuery, limit = 200) => {
     const params = new URLSearchParams({ session_id, offset: String(offset), limit: String(limit) })

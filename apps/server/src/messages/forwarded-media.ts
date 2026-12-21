@@ -8,7 +8,7 @@ import type { SqlcipherReader } from '../reader/sqlcipher-reader.js'
 import { boundedText, ReaderError } from '../shared/input.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { asText, decodeMessage } from './message-content.js'
-import { cachedImageReader, protobufBytes, readMediaRow } from './message-image.js'
+import { cachedImageReader, protobufBytes, readMediaRow, readMessageImageRow } from './message-image.js'
 import { forwardedMedia, type Forwarded } from './message-structured.js'
 
 type RecordMessage = { timestampMs: number; forwarded?: Forwarded[]; text: string }
@@ -20,20 +20,24 @@ const month = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', year
 export function linkForwardedMedia(items: Forwarded[], query: URLSearchParams, prefix = '') {
   for (const [index, entry] of items.entries()) {
     const path = prefix + index
-    const sender = forwardedMedia.get(entry)?.senderId
+    const hints = forwardedMedia.get(entry)
+    const sender = hints?.senderId
     if (sender) entry.avatar_url = localAvatarLink(query.get('account_ref')!, sender)
-    if (entry.kind === 'image') entry.image_url = '/api/reader/recent/forwarded-image?' + query + '&item=' + path
+    if (entry.kind === 'image' || (entry.kind === 'link' && entry.url && hints?.sourceId)) {
+      const url = '/api/reader/recent/forwarded-image?' + query + '&item=' + path
+      if (entry.kind === 'image') entry.image_url = url
+      else entry.cover_url = url
+    }
     if (entry.forwarded) linkForwardedMedia(entry.forwarded, query, path + '.')
   }
 }
 
-function storedRecord(reader: SqlcipherReader, session: string, id: string) {
+function storedShare(reader: SqlcipherReader, session: string, id: string) {
   const row = readMediaRow(reader, session, id, 49)
   if (!row) return
   const content = asText(row.content).replace(/^[\w.@-]{1,256}:\r?\n(?=\s*<)/, '')
   const message = decodeMessage(content, undefined, row.rawType, null)
-  if (!message.forwarded?.length) return
-  return { timestampMs: Number(row.stamp) * 1000, items: message.forwarded, packed: row.packed }
+  return { row, items: message.forwarded, link: message.link, timestampMs: Number(row.stamp) * 1000 }
 }
 
 // Record folders are scoped to the outer message's month, not the date printed on an entry.
@@ -50,15 +54,31 @@ function recordFolder(session: string, timestamp: number, packed: unknown) {
 function mediaResolver(reader: SqlcipherReader, dataDir: string, session: string, timestamp: number, packed: unknown) {
   const read = cachedImageReader(reader, dataDir)
   const outer = recordFolder(session, timestamp, packed)
-  const sources = new Map<string, ReturnType<typeof storedRecord>>()
-  function nestedSource(parent: Forwarded) {
-    const id = forwardedMedia.get(parent)?.sourceId
+  // A newly forwarded photo may not have a copy in Rec yet. The group file ID
+  // refers to the original attachment; the new copy can have a different digest.
+  function originalPhoto(entry: Forwarded) {
+    const hints = forwardedMedia.get(entry)
+    if (!hints?.sourceId || !hints.originalImageId) return
+    try {
+      const id = reader.localMessageId(session, hints.sourceId)
+      const row = id && readMediaRow(reader, session, id, 3)
+      if (!row) return
+      const image = /<img\b[^>]*>/i.exec(asText(row.content))?.[0] ?? ''
+      const fileId = /\bcdnmidimgurl\s*=\s*["']([a-f0-9]+)["']/i.exec(image)?.[1]
+      if (fileId === hints.originalImageId) return readMessageImageRow(reader, dataDir, session, row)
+    } catch (error) {
+      if (!(error instanceof ReaderError)) throw error
+    }
+  }
+  const sources = new Map<string, ReturnType<typeof storedShare>>()
+  function originalShare(entry: Forwarded) {
+    const id = forwardedMedia.get(entry)?.sourceId
     if (!id) return
     if (!sources.has(id)) {
       let source
       try {
         const original = reader.localMessageId(session, id)
-        if (original) source = storedRecord(reader, session, original)
+        if (original) source = storedShare(reader, session, original)
       } catch (error) {
         if (!(error instanceof ReaderError)) throw error
       }
@@ -66,25 +86,32 @@ function mediaResolver(reader: SqlcipherReader, dataDir: string, session: string
     }
     return sources.get(id)
   }
-  return (entry: Forwarded, index: number, parent?: Forwarded) => {
-    if (entry.kind !== 'image') return
+  function recordPhoto(entry: Forwarded, index: number, parent?: Forwarded) {
     let folder = outer
     if (parent) {
-      const source = nestedSource(parent)
-      const original = source?.items[index]
+      const source = originalShare(parent)
+      const original = source?.items?.[index]
       if (!source || original?.kind !== 'image') return
       // Never use the same index in the outer card. It may be a completely different picture.
       const a = forwardedMedia.get(entry)
       const b = forwardedMedia.get(original)
       const matches = a?.md5 && b?.md5 ? a.md5 === b.md5 : a?.dataId && a.dataId === b?.dataId
       if (!matches) return
-      folder = recordFolder(session, source.timestampMs, source.packed)
+      folder = recordFolder(session, source.timestampMs, source.row.packed)
     }
     if (!folder) return
     for (const suffix of ['', '_t']) {
       const image = read(join(folder, String(index) + suffix))
       if (image) return { ...image, status: suffix ? 'thumbnail' : 'original' }
     }
+  }
+  return (entry: Forwarded, index: number, parent?: Forwarded) => {
+    if (entry.kind === 'image') return recordPhoto(entry, index, parent) ?? originalPhoto(entry)
+    if (entry.kind !== 'link' || !entry.url) return
+    // The article cover belongs to its original share, never a photo at the same index.
+    const source = originalShare(entry)
+    if (source?.link?.url !== entry.url) return
+    return readMessageImageRow(reader, dataDir, session, source.row)
   }
 }
 
@@ -103,10 +130,14 @@ export async function exportForwardedMedia(reader: SqlcipherReader, message: Rec
         }
         entry.avatar_url = avatars.get(sender)
       }
-      if (entry.kind === 'image') {
+      if (entry.kind === 'image' || entry.kind === 'link') {
         const image = resolve(entry, index, parent)
-        entry.image_url = image && await addImage('img', image.body, image.mediaType)
-        if (!image) missing++
+        const path = image && await addImage('img', image.body, image.mediaType)
+        if (entry.kind === 'link') entry.cover_url = path
+        else {
+          entry.image_url = path
+          if (!image) missing++
+        }
       }
       if (entry.forwarded) await write(entry.forwarded, entry)
     }
@@ -130,9 +161,9 @@ export class ForwardedImageController {
       throw new ReaderError(422, '转发图片查询参数无效')
     }
     const reader = this.state.selected(ref)
-    const record = storedRecord(reader, session, id)
+    const record = storedShare(reader, session, id)
     const missing = new ReaderError(404, '本机暂无这张转发图片')
-    if (!record) throw missing
+    if (!record?.items?.length) throw missing
     const indices = path.split('.').map(Number)
     const index = indices.pop()!
     let parent: Forwarded | undefined
@@ -143,8 +174,8 @@ export class ForwardedImageController {
       items = parent.forwarded
     }
     const entry = items[index]
-    if (entry?.kind !== 'image') throw missing
-    const image = mediaResolver(reader, this.settings.dataDir, session, record.timestampMs, record.packed)(entry, index, parent)
+    if (!entry) throw missing
+    const image = mediaResolver(reader, this.settings.dataDir, session, record.timestampMs, record.row.packed)(entry, index, parent)
     if (!image) throw missing
     response.set({ 'Content-Type': image.mediaType, 'X-Image-Quality': image.status, 'Cache-Control': 'no-store' }).send(image.body)
   }

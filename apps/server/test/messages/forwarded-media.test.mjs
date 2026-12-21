@@ -26,6 +26,96 @@ const nested = '<dataitem datatype="17"><recordxml>' + record(text + photo('inne
 const xml = wrap(nested + photo('outer') + photo('missing'))
 const stamp = Date.parse('2026-12-01T00:01:00+08:00')
 
+test('转发照片未缓存时，原消息和文件标识须同时匹配才可补图', async t => {
+  const staging = mkdtempDisposableSync(join(tmpdir(), 'wechat-bot-original-photo-'))
+  const db = new Database(':memory:')
+  t.after(() => { db.close(); staging.remove() })
+  const fileId = 'ab'.repeat(97)
+  const digest = createHash('md5').update(png).digest('hex')
+  const from = id => '<dataitem datatype="2"><group><fileid>' + id + '</fileid></group>'
+    + '<fromnewmsgid>' + serverId + '</fromnewmsgid></dataitem>'
+  const message = { timestampMs: stamp, ...decodeMessage(wrap(from(fileId) + from('cd'.repeat(97))), null, 49n, null) }
+  db.exec('CREATE TABLE Msg_' + hash + ' (local_id INTEGER PRIMARY KEY, local_type INTEGER, create_time INTEGER, message_content TEXT)')
+  db.prepare('INSERT INTO Msg_' + hash + ' VALUES (1,3,?,?)').run(stamp / 1000 + 1,
+    '<msg><img cdnmidimgurl="' + fileId + '" md5="' + digest + '"/></msg>')
+  const folder = join(staging.path, 'msg', 'attach', hash, '2026-12', 'Img')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, digest + '_h.dat'), png)
+  const reader = {
+    root: staging.path, account: 'fixture', accountRef,
+    open(name, query) { assert.equal(name, 'message/message_0.db'); return query(db) },
+    localMessageId(room, id) {
+      assert.equal(room, session)
+      assert.equal(id, serverId)
+      return 'message_0:1'
+    },
+  }
+  const missing = await exportForwardedMedia(reader, message, async (kind, body) => {
+    assert.deepEqual(body, png)
+    return 'resource/' + kind + '/photo.png'
+  }, staging.path, session, undefined)
+  assert.equal(missing, 1)
+  assert.equal(message.forwarded[0].image_url, 'resource/img/photo.png')
+  assert.equal(message.forwarded[1].image_url, undefined)
+  assert.ok(!JSON.stringify(message).includes(fileId))
+})
+
+test('文章封面只取同一会话且原文地址一致的分享，嵌套复用，缺少封面不计入缺图', async t => {
+  const staging = mkdtempDisposableSync(join(tmpdir(), 'wechat-bot-article-'))
+  const db = new Database(':memory:')
+  t.after(() => { db.close(); staging.remove() })
+  db.exec('CREATE TABLE Msg_' + hash + ' (local_id INTEGER PRIMARY KEY, local_type INTEGER, create_time INTEGER, message_content TEXT)')
+  const insert = db.prepare('INSERT INTO Msg_' + hash + ' VALUES (?,49,?,?)')
+  const url = 'https://mp.weixin.qq.com/s/reading'
+  const link = destination => `<dataitem datatype="5"><datatitle>读书分享</datatitle><streamweburl>${destination}</streamweburl>
+    <fromnewmsgid>${serverId}</fromnewmsgid></dataitem>`
+  const entries = link(url) + '<dataitem datatype="17"><recordxml>' + record(link(url)) + '</recordxml></dataitem>' + link(url + '2')
+  insert.run(1, stamp / 1000, 'sender:\n<msg><appmsg><type>5</type><url>' + url + '</url></appmsg></msg>')
+  insert.run(2, stamp / 1000, wrap(entries))
+  const folder = join(staging.path, 'cache', '2026-12', 'Message', hash, 'Thumb')
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, '1_' + stamp / 1000 + '_thumb.jpg'), png)
+  let lookups = 0
+  const reader = {
+    root: staging.path, account: 'fixture', accountRef,
+    open(name, query) { assert.equal(name, 'message/message_0.db'); return query(db) },
+    localMessageId(room, id) {
+      assert.equal(room, session)
+      assert.equal(id, serverId)
+      lookups++
+      return 'message_0:1'
+    },
+  }
+  const message = { timestampMs: stamp, ...decodeMessage(wrap(entries), null, 49n, null) }
+  const query = { account_ref: accountRef, session_id: session, message_id: 'message_0:2' }
+  linkForwardedMedia(message.forwarded, new URLSearchParams(query))
+  const [first, inner, wrong] = message.forwarded
+  const controller = new ForwardedImageController({ selected: () => reader }, { dataDir: staging.path })
+  const preview = entry => {
+    let result
+    const params = new URL(entry.cover_url, 'http://localhost').searchParams
+    controller.image(Object.fromEntries(params), { set() { return this }, send(body) { result = body } })
+    return result
+  }
+  assert.equal(first.image_url, undefined)
+  assert.match(inner.forwarded[0].cover_url, /item=1\.0$/)
+  assert.deepEqual(preview(first), png)
+  assert.deepEqual(preview(inner.forwarded[0]), png)
+  assert.throws(() => preview(wrong), { status: 404 })
+  lookups = 0
+  const missing = await exportForwardedMedia(reader, message, async (kind, body) => {
+    assert.equal(kind, 'img')
+    assert.deepEqual(body, png)
+    return 'resource/img/cover.png'
+  }, staging.path, session, undefined)
+  assert.equal(lookups, 1)
+  assert.equal(missing, 0)
+  assert.equal(first.cover_url, 'resource/img/cover.png')
+  assert.equal(inner.forwarded[0].cover_url, first.cover_url)
+  assert.equal(wrong.cover_url, undefined)
+  assert.doesNotMatch(JSON.stringify(message), /\/api\/|9223372036854775806/)
+})
+
 test('转发详情与离线导出按原序号选图，子记录按原消息定位，禁止错图和路径穿越', async t => {
   const staging = mkdtempDisposableSync(join(tmpdir(), 'wechat-bot-forwarded-'))
   const db = new Database(':memory:')

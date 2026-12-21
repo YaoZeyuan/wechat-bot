@@ -1,6 +1,17 @@
-import type { Conversation, HistoryMessage, HistoryQuery } from './api'
+import type { Conversation, ConversationFolder, HistoryMessage, HistoryQuery } from './api'
 
 export type TimelinePosition = 'latest' | { messageId: string; offset: number }
+
+export interface FolderPage {
+  view: ConversationFolder
+  items: Conversation[]
+  offset: number
+  more: boolean
+  scrollTop: number
+  busy: boolean
+  error?: string
+  requestId?: string
+}
 
 export interface HistoryWorkspaceSnapshot {
   accountKey: string
@@ -10,6 +21,7 @@ export interface HistoryWorkspaceSnapshot {
   conversationOffset: number
   moreConversations: boolean
   listPending: boolean
+  folder?: FolderPage
   selected?: Conversation
   messages: HistoryMessage[]
   messageOffset: number
