@@ -23,19 +23,14 @@ function shortDate(value: number) {
   <button type="button" class="conversation" :class="{ active, pinned: conversation.pinned, member: inside }"
     :aria-pressed="inside ? undefined : !!active" :data-folder="conversation.folder"
     :data-session="conversation.folder ? undefined : conversation.id">
-    <span v-if="conversation.folder" class="folder-icon" :class="conversation.folder" aria-hidden="true">
+    <span v-if="conversation.folder" class="folder-icon" aria-hidden="true">
       <svg viewBox="0 0 24 24" fill="currentColor">
-        <path v-if="conversation.folder === 'official'" d="M2 4c5 .8 9 3.5 9 8v8c-5-.8-9-3.5-9-8zm20 0c-5 .8-9 3.5-9 8v8c5-.8 9-3.5 9-8z" />
-        <path v-else-if="conversation.folder === 'service'" d="M2 12 7 3l5 9 5-9 5 9-5 9-5-9-5 9Z" stroke="currentColor" stroke-linejoin="round" />
-        <g v-else>
-          <path d="M3 11a9 8 0 1 1 9 8 10 10 0 0 1-3-.5L5 20l1-3a8 8 0 0 1-3-6Z" />
-          <circle cx="18" cy="18" r="4.6" stroke="#fff" stroke-width="1.4" />
-          <path d="M16 18h4" stroke="#fff" stroke-width="1.4" stroke-linecap="round" />
-        </g>
+        <path d="M3 11a9 8 0 1 1 9 8 10 10 0 0 1-3-.5L5 20l1-3a8 8 0 0 1-3-6Z" />
+        <circle cx="18" cy="18" r="4.6" stroke="#fff" stroke-width="1.4" />
+        <path d="M16 18h4" stroke="#fff" stroke-width="1.4" stroke-linecap="round" />
       </svg>
     </span>
-    <WorkspaceAvatar v-else :class="{ round: inside && inside !== 'folded' }"
-      :name="displayNickname(conversation.name)" :url="conversation.avatar_url" />
+    <WorkspaceAvatar v-else :name="displayNickname(conversation.name)" :url="conversation.avatar_url" />
     <span class="conversation-label">
       <span class="conversation-heading">
         <strong :title="displayNickname(conversation.name)">{{ displayNickname(conversation.name) }}</strong>
@@ -66,12 +61,8 @@ function shortDate(value: number) {
 .conversation:focus-visible { outline-offset: -3px; }
 .conversation.member { --avatar-size: 40px; gap: 12px; padding: 14px clamp(16px, 2.2vw, 30px); }
 .member:hover { background: #ededef; }
-.round { border-radius: 50%; }
-.folder-icon { flex: none; display: grid; place-items: center; width: var(--avatar-size); height: var(--avatar-size); border-radius: 7px; background: #148cf3; color: #fff; }
-.service { background: #0ba9fc; }
-.folded { background: #fff; color: #ff9b36; }
-.folder-icon svg { width: 65%; }
-.folded svg { width: 76%; }
+.folder-icon { flex: none; display: grid; place-items: center; width: var(--avatar-size); height: var(--avatar-size); border-radius: 7px; background: #fff; color: #ff9b36; }
+.folder-icon svg { width: 76%; }
 .conversation-label { flex: 1; min-width: 0; }
 .conversation-heading { display: flex; align-items: center; gap: 5px; }
 .conversation-label strong, .conversation-label small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

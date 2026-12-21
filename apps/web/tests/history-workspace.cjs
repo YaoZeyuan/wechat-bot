@@ -29,6 +29,7 @@ const createContext = new Function('require', 'exports', transpile(fs.readFileSy
 
 const accountA = { account: 'fixture-a', database_path: 'fixture/account-a', keys_available: true, nickname: 'Fixture A' }
 const accountB = { account: 'fixture-b', database_path: 'fixture/account-b', keys_available: true, nickname: 'Fixture B' }
+class ApiRequestError extends Error {}
 const groups = [
   { id: 'group-a', name: 'Group A', kind: 'group', timestamp_ms: 1 },
   { id: 'group-b', name: 'Group B', kind: 'group', timestamp_ms: 2 },
@@ -104,7 +105,10 @@ function harness(options = {}) {
       calls.lists.push({ q, kind, offset, accountRef, view })
       return options.conversations ? options.conversations(q, kind, offset, view) : page(groups)
     },
-    conversationDetails: async id => ({ ...groups.find(group => group.id === id), id }),
+    conversationDetails: async id => {
+      if (options.hidden === id) throw Object.assign(new ApiRequestError('Hidden'), { status: 404 })
+      return { ...groups.find(group => group.id === id), id }
+    },
     conversationMessages: async (id, offset, query, limit) => {
       calls.messages.push({ id, offset }); calls.messagePages.push({ query, limit })
       return options.messages ? options.messages(id, offset, query, limit) : page([message(id + '-1')])
@@ -131,7 +135,7 @@ function harness(options = {}) {
   const vm = scope.run(() => createSetup(name => {
     if (name === 'vue') return { ...vue, onMounted: () => {}, onBeforeUnmount: fn => { onUnmount = fn } }
     if (name === 'vue-router') return { useRoute: () => route, useRouter: () => router }
-    if (name === './api') return { api, requestIdOf: cause => cause?.requestId }
+    if (name === './api') return { api, ApiRequestError, requestIdOf: cause => cause?.requestId }
     if (name === './historyWorkspaceState') return cache
     if (name === './readerContext') return ctx
     if (name === './messageTypes') return messageTypes
@@ -278,20 +282,19 @@ test('deep links restore the conversation and filters; browser back follows the 
   assert.equal(app.calls.lists.at(-1).view, undefined)
 })
 
-const folders = ['service', 'official', 'folded'].map(folder =>
-  ({ id: 'entry-' + folder, name: folder, kind: 'private', folder, timestamp_ms: 3 }))
+const folded = { id: '@placeholder_foldgroup', name: '折叠的聊天', kind: 'private', folder: 'folded', timestamp_ms: 3 }
 
 test('desktop entries open account-scoped folders and preserve the page through detail and return navigation', async t => {
   const account = { ...accountA, account_ref: 'fixture-account-reference' }
   const app = harness({ account, conversations: (_, __, offset, view) => {
-    if (view === 'desktop') return page(folders)
+    if (view === 'desktop') return page([folded])
     if (offset === 0) return page([groups[0]], true)
     return page(groups)
   } })
   t.after(() => app.close())
   await app.vm.initialize(); await settle()
   assert.equal(app.calls.lists[0].view, 'desktop')
-  await app.vm.chooseConversation(folders[2]); await settle()
+  await app.vm.chooseConversation(folded); await settle()
   assert.equal(app.route.query.folder, 'folded')
   assert.equal(app.route.query.session, undefined)
   assert.equal(app.calls.messages.length, 0)
@@ -312,50 +315,64 @@ test('desktop entries open account-scoped folders and preserve the page through 
   await app.vm.backToList(); await settle()
   assert.equal(app.vm.folder.value, undefined)
   assert.equal(app.route.query.folder, undefined)
-  assert.deepEqual(app.vm.conversations.value, folders)
+  assert.deepEqual(app.vm.conversations.value, [folded])
 })
 
-test('a stale folder cannot replace another category or an ordinary chat, and failed pages are retryable', async t => {
+test('a stale folded list cannot replace a newly opened one, and failed pages are retryable', async t => {
   let finishFirst, attempts = 0
-  const account = { id: 'fixture-official', kind: 'private', name: 'Fixture' }
   const app = harness({ conversations: (_, __, offset, view) => {
-    if (view === 'desktop') return page([...folders, ...groups])
-    if (view === 'service') return new Promise(resolve => { finishFirst = resolve })
-    if (offset === 0) return page([account], true)
+    if (view === 'desktop') return page([folded, ...groups])
+    if (!finishFirst) return new Promise(resolve => { finishFirst = resolve })
+    if (offset === 0) return page([groups[1]], true)
     if (!attempts++) throw Object.assign(new Error('Fixture failure'), { requestId: 'abc' })
     return page([])
   } })
   t.after(() => app.close())
   await app.vm.initialize(); await settle()
-  await app.vm.chooseConversation(folders[0]); await settle()
-  await app.vm.chooseConversation(folders[1]); await settle()
+  await app.vm.chooseConversation(folded); await settle()
+  await app.vm.chooseConversation(groups[0]); await settle()
+  await app.vm.chooseConversation(folded); await settle()
   finishFirst(page(groups)); await settle()
-  assert.deepEqual(app.vm.folder.value.items, [account])
-  await app.vm.loadFolder('official', true)
+  assert.deepEqual(app.vm.folder.value.items, [groups[1]])
+  await app.vm.loadFolder('folded', true)
   assert.equal(app.vm.folder.value.requestId, 'abc')
   assert.equal(app.vm.folder.value.error, 'Fixture failure')
   assert.equal(app.vm.folder.value.offset, 1)
-  await app.vm.loadFolder('official', true)
+  await app.vm.loadFolder('folded', true)
   assert.equal(app.vm.folder.value.error, undefined)
   assert.equal(app.vm.folder.value.more, false)
-  await app.vm.chooseConversation(account, 'official'); await settle()
+  await app.vm.chooseConversation(groups[1], 'folded'); await settle()
   await app.router.back(); await settle()
-  assert.equal(app.vm.folder.value.view, 'official')
+  assert.equal(app.vm.folder.value.view, 'folded')
   assert.equal(app.vm.selected.value, undefined)
   await app.vm.chooseConversation(groups[0]); await settle()
   assert.equal(app.vm.folder.value, undefined)
   assert.equal(app.vm.selected.value.id, groups[0].id)
 })
 
+test('obsolete feed shortcuts and hidden direct links return to the desktop without loading messages', async () => {
+  for (const query of [{ folder: 'official', session: 'gh_author' }, { folder: 'service', session: 'city-service' }, { session: 'city-service' }]) {
+    cache.clearHistoryWorkspace()
+    const app = harness({ query, hidden: 'city-service' })
+    await app.vm.initialize(); await settle()
+    assert.equal(app.route.query.folder, undefined)
+    assert.equal(app.route.query.session, undefined)
+    assert.deepEqual(app.calls.lists.map(item => item.view), ['desktop'])
+    assert.deepEqual(app.calls.messages, [])
+    assert.equal(app.vm.selected.value, undefined)
+    app.close()
+  }
+})
+
 test('folder deep links and workspace restoration honor the account boundary and reject unknown views', async t => {
-  const first = harness({ query: { folder: 'service', session: groups[0].id } })
+  const first = harness({ query: { folder: 'folded', session: groups[0].id } })
   await first.vm.initialize(); await settle()
-  assert.equal(first.vm.folder.value.view, 'service')
+  assert.equal(first.vm.folder.value.view, 'folded')
   assert.equal(first.vm.selected.value.id, groups[0].id)
   first.close()
   const same = harness()
   await same.vm.initialize(); await settle()
-  assert.equal(same.route.query.folder, 'service')
+  assert.equal(same.route.query.folder, 'folded')
   assert.deepEqual(same.vm.folder.value.items, groups)
   assert.equal(same.vm.selected.value.id, groups[0].id)
   assert.equal(same.calls.lists.length, 0)

@@ -7,7 +7,7 @@ import type { decodeMessage } from '../messages/message-content.js'
 import { boundedInt, boundedText, ReaderError } from '../shared/input.js'
 import { serverDirectory, serverEntry } from '../paths.js'
 import { ReaderState } from './reader-state.js'
-import { desktopConversations } from './desktop-conversations.js'
+import { desktopConversations, hiddenAccountFilter } from './desktop-conversations.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { summaryMessage } from '../messages/transcript.js'
@@ -92,8 +92,14 @@ export class ReaderController {
 
   @Get('reader/history/details')
   details(@Query('session_id') sessionId: unknown, @Query('account_ref') accountRef: unknown) {
-    return this.logs.readStep('conversation_details', () =>
-      this.state.selected(ref(accountRef)).conversation(boundedText(sessionId, '会话 ID', 256)))
+    return this.logs.readStep('conversation_details', () => {
+      const reader = this.state.selected(ref(accountRef))
+      const id = boundedText(sessionId, '会话 ID', 256)
+      if (!id.endsWith('@chatroom') && hiddenAccountFilter(reader)(id)) {
+        throw new ReaderError(404, '聊天记录中不展示此会话')
+      }
+      return reader.conversation(id)
+    })
   }
 
   @Get('reader/history/conversations')
@@ -104,8 +110,7 @@ export class ReaderController {
     const q = boundedText(query.q ?? '', '搜索词', 100, true)
     const offset = numberQuery(query.offset, 0, '偏移量', 0, 100000)
     const limit = numberQuery(query.limit, 50, '每页条数', 1, 100)
-    if (view !== undefined && (q || kind !== 'all' ||
-      (view !== 'desktop' && view !== 'folded' && view !== 'official' && view !== 'service'))) {
+    if (view !== undefined && (q || kind !== 'all' || (view !== 'desktop' && view !== 'folded'))) {
       throw new ReaderError(422, '会话列表视图或筛选条件无效')
     }
     return this.logs.readStep('conversation_list', () => {

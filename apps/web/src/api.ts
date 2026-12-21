@@ -62,7 +62,7 @@ export interface AiChatRoute {
   model: { id: string; thinking: 'enabled' | 'disabled' | null; web_search: boolean }
 }
 
-export type ConversationFolder = 'folded' | 'official' | 'service'
+export type ConversationFolder = 'folded'
 
 export interface Conversation {
   id: string
@@ -240,7 +240,6 @@ export function isMessageCardKind(kind: string): kind is MessageCardKind {
 export interface HistoryMessage extends ActivityMessage {
   messageId: string
   timestampMs: number
-  articles?: Array<{ title: string; description: string; url: string; cover: string; pictures?: string[]; picture_count?: number }>
   direction: 'in' | 'out'
   kind: 'text' | 'link' | 'quote' | 'emoji' | 'red_packet' | 'mini_program' | 'channel_post' | 'voice' | 'video' | 'location_share' | 'location' | 'transfer' | 'other' | MessageCardKind
   quotes?: { sender: string; text: string }[]

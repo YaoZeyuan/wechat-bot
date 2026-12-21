@@ -76,6 +76,7 @@ async function buildFixture(parent) {
           ('old@chatroom', 1710000001, 9, 0, '周五见', '小林'),
           ('@placeholder_foldgroup', 1710000001, 0, 0, '群消息', ''),
           ('brandsessionholder', 1710000004, 1, 0, '读书会：新书', ''),
+          ('brandservicesessionholder', 1710000006, 2, 0, '市民服务：办事指引', ''),
           ('gh_author', 4, 4, 0, '本地旧文', ''),
           ('city-service', 1710000002, 0, 0, '办事指引', ''),
           ('gh_bank', 8, 9999, 0, '通知', ''),
@@ -253,21 +254,34 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
   const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
   assert.deepEqual(groups.items.map(row => row.id), [group])
-  await t.test('desktop folders precede pagination and business messages keep their own shard cursors', async () => {
+  await t.test('account folders and members are omitted before pagination, search and contact filtering', async () => {
     const list = async view => (await fetch(`${base}/api/reader/history/conversations?view=${view}`)).json()
     const first = await list('desktop&limit=3')
     assert.equal(first.has_more, true)
     assert.equal(first.items[0].pinned, true)
-    assert.deepEqual(first.items.map(x => x.name), ['备注', '公众号', '测试群'])
+    assert.deepEqual(first.items.map(x => x.name), ['备注', '测试群', '折叠的聊天'])
+    assert.equal(first.items[2].summary, '群消息')
     const next = await list('desktop&offset=3')
     assert.equal(next.has_more, false)
-    assert.deepEqual(next.items.map(x => x.name), ['服务号', '折叠的聊天', '微信支付'])
-    assert.equal(next.items[0].timestamp_ms, 1710000002000)
-    assert.equal(next.items[1].summary, '群消息')
-    assert.deepEqual((await list('service')).items.map(x => x.name), ['市民服务', '银行'])
-    assert.deepEqual((await list('official')).items.map(x => x.name), ['读书会'])
+    assert.deepEqual(next.items.map(x => x.name), ['微信支付'])
     assert.deepEqual((await list('folded')).items.map(x => x.summary), ['小林：周五见'])
-    assert.equal((await fetch(`${base}/api/reader/history/conversations?view=other`)).status, 422)
+    const history = base + '/api/reader/history'
+    for (const view of ['official', 'service', 'other']) {
+      assert.equal((await fetch(history + '/conversations?view=' + view)).status, 422)
+    }
+    const excluded = ['city-service', 'gh_author', 'gh_bank', 'brandsessionholder', 'brandservicesessionholder']
+    for (const id of excluded) {
+      assert.equal((await fetch(history + '/details?session_id=' + id)).status, 404)
+      const matches = await (await fetch(history + '/conversations?q=' + id)).json()
+      assert.deepEqual(matches.items, [])
+    }
+    const privatePage = await (await fetch(history + '/conversations?kind=private')).json()
+    assert.ok(privatePage.items.some(item => item.id === 'fixture-member'))
+    assert.equal(privatePage.items.some(item => excluded.includes(item.id)), false)
+    const named = await (await fetch(history + '/conversations?kind=private&q=市民服务')).json()
+    assert.deepEqual(named.items, [])
+  })
+  await t.test('business messages retain their shard cursors for direct history reads', async () => {
     const url = `${base}/api/reader/history/messages?account_ref=${selected.account_ref}&session_id=city-service&limit=1`
     const newest = await (await fetch(url)).json()
     assert.deepEqual(newest.items[0].articles.map(x => x.title), ['头条1', '次条'])

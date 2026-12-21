@@ -6,6 +6,7 @@ import DatabaseDriver from 'better-sqlite3-multiple-ciphers'
 import { decodeMessage } from '../messages/message-content.js'
 import { avatarResource, forwardedMedia, type Forwarded } from '../messages/message-structured.js'
 import { ReaderError, record } from '../shared/input.js'
+import { hiddenAccountFilter } from './desktop-conversations.js'
 
 type Row = Record<string, unknown>
 type Database = InstanceType<typeof DatabaseDriver>
@@ -384,6 +385,7 @@ export class SqlcipherReader {
 
   conversations(search: string, kind: string, offset: number, limit: number) {
     const items: Array<Contact & { kind: string; timestamp_ms: number }> = []
+    const hidden = kind === 'group' ? undefined : hiddenAccountFilter(this)
     const term = search.toLowerCase()
     let count = 0
     return this.open('session/session.db', db => {
@@ -391,8 +393,7 @@ export class SqlcipherReader {
       const order = columns.has('sort_timestamp') ? 'sort_timestamp' : 'last_timestamp'
       const sessions = db.prepare<string[], Row>(`
         SELECT username, last_timestamp FROM SessionTable
-        WHERE username <> '' AND substr(username, 1, 3) <> 'gh_'
-          AND username NOT IN ('brandsessionholder', 'brandservicesessionholder', '@placeholder_foldgroup')
+        WHERE username <> '' AND substr(username, 1, 3) <> 'gh_' AND username <> '@placeholder_foldgroup'
           AND (?='all' OR (username LIKE '%@chatroom') = (?='group'))
         ORDER BY ${order} DESC, username`)
       const batch: Row[] = []
@@ -410,6 +411,7 @@ export class SqlcipherReader {
         return false
       }
       for (const row of sessions.iterate(kind, kind)) {
+        if (hidden?.(String(row.username))) continue
         batch.push(row)
         if (batch.length === 100 && consume()) return { items, has_more: true }
       }

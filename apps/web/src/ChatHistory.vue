@@ -2,10 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { List as ArcoList } from '@arco-design/web-vue'
-import { api, readerImageUrl, requestIdOf, type Conversation, type ConversationDetails, type ConversationFolder, type ForwardedRecord, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
+import { api, ApiRequestError, readerImageUrl, requestIdOf, type Conversation, type ConversationDetails, type ConversationFolder, type ForwardedRecord, type HistoryMessage, type HistoryQuery, type LocalReaderAccount, type MonitoredGroup } from './api'
 import { clearHistoryWorkspace, readHistoryWorkspace, saveHistoryWorkspace, type FolderPage, type HistoryWorkspaceSnapshot, type TimelinePosition } from './historyWorkspaceState'
 import { refreshReaderContext } from './readerContext'
-import AccountPush from './AccountPush.vue'
 import ConversationRow from './ConversationRow.vue'
 import HistoryMessageBody from './HistoryMessageBody.vue'
 import ChatImageViewer from './ChatImageViewer.vue'
@@ -34,11 +33,9 @@ const filters = [
 const query = ref('')
 const kind = ref('all')
 const conversations = ref<Conversation[]>([])
-const folderTitles = { folded: '折叠的聊天', official: '我关注的公众号', service: '我关注的服务号' }
 const folder = ref<FolderPage>()
 const folderList = ref<HTMLElement>()
-const accountChat = computed(() => folder.value?.view === 'service' || folder.value?.view === 'official')
-const backLabel = computed(() => folder.value ? '返回' + folderTitles[folder.value.view] : '返回会话列表')
+const backLabel = computed(() => folder.value ? '返回折叠的聊天' : '返回会话列表')
 const selected = ref<Conversation>()
 const messages = ref<HistoryMessage[]>([])
 const timeline = ref<HTMLElement>()
@@ -292,7 +289,7 @@ function routeState() {
     query: typeof route.query.q === 'string' ? route.query.q.slice(0, 100).trim() : '',
     kind: filters.some(item => item.key === route.query.kind) ? String(route.query.kind) : 'all',
     session: typeof route.query.session === 'string' ? route.query.session : '',
-    folder: typeof view === 'string' && Object.hasOwn(folderTitles, view) ? view as ConversationFolder : undefined,
+    folder: view === 'folded' ? 'folded' as const : undefined,
   }
 }
 
@@ -506,6 +503,11 @@ async function syncRoute() {
   if (!ready || !canRead.value || route.path !== '/history') return
   const version = ++navigationVersion
   const state = routeState()
+  // Discard the member along with an obsolete folder in a saved URL.
+  if (route.query.folder !== undefined && !state.folder) {
+    await router.replace({ path: '/history', query: { ...route.query, folder: undefined, session: undefined } })
+    return
+  }
   const listChanged = state.query !== appliedQuery || state.kind !== kind.value
   query.value = state.query
   kind.value = state.kind
@@ -541,6 +543,10 @@ async function syncRoute() {
     await openConversation(conversation)
   } catch (error) {
     if (!disposed && version === navigationVersion) {
+      if (error instanceof ApiRequestError && error.status === 404) {
+        await router.replace({ path: '/history', query: historyQuery('', appliedQuery) })
+        return
+      }
       messageError.value = (error as Error).message
       errorRequests.value.message = requestIdOf(error)
     }
@@ -894,12 +900,12 @@ onBeforeUnmount(() => {
         </footer>
       </aside>
 
-      <section ref="chatPanel" class="chat" :class="{ 'account-chat': accountChat }"
-        :aria-label="folder && !routeState().session ? folderTitles[folder.view] : '消息时间线'" tabindex="-1">
+      <section ref="chatPanel" class="chat"
+        :aria-label="folder && !routeState().session ? '折叠的聊天' : '消息时间线'" tabindex="-1">
         <div v-if="folder" v-show="!routeState().session" class="folder-panel">
           <header class="chat-header">
             <button class="tool-button" aria-label="返回会话列表" title="返回会话列表" @click="backToList"><ConsoleIcon name="back" /></button>
-            <div class="chat-identity"><h2>{{ folderTitles[folder.view] }}</h2></div>
+            <div class="chat-identity"><h2>折叠的聊天</h2></div>
             <button class="tool-button" aria-label="刷新分类" title="刷新分类" :disabled="folder.busy" @click="loadFolder(folder.view)">
               <ConsoleIcon name="refresh" />
             </button>
@@ -925,7 +931,7 @@ onBeforeUnmount(() => {
             </button>
             <div class="chat-identity">
               <h2 :title="displayNickname(selected.name)">{{ displayNickname(selected.name) }}</h2>
-              <p v-if="!accountChat">{{ selected.kind === 'group' ? '群聊' : '联系人' }}
+              <p>{{ selected.kind === 'group' ? '群聊' : '联系人' }}
                 <span v-if="selected.kind === 'group' && configuredGroup"> · 已配置机器人</span>
               </p>
             </div>
@@ -1000,8 +1006,6 @@ onBeforeUnmount(() => {
                 <div class="timeline-item">
                   <a-button v-if="!message" class="older" :loading="messagesBusy"
                     @click="openConversation(selected, true)">加载更早消息</a-button>
-                  <AccountPush v-else-if="message.articles?.length" :message="message"
-                    :data-message-id="message.messageId" :data-message-index="index" />
                   <template v-else>
                     <div v-if="startsDay(index)" class="day-marker"><time>{{ new Date(message.timestampMs).toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric' }) }}</time></div>
                     <article class="message-row" :data-message-id="message.messageId" :data-message-index="index"
@@ -1217,10 +1221,9 @@ onBeforeUnmount(() => {
 .notice-label { color: #62736a; font-size: 11px; }
 .notice :deep(.bubble) { max-width: min(100%, 640px); padding: 1px 5px; border: 0; background: transparent; color: #52675a; font-size: 13px; }
 .chat-footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 20px; border-top: 1px solid #dce4dc; background: #f7f9f5; color: #5b6c61; font-size: 11px; }
-.folder-panel, .account-chat { background: #fafafa; }
-.account-chat .chat-footer { background: #fafafa; border-color: #ececed; color: #737982; }
-.folder-panel .chat-header, .account-chat .chat-header { min-height: 58px; gap: 4px; padding: 10px 12px; background: #fafafa; border-color: #ececed; }
-.folder-panel .chat-identity h2, .account-chat .chat-identity h2 { font-size: 16px; font-weight: 500; color: #1c2125; }
+.folder-panel { background: #fafafa; }
+.folder-panel .chat-header { min-height: 58px; gap: 4px; padding: 10px 12px; background: #fafafa; border-color: #ececed; }
+.folder-panel .chat-identity h2 { font-size: 16px; font-weight: 500; color: #1c2125; }
 .inline-state { padding: 24px 12px; text-align: center; font-size: 13px; color: var(--muted); }
 .inline-state strong { display: block; color: #364c40; }
 .inline-state p { margin: 8px 0 14px; overflow-wrap: anywhere; }
