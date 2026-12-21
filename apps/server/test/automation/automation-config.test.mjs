@@ -1,19 +1,31 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempDisposableSync, readdirSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { mkdtempDisposableSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { createAutomationDatabase, inheritedSettings } from '../../dist/automation/automation-config.js'
 import { startServer } from '../../dist/main.js'
 
-test('automation settings retain the old SQLite schema, group inheritance and local contract', async t => {
-  const prefix = fileURLToPath(new URL('../../../../debug/automation-http-fixture-', import.meta.url))
-  mkdirSync(dirname(prefix), { recursive: true })
-  const folder = mkdtempDisposableSync(prefix)
-  mkdirSync(join(folder.path, 'local-data'))
-  writeFileSync(join(folder.path, 'local-data', 'group-plugins.json'), JSON.stringify({
-    _robot_wxid: 'fixture-legacy-owner',
-  }))
+test('a fresh automation database keeps rules separate from group enrollment across restarts', t => {
+  const folder = mkdtempDisposableSync(join(tmpdir(), 'automation-db-'))
+  t.after(() => folder.remove())
+  const group = '1234567890@chatroom'
+  createAutomationDatabase(folder.path)(db => {
+    assert.equal(inheritedSettings(db, group, 'activity_stats').enabled, false)
+    db.prepare('INSERT INTO rules VALUES (?, ?, ?)').run(group, '测试', JSON.stringify({ enabled: true, handler: 'open_baidu' }))
+    db.prepare('INSERT INTO plugin_defaults VALUES (?, ?)').run('activity_stats', JSON.stringify({ enabled: true }))
+    db.prepare('INSERT INTO group_plugin_settings VALUES (?, ?, ?)').run(group, 'activity_stats', JSON.stringify({ enabled: false }))
+  })
+  createAutomationDatabase(folder.path)(db => {
+    assert.deepEqual(db.prepare('SELECT * FROM monitored_groups').all(), [])
+    assert.equal(db.prepare('SELECT keyword FROM rules WHERE group_id=?').get(group).keyword, '测试')
+    assert.equal(inheritedSettings(db, group, 'activity_stats').enabled, false)
+    assert.equal(inheritedSettings(db, 'other@chatroom', 'activity_stats').enabled, true)
+  })
+})
+
+test('automation settings persist models, robot identity, rules and per-group overrides', async t => {
+  const folder = mkdtempDisposableSync(join(tmpdir(), 'automation-http-'))
   let app
   t.after(async () => {
     await app?.close()
@@ -48,17 +60,18 @@ test('automation settings retain the old SQLite schema, group inheritance and lo
   const later = await request('/reader/global-ai', 'PUT', { ...savedModel, model: 'fixture-model-2', api_key: '' })
   assert.equal(later.has_api_key, true)
   await request('/reader/global-ai', 'PUT', { ...savedModel, base_url: 'http://fixture.invalid/' }, 422)
-  const db = new DatabaseSync(join(folder.path, 'automation.db'))
-  try {
+  assert.equal((await request('/reader/trial-ai')).has_api_key, false)
+  const trial = await request('/reader/trial-ai', 'PUT', { ...savedModel, model: 'trial', thinking: 'enabled' })
+  assert.equal(trial.thinking, null)
+  assert.equal('api_key' in trial, false)
+  assert.deepEqual(await request('/reader/trial-ai'), trial)
+  assert.deepEqual(await request('/reader/global-ai'), later)
+  const database = createAutomationDatabase(folder.path)
+  database(db => {
     const row = db.prepare("SELECT settings FROM model_connections WHERE purpose='default'").get()
     assert.equal(JSON.parse(row.settings).api_key, dummyKey)
-  } finally {
-    db.close()
-  }
-  assert.equal((await request('/reader/robot-account')).wxid, 'fixture-legacy-owner')
-  const [backup] = readdirSync(join(folder.path, 'config-backups'))
-  assert.match(backup, /^before-workspace_config_v1-/)
-  assert.ok(readdirSync(join(folder.path, 'config-backups', backup)).includes('automation.db'))
+  })
+  assert.equal((await request('/reader/robot-account')).wxid, '')
   assert.equal((await request('/reader/robot-account', 'PUT', { wxid: ' fixture-robot ' })).wxid, 'fixture-robot')
   assert.equal((await request('/reader/robot-account')).wxid, 'fixture-robot')
 
@@ -94,7 +107,20 @@ test('automation settings retain the old SQLite schema, group inheritance and lo
   await request('/reader/rules?' + query, 'DELETE')
   assert.deepEqual((await request('/reader/rules')).items, [])
   await request('/reader/rules', 'PUT', rule)
+  database(db => {
+    const insert = db.prepare('INSERT INTO reader_cursors VALUES (?, ?)')
+    insert.run('account1:' + group, 'first')
+    insert.run('account2:' + group, 'second')
+    insert.run('account1:other@chatroom', 'other')
+  })
   await request(groupPath, 'DELETE')
   assert.deepEqual((await request('/reader/rules')).items, [])
   assert.deepEqual(await request('/reader/monitored-groups'), [])
+  database(db => {
+    const cursors = db.prepare('SELECT message_id FROM reader_cursors').all()
+    assert.deepEqual(cursors.map(row => row.message_id), ['other'])
+  })
+  await request('/reader/monitored-groups', 'PUT', { group_id: group, name: '示例群', enabled: true })
+  assert.equal((await selfIntro()).intro_reply, '初始介绍')
+  assert.deepEqual(await request(groupPath + '/plugins/ai_chat/routes'), routes)
 })

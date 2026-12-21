@@ -1,4 +1,4 @@
-// Adapted from server/wechat_keys.py and MIT-licensed wcdb-key-tool.
+// Adapted from MIT-licensed wcdb-key-tool.
 // See docs/third-party/wcdb-key-tool-LICENSE.txt.
 import { pbkdf2Sync } from 'node:crypto'
 import { verifyKey, type DatabasePage } from './local-key-files.js'

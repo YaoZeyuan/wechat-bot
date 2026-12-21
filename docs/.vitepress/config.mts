@@ -1,44 +1,41 @@
 import { defineConfig } from 'vitepress'
 
+const origin = 'https://wechat-bot.yaozeyuan.online'
 const logo = '/wechat-bot.svg'
 
 export default defineConfig({
   lang: 'zh-CN',
-  title: '群聊机器人工作台',
-  description: '在自己的 Windows 电脑上查看微信聊天、导出记录与名单，了解如何接入 Agent 和排查回复失败。',
+  title: '微信工作台',
+  description: '在 DSH 里查阅和导出本机微信聊天记录，为其他插件提供群聊历史 MCP 接口。',
+  cleanUrls: true,
+  sitemap: { hostname: origin },
+  transformHead({ pageData }) {
+    if (pageData.isNotFound) return []
+    const path = pageData.relativePath.replace(/(?:index)?\.md$/, '')
+    return [['link', { rel: 'canonical', href: origin + '/' + path }]]
+  },
   srcDir: 'pages',
   head: [['link', { rel: 'icon', type: 'image/svg+xml', href: logo }]],
   themeConfig: {
-    siteTitle: 'wechat-bot 文档',
+    siteTitle: '微信工作台',
     logo: { src: logo, alt: '' },
     nav: [
-      { text: '指南', link: '/getting-started', activeMatch: '^/(first-chat|getting-started|moments|workspace-exports|message-flow|configuration)' },
-      { text: '开发', link: '/agent-tools', activeMatch: '^/(agent-tools|workspace-plugins|platform-flows|workbench-delivery)' },
-      { text: '参考', link: '/history-mcp', activeMatch: '^/(history-mcp|runtime-observability)' },
-      { text: '排障', link: '/troubleshooting' },
+      { text: '功能介绍', link: '/guide/getting-started', activeMatch: '^/guide/' },
+      { text: '技术文档', link: '/tech/architecture', activeMatch: '^/tech/' },
     ],
     sidebar: [
-      { text: '开始使用', items: [
-        { text: '连接本机微信', link: '/getting-started' },
+      { text: '功能介绍', items: [
+        { text: '在 DSH 中开始使用', link: '/guide/getting-started' },
+        { text: '查看聊天记录', link: '/guide/history' },
+        { text: '导出聊天与名单', link: '/guide/exports' },
+        { text: '让其他插件查询群聊', link: '/guide/mcp' },
       ] },
-      { text: '使用工作台', items: [
-        { text: '查看自己的朋友圈', link: '/moments' },
-        { text: '导出聊天记录与名单', link: '/workspace-exports' },
-        { text: '让测试群回复一次审判', link: '/message-flow' },
-        { text: '配置与作用范围', link: '/configuration' },
-        { text: '体验示例群聊', link: '/first-chat' },
+      { text: '技术文档', items: [
+        { text: '项目架构与流程图', link: '/tech/architecture' },
+        { text: '读取和导出的实现', link: '/tech/implementation' },
+        { text: 'MCP 接口与示例', link: '/tech/mcp' },
+        { text: '开发与发布', link: '/tech/development' },
       ] },
-      { text: '开发指南', items: [
-        { text: '第一次调用群聊工具', link: '/agent-tools' },
-        { text: '编写和预览用户插件', link: '/workspace-plugins' },
-        { text: '工作台怎样处理消息', link: '/platform-flows' },
-        { text: '一次工作台改版的交付记录', link: '/workbench-delivery' },
-      ] },
-      { text: '参考', items: [
-        { text: '群聊历史 MCP', link: '/history-mcp' },
-        { text: '运行日志与编号', link: '/runtime-observability' },
-      ] },
-      { text: '排障', items: [{ text: '按现象查找原因', link: '/troubleshooting' }] },
     ],
     socialLinks: [{ icon: 'github', link: 'https://github.com/YaoZeyuan/wechat-bot' }],
     outline: { label: '本页内容', level: [2, 3] },

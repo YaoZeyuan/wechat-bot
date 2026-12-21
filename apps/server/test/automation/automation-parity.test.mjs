@@ -1,8 +1,8 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempDisposableSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { mkdtempDisposableSync } from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { activityStart, groupActivity } from '../../dist/automation/automation-activity.js'
 import { createAutomationDatabase, inheritedSettings } from '../../dist/automation/automation-config.js'
@@ -18,8 +18,7 @@ const dayStart = Date.parse('2025-12-02T00:00:00+08:00')
 const member = { id: 'member', original_name: '本名', group_nickname: '群昵称', remark: '' }
 
 function folder(t) {
-  const name = fileURLToPath(new URL('../../../../debug/automation-parity-', import.meta.url))
-  mkdirSync(dirname(name), { recursive: true })
+  const name = join(tmpdir(), 'wechat-bot-automation-parity-')
   const directory = mkdtempDisposableSync(name)
   t.after(() => directory.remove())
   return directory.path

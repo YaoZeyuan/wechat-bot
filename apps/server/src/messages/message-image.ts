@@ -145,7 +145,7 @@ function xmlDigests(raw: unknown, tag: 'img' | 'videomsg') {
   return digests
 }
 
-function protobufBytes(data: Buffer, field: number): Buffer | undefined {
+export function protobufBytes(data: Buffer, field: number): Buffer | undefined {
   let index = 0
   function readNumber() {
     let value = 0
@@ -238,6 +238,14 @@ export function messageImageBatch(reader: SqlcipherReader, dataDir: string, sess
 }
 
 export function readMessageImage(reader: SqlcipherReader, dataDir: string, session: string, messageId: string, requestedType: number): ImageFile | undefined {
+  const row = readMediaRow(reader, session, messageId, requestedType)
+  if (!row) return undefined
+  const hash = createHash('md5').update(session).digest('hex')
+  return messageImageReader(reader, dataDir, hash)(row,
+    () => resourceDigest(reader, session, row.localId, row.stamp))
+}
+
+export function readMediaRow(reader: SqlcipherReader, session: string, messageId: string, requestedType: number) {
   const id = /^(message_\d{1,10}):(\d{1,19})$/.exec(messageId)
   if (!id || BigInt(id[2]!) > (1n << 63n) - 1n) return undefined
   const localId = BigInt(id[2]!)
@@ -253,11 +261,16 @@ export function readMessageImage(reader: SqlcipherReader, dataDir: string, sessi
   if (!row || typeof row.local_type !== 'bigint' || typeof row.create_time !== 'bigint'
       || Number(BigInt.asUintN(32, row.local_type)) !== requestedType) return undefined
   const stamp = row.create_time
-  const mediaRow = {
-    localId, type: requestedType, stamp, content: row.message_content, alternate: row.compress_content, packed: row.packed_info_data,
+  return { localId, type: requestedType, rawType: row.local_type, stamp, content: row.message_content, alternate: row.compress_content, packed: row.packed_info_data }
+}
+
+export function cachedImageReader(reader: SqlcipherReader, dataDir: string) {
+  const root = parse(reader.root).base.toLowerCase() === 'db_storage' ? dirname(reader.root) : reader.root
+  const keys = imageKeys(dataDir, reader.account)
+  return (relativePath: string) => {
+    const raw = readableFile(root, join(root, relativePath), IMAGE_LIMIT)
+    return raw && decodeImage(raw, keys)
   }
-  return messageImageReader(reader, dataDir, hash)(mediaRow,
-    () => resourceDigest(reader, session, localId, stamp))
 }
 
 function messageImageReader(reader: SqlcipherReader, dataDir: string, hash: string) {

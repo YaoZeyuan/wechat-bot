@@ -1,0 +1,12 @@
+local-data/
+plan/
+release/
+coverage/
+**/node_modules/
+**/dist/
+**/.venv/
+**/.env*
+**/config.json
+**/*.db
+**/*.db-*
+**/*.log

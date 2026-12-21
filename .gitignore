@@ -1,34 +1,30 @@
-# 本机私有配置：含 adb 路径、设备序列号、真实会话名
+# 本机配置、聊天数据、调试快照与临时数据库
 config.json
-/local-data/
-
-# 调试快照与发送日志：可能含聊天内容、昵称、消息正文
+config.json.tmp
+local-data/
 debug/
+/tmp*/
 *.db
 *.db-*
 *.log
-
-# 本地环境与缓存
-.venv/
-node_modules/
-/apps/*/dist/
-/apps/desktop/artifacts/
-/apps/desktop/.package/
-/packages/*/dist/
-.workbuddy/
-__pycache__/
-*.pyc
 .env
 .env.local
 .env.*.local
 
-# 系统临时文件
+# 工作区、依赖、测试和打包产物
+node_modules/
+.pnpm-store/
+dist/
+/release/
+/.package/
+coverage/
+.workbuddy/
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+/apps/android-sender/.gradle/
+/apps/android-sender/build/
+/apps/android-sender/local.properties
 .DS_Store
 Thumbs.db
-*.egg-info/
-
-/android-sender/.gradle/
-/android-sender/build/
-/android-sender/local.properties
-/plugins/**/config.json
-/plugins/**/config.json.tmp

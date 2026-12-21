@@ -6,7 +6,18 @@ const LOCATION_SHARE = Number(BigInt.asUintN(32, -1879048186n))
 const XML_MESSAGE_TYPES = new Set([34, 42, 43, 47, 48, 49, 50, 66, 10000, 10002, 570425393, LOCATION_SHARE])
 
 type Quote = { sender: string; text: string }
-type Forwarded = { depth: number; sender: string; time: string; text: string; quotes: Quote[] }
+export type Forwarded = {
+  sender: string; time: string; text: string; quotes: Quote[]
+  kind?: 'image' | 'record' | 'link' | 'text' | 'other'
+  image_url?: string; avatar_url?: string; url?: string; forwarded?: Forwarded[]
+}
+export type ForwardedMedia = {
+  dataId?: string; md5?: string; thumbMd5?: string; sourceId?: string
+  senderId?: string; senderHash?: string; sourceTime?: string; roomId?: string; avatarUrl?: string
+}
+
+// Lookup hints belong to the local reader, never the serialized HTTP/MCP response.
+export const forwardedMedia = new WeakMap<Forwarded, ForwardedMedia>()
 type QuoteLookup = (serverId: string) => string | undefined
 
 type StructuredMessage = {
@@ -169,26 +180,129 @@ function quoteLines(app: Element, firstTag = 'refermsg', lookup?: QuoteLookup): 
   return quotes
 }
 
-function forwarded(container: Element | undefined, depth = 1): Forwarded[] {
-  if (!container) return []
-  const root = child(container, 'recordinfo') || xml(text(container)) || container
-  const labels: Record<string, string> = { '2': '图片', '3': '语音', '4': '视频', '5': '链接', '6': '位置', '7': '音乐', '8': '文件', '10': '名片', '15': '表情' }
-  const result: Forwarded[] = []
-  for (const item of children(child(root, 'datalist'))) {
-    if (item.localName !== 'dataitem') continue
-    const type = attr(item, 'datatype')
-    const record = child(item, 'recordxml') || child(item, 'recorditem')
-    const nested = type === '17' || record
-    const description = field(item, 'datadesc')
-    const title = field(item, 'datatitle')
-    const label = nested ? (depth === 2 ? '聊天记录' : '合并转发的聊天记录') : labels[type] || `其他消息 · 类型 ID ${type}`
-    const url = type === '5' ? webUrl(field(item, 'link')) : ''
-    const body = type === '1' && !nested ? description || title || '（空白文本）'
-      : [`[${label}]`, !nested ? summary(title, description) : ''].filter(Boolean).join(' ')
-    result.push({ depth, sender: field(item, 'sourcename'), time: field(item, 'sourcetime'),
-      text: url ? `${body}\n<${url}>` : body, quotes: quoteLines(item, 'refermsgitem') })
-    if (nested && depth < 2) result.push(...forwarded(record, depth + 1))
+const MAX_RECORD_DEPTH = 8
+const MAX_RECORD_ITEMS = 1000
+const recordLabels: Record<string, string> = {
+  2: '图片', 3: '语音', 4: '视频', 5: '链接', 6: '位置', 7: '音乐', 8: '文件',
+  10: '名片', 15: '表情', 34: '语音', 43: '视频', 47: '表情',
+}
+
+function recordNotice(message: string): Forwarded {
+  return { kind: 'other', sender: '', time: '', text: `[${message}]`, quotes: [] }
+}
+
+function recordContainer(node?: Element) {
+  return children(node).find(part => ['recordinfo', 'recordxml', 'recorditem'].includes(part.localName)
+    && (children(part).length || text(part)))
+}
+
+// Only unwrap the current container. A descendant search would also return
+// the inner records, duplicating their messages at the top level.
+function recordRoot(container?: Element) {
+  let node = container
+  for (let layer = 0; node && layer < 8; layer++) {
+    if (node.localName === 'datalist' || child(node, 'datalist')) return node
+    const inner = recordContainer(node) || child(node, 'appmsg')
+    if (inner) {
+      node = inner
+      continue
+    }
+    // A record may be a CDATA string, XML entities or both, even recursively.
+    const value = text(node)
+    if (!value) return node.localName === 'recordinfo' ? node : undefined
+    node = value.startsWith('&') || value.startsWith('<![CDATA[')
+      ? xml(`<value>${value}</value>`)
+      : xml(value)
   }
+  return undefined
+}
+
+function recordTitle(root: Element | undefined, container?: Element) {
+  const room = [root, container].flatMap(node => ['chatroomname', 'roomname', 'groupname'].map(name => field(node, name)))
+    .find(value => value && !value.endsWith('@chatroom') && !value.startsWith('wxid_'))
+  if (room) return room.endsWith('聊天记录') ? room : `${room}的聊天记录`
+  return [field(root, 'title'), field(container, 'title'), field(container, 'datatitle')].find(value => value
+    && !/^\[?(?:合并转发|(?:合并转发的|群聊的)?聊天记录)\]?$/.test(value)) || '群聊的聊天记录'
+}
+
+function recordTime(value: string) {
+  if (!/^(?:\d{10}|\d{13})$/.test(value)) return value
+  const ms = value.length === 10 ? Number(value) * 1000 : Number(value)
+  return new Date(ms + 8 * 3600_000).toISOString().slice(0, 19).replace('T', ' ')
+}
+
+function recordMedia(item: Element): ForwardedMedia {
+  const source = child(item, 'dataitemsource')
+  const fields = new Map([...children(source), ...children(item)].map(node => [node.localName, node]))
+  const value = (name: string) => text(fields.get(name)) || attr(item, name)
+  const id = (value: string) => /^[\w@.-]{1,256}$/.test(value) && value !== '.' && value !== '..' ? value : undefined
+  const digest = (...values: string[]) => values.find(value => /^[0-9a-f]{32}$/i.test(value))?.toLowerCase()
+  const senders = ['realchatname', 'sourceusername', 'fromusr', 'sourceuserid'].map(name => id(value(name)))
+  return {
+    dataId: id(value('dataid')),
+    md5: digest(value('fullmd5'), value('datamd5'), value('md5'), attr(fields.get('img'), 'md5')),
+    thumbMd5: digest(value('thumbfullmd5'), value('thumbmd5'), value('cdnthumbmd5')),
+    sourceId: [field(item, 'fromnewmsgid'), value('sourceid'), value('sourcemsgid'), value('srcMsgSvrId')]
+      .map(id).find(value => value && value !== '0'),
+    senderId: senders.find(name => name && !name.endsWith('@chatroom')),
+    senderHash: value('hashusername') || undefined,
+    roomId: [...senders, id(value('tousr')), id(value('chatroomname'))].find(name => name?.endsWith('@chatroom')),
+    sourceTime: value('createtime') || value('sourcetime') || undefined,
+    avatarUrl: avatarResource(value('sourceheadurl') || value('sourceheadimgurl')) || undefined,
+  }
+}
+
+function recordBody(type: string, title: string, description: string) {
+  if (type === '1') return description || title || '（空白文本）'
+  const label = recordLabels[type] || (type ? `其他消息 · 类型 ID ${type}` : '其他消息')
+  const marker = `[${label}]`
+  const parts = [title, description].map(value => {
+    while (value.startsWith(marker)) value = value.slice(marker.length).trimStart()
+    return value
+  })
+  const detail = [...new Set(parts.filter(Boolean))].join('\n')
+  return detail ? `${marker} ${detail}` : marker
+}
+
+function forwarded(root?: Element, depth = 1, budget = { remaining: MAX_RECORD_ITEMS }): Forwarded[] {
+  if (depth > MAX_RECORD_DEPTH) return [recordNotice('转发层级过多，未展开更深的记录')]
+  const list = root?.localName === 'datalist' ? root : child(root, 'datalist')
+  const result: Forwarded[] = []
+  for (const item of children(list)) {
+    if (item.localName !== 'dataitem') continue
+    if (budget.remaining === 0) {
+      result.push(recordNotice('转发消息过多，后续记录未展开'))
+      return result
+    }
+    budget.remaining--
+    const rawType = attr(item, 'datatype') || field(item, 'datatype')
+    const type = /^-?\d{1,10}$/.test(rawType) ? String(Number(rawType)) : ''
+    const nested = type === '17' || recordContainer(item)
+    const media = recordMedia(item)
+    const entry: Forwarded = {
+      sender: field(item, 'sourcename'),
+      time: recordTime(field(item, 'sourcetime') || media.sourceTime || ''),
+      quotes: quoteLines(item, child(item, 'refermsgitem') ? 'refermsgitem' : 'refermsg'),
+      text: '',
+    }
+    if (nested) {
+      const inner = recordRoot(item)
+      entry.kind = 'record'
+      entry.text = recordTitle(inner, item)
+      entry.forwarded = forwarded(inner, depth + 1, budget)
+    } else {
+      entry.kind = type === '2' ? 'image' : type === '1' ? 'text' : type === '5' ? 'link' : 'other'
+      entry.text = recordBody(type, field(item, 'datatitle'), field(item, 'datadesc'))
+      if (entry.kind === 'link') {
+        const url = webUrl(field(item, 'link') || field(item, 'weburlitem/link') || field(item, 'url'))
+        if (url) entry.url = url
+      }
+    }
+    forwardedMedia.set(entry, media)
+    result.push(entry)
+  }
+  if (!result.length) return [recordNotice('本机暂无可读的转发内容')]
+  if (Number(attr(list, 'count')) > result.length) result.push(recordNotice('部分转发内容在本机不可用'))
   return result
 }
 
@@ -281,13 +395,20 @@ function nativeProjection(type: number, root: Element | undefined, raw: string):
   return {}
 }
 
-function appProjection(root: Element | undefined, base: StructuredMessage, lookup?: QuoteLookup): StructuredMessage {
+function appProjection(root: Element | undefined, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0): StructuredMessage {
   const app = root?.localName === 'appmsg' ? root : child(root, 'appmsg')
+  const type = Number(field(app, 'type')) || encodedSubtype
+  if (type === 19 || (!type && recordContainer(app))) {
+    const record = recordRoot(app || root)
+    return {
+      kind: 'other', message_label: '合并转发的聊天记录', text: recordTitle(record, app),
+      forwarded: forwarded(record),
+    }
+  }
   if (!app) {
     const template = search(root, 'content_template')
     return template && search(template, 'memberlist') ? { message_label: '系统消息', text: templateNotice(template), is_system_notice: true } : {}
   }
-  const type = Number(field(app, 'type'))
   const title = field(app, 'title')
   if (type === 33 || type === 36) {
     return { kind: 'mini_program', text: title.slice(0, 300), mini_program: {
@@ -344,7 +465,6 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
     const cover = resourceUrl(field(app, 'thumburl'), COVER_HOSTS)
     return { text: title, video_card: { ...(duration ? { duration } : {}), ...(cover ? { cover_url: cover } : {}) } }
   }
-  if (type === 19) return { forwarded: forwarded(child(app, 'recorditem')) }
   if (type === 57) return { message_label: null, quotes: quoteLines(app, 'refermsg', lookup) }
   if (type === 87) return { text: summary(field(app, 'textannouncement')) }
   if (type === 1) return { message_label: '' }
@@ -363,9 +483,9 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
   return {}
 }
 
-export function projectStructuredMessage(type: number, raw: string, base: StructuredMessage, lookup?: QuoteLookup): StructuredMessage {
+export function projectStructuredMessage(type: number, raw: string, base: StructuredMessage, lookup?: QuoteLookup, encodedSubtype = 0): StructuredMessage {
   if (!XML_MESSAGE_TYPES.has(type)) return {}
   const content = raw.replace(/^[^\s:]+@chatroom:\r?\n/, '')
   const root = xml(type === 47 && content.includes('<') ? content.slice(content.indexOf('<')) : content) ?? undefined
-  return type === 49 ? appProjection(root, base, lookup) : nativeProjection(type, root, content)
+  return type === 49 ? appProjection(root, base, lookup, encodedSubtype) : nativeProjection(type, root, content)
 }

@@ -155,17 +155,10 @@ export async function startServer(settings = environmentSettings(), { forceClose
   }
 }
 
-type ParentPort = {
-  postMessage(message: unknown): void
-  on(event: 'message', fn: (event: { data?: { type?: string } }) => void): void
-}
-const parent = (process as typeof process & { parentPort?: ParentPort }).parentPort
 type ParentNotice = { type: 'ready'; port: number } | { type: 'error'; code?: string; message: string }
 
 function notifyParent(message: ParentNotice) {
-  if (parent) {
-    parent.postMessage(message)
-  } else if (process.connected) {
+  if (process.connected) {
     process.send?.(message, error => {
       if (error && process.connected) process.disconnect?.()
     })
@@ -188,7 +181,7 @@ async function main() {
   if (managedByDsh && (!Number.isSafeInteger(ownerPid) || ownerPid < 1 || !process.connected || ownerExited(ownerPid))) {
     process.exit()
   }
-  const managedByNode = !parent && process.connected === true
+  const managedByNode = process.connected === true
   let close: (() => Promise<void>) | undefined
   let ownerWatch: ReturnType<typeof setInterval> | undefined
   let stopRequested = false
@@ -205,7 +198,6 @@ async function main() {
   function onMessage(message: unknown) {
     if (message && typeof message === 'object' && 'type' in message && message.type === 'shutdown') stop()
   }
-  parent?.on('message', event => onMessage(event.data))
   if (managedByNode) {
     process.on('message', onMessage)
     process.once('disconnect', stop)
@@ -236,7 +228,7 @@ async function main() {
       }
     }
     if (stopRequested) await close()
-    else if (parent || managedByNode) notifyParent({ type: 'ready', port: address.port })
+    else if (managedByNode) notifyParent({ type: 'ready', port: address.port })
     else pino({ base: null }).info({ port: address.port }, `wechat-bot listening on http://${LOOPBACK}:${address.port}`)
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code
@@ -248,4 +240,4 @@ async function main() {
   }
 }
 
-if (parent || (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url)) await main()
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) await main()

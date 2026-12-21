@@ -1,16 +1,15 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3-multiple-ciphers'
 import { startServer } from '../../dist/main.js'
 import { RuntimeLogService } from '../../dist/observability/runtime-logs.js'
 
 test('Node plugin preview follows the workbench REST contract and protects attachment scope', async t => {
-  const prefix = fileURLToPath(new URL('../../../../debug/plugin-http-fixture-', import.meta.url))
-  mkdirSync(dirname(prefix), { recursive: true })
+  const prefix = join(tmpdir(), 'wechat-bot-plugin-http-fixture-')
   const folder = mkdtempDisposableSync(prefix)
   let app
   t.after(async () => {

@@ -1,4 +1,5 @@
 import type { SqlcipherReader } from '../reader/sqlcipher-reader.js'
+import type { Forwarded } from './message-structured.js'
 import { record } from '../shared/input.js'
 
 type Message = ReturnType<SqlcipherReader['history']>['items'][number]
@@ -21,6 +22,17 @@ export function summaryMessage(row: Message) {
   return `### ${messageAuthor(row)} · ${stamp}\n\n${transcriptDetails(row)}\n`
 }
 
+function forwardedTranscript(entries: Forwarded[], indentation = ''): string {
+  return entries.map(item => {
+    const header = [item.sender, item.time].filter(Boolean).join(' · ')
+    const quoted = item.quotes.map(quote => `> ${[quote.sender, quote.text].filter(Boolean).join('：')}`)
+    const url = item.url && !item.text.includes(item.url) ? `<${item.url}>` : ''
+    const block = [header, item.text, url, ...quoted].filter(Boolean).join('\n')
+      .split('\n').map(line => indentation + line).join('\n')
+    return item.forwarded?.length ? block + '\n' + forwardedTranscript(item.forwarded, indentation + '  ') : block
+  }).filter(Boolean).join('\n\n')
+}
+
 export function transcriptDetails(row: Message) {
   const text = messageText(row)
   const detail = 'link' in row && record(row.link)
@@ -32,11 +44,6 @@ export function transcriptDetails(row: Message) {
     const marker = '>'.repeat(index + 1)
     return (label + item.text).split('\n').map(line => `${marker} ${line}`)
   }).join('\n')
-  const forwarded = (row.forwarded ?? []).map(item => {
-    const indentation = '  '.repeat(Math.max(0, item.depth - 1))
-    const header = [item.sender, item.time].filter(Boolean).join(' · ')
-    const quoted = item.quotes.map(quote => `> ${[quote.sender, quote.text].filter(Boolean).join('：')}`)
-    return [header, item.text, ...quoted].filter(Boolean).join('\n').split('\n').map(line => indentation + line).join('\n')
-  }).filter(Boolean).join('\n\n')
+  const forwarded = forwardedTranscript(row.forwarded ?? [])
   return [detail, quotes, forwarded].filter(Boolean).join('\n\n')
 }

@@ -1,3 +1,4 @@
+import { linkForwardedMedia } from '../messages/forwarded-media.js'
 import { Body, Controller, Get, HttpCode, Inject, Param, Post, Put, Query, Res } from '@nestjs/common'
 import type { Response } from 'express'
 import { MAX_CURSOR, MAX_TIMESTAMP, queryHistory } from './history-query.js'
@@ -32,6 +33,7 @@ function messageMedia<T extends ReturnType<typeof decodeMessage>>(item: T, accou
   const query = new URLSearchParams({ account_ref: account, session_id: session, message_id: message })
   const cover = (kind: string) => `/api/reader/recent/${kind}?${query}`
   const primary = item.type_code >>> 0
+  if (item.forwarded?.length) linkForwardedMedia(item.forwarded, query)
   return {
     ...item,
     image: localImageDescriptor(account, session, message, item.type_code),
@@ -52,7 +54,7 @@ export class ReaderController {
   @Get('health')
   health() {
     return {
-      ok: true, runtime: 'node', node: process.versions.node, electron: process.versions.electron ?? null,
+      ok: true, runtime: 'node', node: process.versions.node,
       database: this.settings.dataDir, database_exists: true,
     }
   }

@@ -3,8 +3,8 @@ layout: page
 sidebar: false
 aside: false
 pageClass: handbook-home
-title: 微信群聊工作台
-description: 连接本机微信，查找群聊和成员发言，下载聊天记录，在本地工作台管理群机器人。
+title: 微信工作台
+description: 在 DSH 中查看和导出本机微信聊天记录，通过 MCP 让其他插件查询群聊。
 ---
 
 <script setup>

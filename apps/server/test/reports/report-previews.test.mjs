@@ -1,9 +1,9 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempDisposableSync, readFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { mkdtempDisposableSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import { createAutomationDatabase } from '../../dist/automation/automation-config.js'
 import { groupSummaryAttachment, ReportPreviewsController } from '../../dist/reports/report-previews.js'
 import { renderReportMarkdown } from '../../dist/reports/report-rendering.js'
@@ -15,8 +15,7 @@ const date = '2026-12-02'
 const pdf = Buffer.from('%PDF-1.4\n% test')
 
 function fixture(t) {
-  const prefix = fileURLToPath(new URL('../../../../debug/report-fixture-', import.meta.url))
-  mkdirSync(dirname(prefix), { recursive: true })
+  const prefix = join(tmpdir(), 'wechat-bot-report-fixture-')
   const folder = mkdtempDisposableSync(prefix)
   t.after(() => folder.remove())
   const settings = { dataDir: folder.path, port: 0 }

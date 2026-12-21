@@ -93,7 +93,7 @@ export async function getCdnImage(url: URL, signal: AbortSignal, transport = pin
   throw new ReaderError(502, '图片的重定向次数过多')
 }
 
-// ISAAC-64 media decoding mirrors the current Python reader. The seed is
+// The ISAAC-64 seed is
 // already supplied with the recorded rendition, and no URL is synthesized.
 function mix(state: bigint[]) {
   for (const [i, shift] of [-9, 9, -23, 15, -14, 20, -17, 14].entries()) {

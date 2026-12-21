@@ -1,15 +1,9 @@
 packages:
   - apps/*
   - packages/*
-  - web
   - docs
-  - dsh/group-chat
-  - dsh/workbench
-  - plugins/builtin
 
 allowBuilds:
   koffi: true
   better-sqlite3-multiple-ciphers: false
-  electron: true
-  electron-winstaller: false
   esbuild: true

@@ -26,12 +26,8 @@ export function reserveBrowserDelivery(db: DatabaseSync, groupId: string, messag
   const row = db.prepare(`
     INSERT INTO deliveries(group_id, message_id, handler, status)
     SELECT r.group_id, ?, 'open_baidu', 'processing' FROM rules r
-      LEFT JOIN plugin_defaults d ON d.plugin_id='open_baidu'
-      LEFT JOIN group_plugins p ON p.group_id=r.group_id AND p.plugin_id='open_baidu'
     WHERE r.group_id=? AND r.keyword=? AND json_extract(r.config, '$.handler')='open_baidu'
       AND json_extract(r.config, '$.enabled')=1
-      AND COALESCE(json_extract(d.settings, '$.global_enabled'), 1)=1
-      AND COALESCE(p.enabled, 1)=1
     ON CONFLICT(group_id, message_id) DO NOTHING RETURNING id
   `).get(messageId, groupId, keyword)
   return row ? Number(row.id) : undefined

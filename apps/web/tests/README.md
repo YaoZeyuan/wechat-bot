@@ -1,0 +1,55 @@
+# 前端交互回归
+
+以下测试用于任务5.1的开发验证。生产页面仍调用实际后端；浏览器测试服务只供开发回归，不是产品演示模式。
+
+## 构建和行为测试
+
+从仓库根目录运行：
+
+```powershell
+Set-Location apps/web
+pnpm run build
+node --test (Get-ChildItem -File tests/*.cjs).FullName
+```
+
+行为测试加载实际 Vue 组件，模拟 API、路由和必要的浏览器对象。账号、聊天、群监听及表情测试覆盖本地缓存、会话切换、监听状态和媒体降级。设置与发送测试覆盖模型密钥保留、插件草稿、发送记录深链接、设备状态恢复及取消配对后的迟到响应。
+
+后端和插件回归在仓库根目录执行 `pnpm test`。
+
+## 隔离浏览器测试服务
+
+运行日志有独立的验收入口。从仓库根目录构建工作台并启动服务：
+
+```powershell
+pnpm --dir apps/web run build
+pnpm build
+node apps/web/tests/runtime-log-preview.mjs 8146
+```
+
+打开 http://127.0.0.1:8146/runtime-logs 核对失败筛选、详情深链和返回列表。预览服务在系统临时目录写入模拟事件，按 Ctrl+C 停止并清理。
+
+先完成构建，再从仓库根目录运行：
+
+```powershell
+python apps/web/tests/preview_server.py --port 8135 --scenario ready --delay-ms 120
+```
+
+浏览器打开 `http://127.0.0.1:8135`，结束后在该终端按 Ctrl+C 停止。服务只监听本机，使用内存中的两个测试账号、会话、图片及群配置。它不导入生产服务，不访问 `local-data`、微信进程或手机，不代理请求，也不保存测试状态到磁盘。未覆盖的 API 写操作会被拒绝。
+
+可选择的场景为 `ready`、`empty`、`partial`、`error`。运行期间可通过测试专用端点重置场景，例如：
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:8135/__test__/scenario' -ContentType 'application/json' -Body '{"scenario":"partial","delay_ms":600}'
+```
+
+重置后刷新浏览器页面。还可以设置 `selected_account`、`fail_paths`、`monitoring` 和 `device_connected`。通过 `GET /__test__/state` 可核对内存状态及请求顺序。
+
+消息类型验收使用 `pnpm --dir apps/web run build:message-gallery` 单独构建，再以 `--scenario message-gallery` 启动。打开 `/message-gallery`，可按类型及消息 ID 查看合成样例。[消息展示验收与类型对照](../../../plan/任务列表/任务5-考虑迁移为spring-aI-alibaba/任务5-消息展示验收与类型对照.md)
+
+发送设备默认离线。在“发送记录”中打开预置的审判记录，可检查执行步骤和 HTML 报告入口。在“设备连接”中生成测试配对图，模拟配对成功后，点击“前往发送调试”，选择“仅演练”并提交一条样例文本。通过“查看任务记录”可回到刚才的同一项任务。配置、配对和发送操作均只更新本次测试服务的内存。
+
+建议浏览器检查：账号状态与失败恢复、会话筛选、图片晚加载、查看更早消息、群配置返回会话、插件未保存保护、新群默认暂停、间隔编辑保护，以及监听开启时切换账号的停止顺序。布局覆盖 1366 × 768、1920 × 1080 和窄窗口。
+
+`ready` 场景的聊天与最近消息包含 `[自定义表情]`、`[摊手]` 和两帧合成 GIF；点击可打开原资源。`partial` 场景返回表情 404，保留配文与重试入口；将服务切回 `ready` 后，无需刷新页面即可点击“重试加载表情”验证恢复。
+
+账号缓存回归还应核对请求记录：普通进入、刷新页面及页面往返只读取缓存列表和当前账号，不请求 `POST /api/reader/local-accounts/refresh`、`POST /api/reader/local-keys/refresh` 或 `GET /api/reader/recent`。前两类重操作及最近消息各有独立的用户触发入口；普通页面可以用轻量 GET 同步其他页面变更的当前选择。

@@ -4,7 +4,7 @@ import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep, win32 } from 'node:path'
 import DatabaseDriver from 'better-sqlite3-multiple-ciphers'
 import { decodeMessage } from '../messages/message-content.js'
-import { avatarResource } from '../messages/message-structured.js'
+import { avatarResource, forwardedMedia, type Forwarded } from '../messages/message-structured.js'
 import { ReaderError, record } from '../shared/input.js'
 
 type Row = Record<string, unknown>
@@ -435,6 +435,50 @@ export class SqlcipherReader {
     throw new ReaderError(502, '未找到微信消息分库')
   }
 
+  // An embedded room ID belongs to the source conversation, not the destination chat.
+  #nameForwardedRooms(messages: { text: string; forwarded?: Forwarded[] }[]) {
+    const pending = new Map<string, { text: string }[]>()
+    function collect(record: { text: string; forwarded?: Forwarded[] }) {
+      if (!record.forwarded?.length) return
+      const rooms = new Set<string>()
+      for (const item of record.forwarded) {
+        const room = forwardedMedia.get(item)?.roomId
+        if (room) rooms.add(room)
+        if (item.forwarded) collect(item)
+      }
+      if (record.text !== '群聊的聊天记录' || rooms.size !== 1) return
+      const id = [...rooms][0]!
+      if (!pending.has(id)) pending.set(id, [])
+      pending.get(id)!.push(record)
+    }
+    for (const message of messages) collect(message)
+    if (!pending.size) return
+    try {
+      for (const [id, group] of this.contacts([...pending.keys()])) {
+        const name = group.original_name || group.remark
+        if (name && name !== id) for (const record of pending.get(id)!) record.text = name + '的聊天记录'
+      }
+    } catch (error) {
+      if (!(error instanceof ReaderError)) throw error
+    }
+  }
+
+  // Only look in the enclosing conversation. A forwarded server ID is not a global file handle.
+  localMessageId(sessionId: string, serverId: string) {
+    if (!/^[1-9]\d{0,19}$/.test(serverId) || BigInt(serverId) >= 1n << 64n) return
+    const table = 'Msg_' + createHash('md5').update(sessionId).digest('hex')
+    for (const shard of this.#messageShards()) {
+      const row = this.open('message/' + shard, db => {
+        if (!tableExists(db, table)) return
+        const columns = db.prepare<[], Row>('PRAGMA table_info("' + table + '")').all()
+        if (!columns.some(c => c.name === 'server_id')) return
+        return db.prepare<[bigint], Row>('SELECT local_id FROM "' + table + '" WHERE server_id=? LIMIT 1')
+          .safeIntegers().get(BigInt.asIntN(64, BigInt(serverId)))
+      })
+      if (typeof row?.local_id === 'bigint') return shard.slice(0, -3) + ':' + row.local_id
+    }
+  }
+
   historyCount(sessionId: string, range: { startSeconds?: number; endSeconds?: number }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
     const { conditions, parameters } = messageDates(range)
@@ -544,6 +588,7 @@ export class SqlcipherReader {
         ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, lookupQuote),
       }
     })
+    this.#nameForwardedRooms(items)
     options.measure?.('shard_query_decode', queryStarted + decodeStarted - profilesStarted)
     return { items, has_more: gathered.length > options.offset + options.limit, last: page.at(-1)?.position }
   }
@@ -611,6 +656,7 @@ export class SqlcipherReader {
         warnings.push(`${name}：${error.message}`)
       }
     }
+    this.#nameForwardedRooms(best.map(row => row.item))
     if (!readable) throw new ReaderError(502, '没有可读的消息分库。' + warnings.join('；'))
     const items = best.map(entry => entry.item)
     const sessionNames = new Map(items.filter(item => item.session_id).map(item => [item.session_hash, item.session_id]))

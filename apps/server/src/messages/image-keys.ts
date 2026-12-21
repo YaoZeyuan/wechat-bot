@@ -1,4 +1,3 @@
-// Port of the local-file derivation in server/image_keys.py.
 // Original derivation is MIT-licensed ChatTrace. See docs/third-party/ChatTrace-LICENSE.txt.
 import { createHash, randomUUID } from 'node:crypto'
 import {

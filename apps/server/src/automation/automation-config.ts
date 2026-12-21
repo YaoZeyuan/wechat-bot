@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdirSync, mkdtempDisposableSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { Body, Controller, Delete, Get, HttpCode, Inject, Param, Patch, Post, Put, Query } from '@nestjs/common'
@@ -27,22 +27,10 @@ CREATE TABLE IF NOT EXISTS rules (
   group_id TEXT NOT NULL, keyword TEXT NOT NULL, config TEXT NOT NULL, PRIMARY KEY(group_id, keyword)
 );
 CREATE TABLE IF NOT EXISTS monitored_groups (group_id TEXT PRIMARY KEY, name TEXT NOT NULL, enabled INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS group_plugins (group_id TEXT NOT NULL, plugin_id TEXT NOT NULL, enabled INTEGER NOT NULL,
-  PRIMARY KEY(group_id, plugin_id));
 CREATE TABLE IF NOT EXISTS reader_cursors (group_id TEXT PRIMARY KEY, message_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reader_settings (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reader_interval (id INTEGER PRIMARY KEY CHECK(id=1),
   seconds INTEGER NOT NULL CHECK(seconds BETWEEN 1 AND 100));
-CREATE TABLE IF NOT EXISTS automation_migrations (name TEXT PRIMARY KEY);
-INSERT OR IGNORE INTO monitored_groups (group_id, name, enabled)
-  SELECT group_id, group_id, 1 FROM rules
-  WHERE NOT EXISTS (SELECT 1 FROM automation_migrations WHERE name='separate_monitored_groups')
-    AND json_extract(config, '$.enabled') = 1 AND group_id LIKE '%@chatroom'
-  GROUP BY group_id ORDER BY group_id LIMIT 50;
-INSERT OR IGNORE INTO automation_migrations VALUES ('separate_monitored_groups');
-UPDATE monitored_groups SET enabled=0 WHERE group_id IN (
-  SELECT group_id FROM monitored_groups WHERE enabled=1 ORDER BY group_id LIMIT -1 OFFSET 50
-);
 `
 
 const trialFields = [
@@ -89,7 +77,6 @@ const initialPluginSettings = {
   trial_judges: 'qwen3.7-flash\ndeepseek-v4.1-flash\nqwen3.7-flash', trial_clerk: 'qwen3.7-flash',
 }
 
-const rankingPlugins = ['daily_activity', 'total_activity', 'total_lurkers']
 const writableConfigKeys = ['default_target', 'serial', 'dry_run', 'step_delay', 'wait_timeout', 'verify_timeout']
 const trialText = ['trial_intro', 'trial_summary', 'trial_prompt'] as const
 
@@ -192,14 +179,7 @@ function pluginDefaults(db: DatabaseSync, id: string) {
 export function inheritedSettings(db: DatabaseSync, group: string, id: string) {
   const defaults = pluginDefaults(db, id)
   const stored = groupOverrides(db, group, id)
-  const legacy = db.prepare('SELECT enabled FROM group_plugins WHERE group_id=? AND plugin_id=?').get(group, id)
   const adminIds = id === 'group_order' && Array.isArray(stored.admin_ids) ? stored.admin_ids : []
-  let enabled = legacy ? Boolean(legacy.enabled) : defaults.enabled
-  if (id === 'activity_stats' && !legacy) {
-    const ranks = rankingPlugins.map(key => groupOverrides(db, group, key).enabled ??
-      db.prepare('SELECT enabled FROM group_plugins WHERE group_id=? AND plugin_id=?').get(group, key)?.enabled)
-    if (ranks.some(value => value !== undefined)) enabled = ranks.some(Boolean)
-  }
   const overrideFields: Json = {}
   for (const field of knownPlugin(id).fields ?? []) {
     const value = stored[field.key]
@@ -213,7 +193,7 @@ export function inheritedSettings(db: DatabaseSync, group: string, id: string) {
   }
   return {
     ...defaults, ...overrideFields, admin_ids: adminIds,
-    enabled: typeof stored.enabled === 'boolean' ? stored.enabled : enabled,
+    enabled: typeof stored.enabled === 'boolean' ? stored.enabled : defaults.enabled,
   }
 }
 
@@ -309,25 +289,6 @@ function writeTransaction<T>(db: DatabaseSync, action: () => T): T {
   }
 }
 
-const legacyMarker = 'workspace_config_v1'
-const legacyFiles = ['group-plugins.json', 'global-ai.json', 'trial-ai.json'] as const
-
-function hasLegacyMarker(db: DatabaseSync) {
-  const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='automation_migrations'").get()
-  return Boolean(table && db.prepare('SELECT 1 FROM automation_migrations WHERE name=?').get(legacyMarker))
-}
-
-function legacyRecord(directory: string, filename: typeof legacyFiles[number]) {
-  for (const parent of [join(directory, 'local-data'), directory]) {
-    try {
-      return readFileSync(join(parent, filename))
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    }
-  }
-  return undefined
-}
-
 function routePatch(value: unknown) {
   const values = object(value)
   const model = object(values.model)
@@ -367,79 +328,6 @@ export function aiChatConfiguration(db: DatabaseSync, dataDir: string, group: st
   return { routes, system: text(config.reply_prefix ?? '', '回复规则', 16000) }
 }
 
-type LegacyWrite = [sql: string, params: SQLInputValue[]]
-
-function legacyGroupWrites(value: Json): LegacyWrite[] {
-  const result: LegacyWrite[] = []
-  for (const [group, setting] of Object.entries(value)) {
-    if (group === '_robot_wxid') {
-      result.push(['INSERT OR IGNORE INTO robot_identity VALUES (1, ?)', [text(setting, '微信 ID').trim()]])
-      continue
-    }
-    for (const [plugin, payload] of Object.entries(object(setting))) {
-      if (group === '_defaults') {
-        result.push(['INSERT OR IGNORE INTO plugin_defaults VALUES (?, ?)',
-          [plugin, JSON.stringify(validatedPluginSettings(payload, true))]])
-      } else if (plugin === 'ai_chat_routes') {
-        for (const [route, patch] of Object.entries(object(payload))) {
-          result.push(['INSERT OR IGNORE INTO group_model_routes VALUES (?, ?, ?)',
-            [group, route, JSON.stringify(routePatch(patch))]])
-        }
-      } else {
-        const original = object(payload)
-        const checked = validatedPluginSettings({ enabled: false, ...original })
-        const explicit = Object.fromEntries(Object.entries(checked).filter(([key]) => key in original))
-        result.push(['INSERT OR IGNORE INTO group_plugin_settings VALUES (?, ?, ?)', [group, plugin, JSON.stringify(explicit)]])
-      }
-    }
-  }
-  return result
-}
-
-function initializeConfig(db: DatabaseSync, directory: string) {
-  const files = new Map<string, Buffer>()
-  const writes: LegacyWrite[] = []
-  if (!hasLegacyMarker(db)) {
-    for (const filename of legacyFiles) {
-      const content = legacyRecord(directory, filename)
-      if (!content) continue
-      files.set(filename, content)
-      try {
-        const value = object(JSON.parse(content.toString('utf8').replace(/^\uFEFF/, '')))
-        if (filename === 'group-plugins.json') writes.push(...legacyGroupWrites(value))
-        else {
-          const purpose = filename === 'trial-ai.json' ? 'trial' : 'default'
-          writes.push(['INSERT OR IGNORE INTO model_connections VALUES (?, ?)',
-            [purpose, JSON.stringify(validateModel(value, purpose))]])
-        }
-      } catch {
-        throw new ReaderError(502, `配置迁移失败，请检查 ${filename}`)
-      }
-    }
-  }
-  if (files.size) {
-    const directoryBackups = join(directory, 'config-backups')
-    mkdirSync(directoryBackups, { recursive: true, mode: 0o700 })
-    const stage = mkdtempDisposableSync(join(directoryBackups, 'pending-'))
-    try {
-      const snapshot = join(stage.path, 'snapshot')
-      mkdirSync(snapshot)
-      for (const [name, contents] of files) writeFileSync(join(snapshot, name), contents, { mode: 0o600 })
-      db.prepare('VACUUM INTO ?').run(join(snapshot, 'automation.db'))
-      renameSync(snapshot, join(directoryBackups, `before-${legacyMarker}-${randomUUID()}`))
-    } finally {
-      stage.remove()
-    }
-  }
-  writeTransaction(db, () => {
-    db.exec(tables)
-    if (files.size && !hasLegacyMarker(db)) {
-      for (const [sql, values] of writes) db.prepare(sql).run(...values)
-      db.prepare('INSERT INTO automation_migrations (name) VALUES (?)').run(legacyMarker)
-    }
-  })
-}
-
 export function createAutomationDatabase(dataDir: string) {
   const database = join(dataDir, 'automation.db')
   let ready = false
@@ -447,7 +335,7 @@ export function createAutomationDatabase(dataDir: string) {
     const db = new DatabaseSync(database, { timeout: 2000 })
     try {
       if (!ready) {
-        initializeConfig(db, dataDir)
+        writeTransaction(db, () => db.exec(tables))
         ready = true
       }
       return action(db)
@@ -642,11 +530,10 @@ export class AutomationConfigController {
       if (!db.prepare('DELETE FROM monitored_groups WHERE group_id=?').run(group).changes) {
         throw new ReaderError(404, '未找到监听群')
       }
-      for (const table of ['rules', 'group_plugins', 'group_plugin_settings', 'group_model_routes']) {
+      for (const table of ['rules', 'group_plugin_settings', 'group_model_routes']) {
         db.prepare(`DELETE FROM ${table} WHERE group_id=?`).run(group)
       }
-      db.prepare('DELETE FROM reader_cursors WHERE group_id=? OR substr(group_id, -length(?) - 1)=?')
-        .run(group, group, ':' + group)
+      db.prepare("DELETE FROM reader_cursors WHERE substr(group_id, instr(group_id, ':'))=?").run(':' + group)
       return { ok: true }
     }))
   }

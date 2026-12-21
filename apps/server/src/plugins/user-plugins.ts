@@ -64,9 +64,8 @@ function installExample(directory: string) {
   mkdirSync(directory, { recursive: true })
   const stage = mkdtempDisposableSync(join(directory, 'bundled-'))
   try {
-    const manifest = existsSync(join(bundled.directory, 'plugin.node.json')) ? 'plugin.node.json' : 'plugin.json'
     mkdirSync(join(stage.path, 'sample'))
-    copyFileSync(containedPluginFile(bundled.directory, manifest), join(stage.path, 'sample', 'plugin.json'))
+    copyFileSync(containedPluginFile(bundled.directory, 'plugin.json'), join(stage.path, 'sample', 'plugin.json'))
     copyFileSync(containedPluginFile(bundled.directory, 'run.mts'), join(stage.path, 'sample', 'run.mts'))
     renameSync(join(stage.path, 'sample'), target)
   } finally {

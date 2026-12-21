@@ -1,0 +1,8 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "npx --yes pnpm@11.25.0 --filter wechat-bot-docs install --frozen-lockfile",
+  "buildCommand": "npx --yes pnpm@11.25.0 --dir docs run build",
+  "outputDirectory": "docs/.vitepress/dist",
+  "cleanUrls": true
+}

@@ -1,4 +1,3 @@
-// Kept in sync with the local Python report during migration.
 export const trialTemplate = `<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>群聊审判预览</title>

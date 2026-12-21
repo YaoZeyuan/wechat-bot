@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -18,8 +19,7 @@ const textCli = fileURLToPath(new URL('../../dist/exports/export-history-cli.js'
 const trialCli = fileURLToPath(new URL('../../dist/reports/trial-preview-cli.js', import.meta.url))
 
 function fixture(t) {
-  const prefix = fileURLToPath(new URL('../../../../debug/export-history-fixture-', import.meta.url))
-  mkdirSync(dirname(prefix), { recursive: true })
+  const prefix = join(tmpdir(), 'wechat-bot-export-history-fixture-')
   const folder = mkdtempDisposableSync(prefix)
   t.after(() => {
     closeAllMessageConnections()

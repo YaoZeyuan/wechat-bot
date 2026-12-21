@@ -1,3 +1,4 @@
+import { ForwardedImageController } from './messages/forwarded-media.js'
 import { Inject, Module, type DynamicModule } from '@nestjs/common'
 import { AutomationConfigController } from './automation/automation-config.js'
 import { AutomationMonitoringController } from './automation/automation-monitor.js'
@@ -8,7 +9,6 @@ import { MessageImageController } from './messages/message-image.js'
 import { StickerImageController } from './messages/sticker-image.js'
 import { TextEmojisController } from './messages/text-emojis.js'
 import { MomentsController } from './moments/moments.js'
-import { LegacySendLogsController } from './observability/legacy-send-logs.js'
 import { RuntimeLogsModule, RuntimeLogService } from './observability/runtime-logs.js'
 import { UserPluginsController } from './plugins/user-plugins.js'
 import { ReaderAvatarController } from './reader/reader-avatar.js'
@@ -33,7 +33,7 @@ export class AppModule {
   onApplicationShutdown() { closeAllMessageConnections() }
 
   static forSettings(settings: ServerSettings, logs: RuntimeLogService, verificationOnly = false): DynamicModule {
-    const reading = [ReaderController, ReaderAvatarController, MessageImageController, StickerImageController, TextEmojisController]
+    const reading = [ReaderController, ReaderAvatarController, MessageImageController, ForwardedImageController, StickerImageController, TextEmojisController]
     const providers = [{ provide: serverSettings, useValue: settings }, ReaderState]
     return {
       module: AppModule,
@@ -47,7 +47,7 @@ export class AppModule {
         ...reading, McpController, RosterExportController, MomentsController,
         UserPluginsController, ChatExportController, AutomationConfigController, AutomationMonitoringController,
         DeviceController, SenderJobsController, ReportPreviewsController,
-        LegacySendLogsController, ProjectDocsController,
+        ProjectDocsController,
       ],
     }
   }

@@ -1,5 +1,0 @@
-- insert:
-    - id: wechat-workbench-host
-      name: dsh-wechat-workbench
-    - id: wechat-workbench-desktop
-      name: ./dist/desktop/index.js

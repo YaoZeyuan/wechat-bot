@@ -1,21 +1,54 @@
 {
-  "name": "wechat-bot-workspace",
-  "private": true,
+  "name": "dsh-plugin-wechat-bot",
+  "version": "0.0.1",
+  "description": "微信工作台 · 在 DSH 中阅读、导出本机微信聊天记录，通过 MCP 查询群聊历史",
+  "license": "MIT",
+  "author": "姚泽源",
+  "homepage": "https://wechat-bot.yaozeyuan.online/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YaoZeyuan/wechat-bot.git"
+  },
+  "type": "module",
+  "main": "./dist/host.js",
+  "exports": {
+    ".": "./dist/host.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "runtime",
+    "cordis.patch.yml"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "packageManager": "pnpm@11.25.0",
   "engines": {
+    "dsh": ">=0.3.0-rc.4",
     "node": ">=24.14.0 <25"
   },
   "scripts": {
-    "dev": "pnpm setup:electron && pnpm build:desktop && pnpm --filter @wechat-bot/desktop dev",
-    "dev:server": "pnpm --filter @wechat-bot/builtin-plugins build && pnpm --filter @wechat-bot/server dev",
-    "dev:docs": "pnpm --filter wechat-bot-docs dev",
-    "build": "pnpm -r --if-present run build",
-    "build:desktop": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter @wechat-bot/desktop run build",
-    "build:dsh": "pnpm --filter wechat-bot-web --filter @wechat-bot/server... --filter dsh-wechat-workbench --filter dsh-wechat-group-chat run build",
-    "package:dsh": "pnpm build:dsh && pnpm --filter dsh-wechat-workbench package:plugin",
-    "release": "node dsh/workbench/package-plugin.mjs --archive",
-    "test": "pnpm -r --if-present run test",
-    "setup:electron": "pnpm --filter @wechat-bot/desktop exec install-electron",
-    "package:win": "pnpm setup:electron && pnpm build:desktop && pnpm --filter @wechat-bot/desktop package:win"
+    "build": "pnpm --filter @wechat-bot/server... --filter @wechat-bot/web run build && pnpm build:host",
+    "build:host": "tsc -p tsconfig.json && node scripts/build-assets.mjs",
+    "test": "pnpm build && pnpm --filter @wechat-bot/builtin-plugins --filter @wechat-bot/web --filter dsh-wechat-group-chat run test && node --test \"apps/server/test/**/*.test.mjs\" \"test/*.test.mjs\"",
+    "docs:dev": "pnpm --dir docs run dev",
+    "docs:build": "pnpm --dir docs run build",
+    "docs:preview": "pnpm --dir docs run preview",
+    "release": "pnpm build && node scripts/package-plugin.mjs",
+    "publish:dsh": "pnpm test && node scripts/package-plugin.mjs --publish",
+    "prepack": "node -e \"throw Error('Use pnpm release or pnpm publish:dsh to include the DSH runtime')\""
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "tar": "7.5.24",
+    "typescript": "7.0.2"
   }
 }

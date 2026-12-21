@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs'
@@ -5,7 +6,6 @@ import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
 import Database from 'better-sqlite3-multiple-ciphers'
 import { AndroidSender } from '../../dist/sender/android-sender.js'
 import { AutomationMonitoringController } from '../../dist/automation/automation-monitor.js'
@@ -45,8 +45,7 @@ test('integrated polling validates model prerequisites and delivers configured r
     assert.equal(job.target.id, group)
     return { ok: true, uncertain: false, sent: job.messages.length }
   })
-  const prefix = fileURLToPath(new URL('../../../../debug/monitor-http-fixture-', import.meta.url))
-  mkdirSync(dirname(prefix), { recursive: true })
+  const prefix = join(tmpdir(), 'wechat-bot-monitor-http-fixture-')
   const folder = mkdtempDisposableSync(prefix)
   let app
   t.after(async () => {

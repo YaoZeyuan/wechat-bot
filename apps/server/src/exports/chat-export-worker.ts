@@ -10,6 +10,7 @@ import { parentPort, workerData } from 'node:worker_threads'
 import { archiveAssets } from '../paths.js'
 import { SqlcipherReader, type CursorPosition } from '../reader/sqlcipher-reader.js'
 import { messageImageBatch } from '../messages/message-image.js'
+import { exportForwardedMedia } from '../messages/forwarded-media.js'
 import { CARD_STYLES, escaped, offlineCard } from './offline-cards.js'
 import { localAvatar } from '../reader/reader-avatar.js'
 import { textEmojiAsset } from '../messages/text-emojis.js'
@@ -76,7 +77,7 @@ const TEXT_DATE = new Intl.DateTimeFormat('sv-SE', {
 const INDEX_CSS = `
   *{box-sizing:border-box}body{margin:0;color:#26382f;background:#eef2ef;font:15px/1.65 system-ui,sans-serif}
   main{max-width:960px;margin:auto;padding:0 clamp(14px,3vw,36px);background:#f9fbf9;min-height:100vh}
-  header{position:sticky;top:0;padding:16px 0;background:inherit;border-bottom:1px solid #d9e3db}
+  header{position:sticky;top:0;z-index:1;padding:16px 0;background:inherit;border-bottom:1px solid #d9e3db}
   h1{margin:0;font-size:24px}p{margin:0;color:#5e6b64}
   a{color:#205e47}button,input{font:inherit;padding:4px 9px;border:1px solid #bfd2c5;border-radius:5px}
   ul{padding-left:20px}li{padding:7px}button{background:#eff5f1;color:#214635;cursor:pointer}
@@ -135,6 +136,13 @@ function chapter(input: ChatWorkerInput, rows: ArchiveRow[], script: string, pre
     <form id="date-navigation" hidden><label>跳至日期 <input type="date" id="chat-jump-date"></label>
       <button type="submit">跳转</button> <output id="chat-jump-result"></output></form></div></header>
     <div id="chat-virtual"></div>
+    <dialog class="forwarded-dialog" aria-labelledby="forwarded-heading" aria-describedby="forwarded-date">
+      <div class="forwarded-bar">
+        <button class="forwarded-back" type="button" aria-label="返回" autofocus></button>
+        <div aria-live="polite"><h2 id="forwarded-heading"></h2><div id="forwarded-date"></div></div>
+        <button class="forwarded-close" type="button" aria-label="关闭聊天记录">×</button>
+      </div>
+    </dialog>
     <dialog class="image-preview-dialog"><button class="image-preview-close" type="button" aria-label="关闭">×</button><img alt=""></dialog>
     <script id="chat-export-config" type="application/json">${scriptData({ visibleMessages: 500 })}</script>
     <script id="chat-page-data" type="application/json">${scriptData({ days: [...days], rows: rows.map(offlineMessage) })}</script>
@@ -174,11 +182,13 @@ async function exportChat(input: ChatWorkerInput) {
     const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
     await mkdir(input.scratch, { recursive: true })
     const prepareImages = input.format === 'html' ? messageImageBatch(reader, input.dataDir, input.sessionId) : undefined
-    const [viewer, preview, previewStyle] = input.format === 'html'
-      ? await Promise.all(['virtual-list.js', 'image-preview.js', 'image-preview.css'].map(file => readFile(new URL(file, archiveAssets), 'utf8')))
-      : ['', '', '']
+    const resource = (name: string) => input.format === 'html' ? readFile(new URL(name, archiveAssets), 'utf8') : ''
+    const [viewer, images, imageStyle, records, recordStyle] = await Promise.all([
+      resource('virtual-list.js'), resource('image-preview.js'), resource('image-preview.css'),
+      resource('forwarded.js'), resource('forwarded.css'),
+    ])
     const totalCount = reader.historyCount(input.sessionId, input)
-    return { reader, prepareImages, viewer, preview, previewStyle, totalCount }
+    return { reader, prepareImages, viewer, preview: images + '\n' + records, previewStyle: imageStyle + '\n' + recordStyle, totalCount }
   }, result => result.totalCount)
   parentPort?.postMessage({ type: 'progress', count: 0, total_count: totalCount })
   const parts: ArchivePart[] = []
@@ -238,7 +248,7 @@ async function exportChat(input: ChatWorkerInput) {
     const last = rows.at(-1)!.day
     const label = (first === last ? first : first + ' 至 ' + last) + ` · ${rows.length} 条`
     const content = input.format === 'html'
-      ? chapter(input, rows, viewer!, preview!, previewStyle!, hasOlder ? filename(current + 1) : '', parts.at(-1)?.name ?? '')
+      ? chapter(input, rows, viewer, preview, previewStyle, hasOlder ? filename(current + 1) : '', parts.at(-1)?.name ?? '')
       : rows.map(row => `${row.timestamp} ${row.author}\n${row.text}\n\n`).join('')
     await writeFile(join(input.scratch, name), content, 'utf8')
     parts.push({ name, label, firstDay: first, lastDay: last, days: [...new Set(rows.map(row => row.day))] })
@@ -283,6 +293,10 @@ async function exportChat(input: ChatWorkerInput) {
               row.image = await addImage('img', file.body, file.mime)
               row.stickerLabel = row.text
             } else missingMedia++
+          }
+          if (message.forwarded?.length) {
+            missingMedia += await exportForwardedMedia(reader, message, addImage, input.dataDir, input.sessionId,
+              mediaRows?.get(message.messageId)?.packed)
           }
           row.body = offlineCard(message, cover)
           if (!row.body && !row.image && type === 1) row.body = await renderTextEmoji(row.text)

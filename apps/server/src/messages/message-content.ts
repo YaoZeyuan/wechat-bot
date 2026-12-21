@@ -1,5 +1,5 @@
 import { zstdDecompressSync } from 'node:zlib'
-import { projectStructuredMessage } from './message-structured.js'
+import { projectStructuredMessage, type Forwarded } from './message-structured.js'
 
 const MAX_MESSAGE_BYTES = 1024 * 1024
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
@@ -18,7 +18,7 @@ const kinds: Record<number, string> = {
   50: 'call', 66: 'contact_card', 2415919110: 'location_share',
 }
 
-function asText(content: unknown) {
+export function asText(content: unknown) {
   if (typeof content === 'string') return content.slice(0, MAX_MESSAGE_BYTES)
   if (!Buffer.isBuffer(content) || content.length > MAX_MESSAGE_BYTES) return ''
   if (!content.subarray(0, 4).equals(ZSTD_MAGIC)) return content.toString('utf8')
@@ -66,6 +66,7 @@ export function decodeMessage(content: unknown, source: unknown, rawType: bigint
   const encodedSubtype = Number((rawType >> 32n) & 0xffffffffn)
   let text = asText(content)
   if (sender && text.startsWith(`${sender}:\n`)) text = text.slice(sender.length + 2)
+  else if (sender && text.startsWith(`${sender}:\r\n`)) text = text.slice(sender.length + 3)
   const mentioned = primary === 1 || primary === 49
     ? fieldText(asText(source), 'atuserlist').split(',').map(id => id.trim()).filter(Boolean) : []
   const isSystem = primary === 10000 || primary === 10002 || primary === 570425393
@@ -79,7 +80,7 @@ export function decodeMessage(content: unknown, source: unknown, rawType: bigint
     text: primary === 1 ? text : '',
     mentioned_user_ids: mentioned,
     quotes: [] as Array<{ sender: string; text: string }>,
-    forwarded: [],
+    forwarded: [] as Forwarded[],
     file_name: null as string | null,
     link: null as { title: string; url: string; description: string; source: string; cover: string } | null,
   }
@@ -120,5 +121,5 @@ export function decodeMessage(content: unknown, source: unknown, rawType: bigint
     if (!stored) return undefined
     const decoded = asText(stored.content)
     return stored.sender && decoded.startsWith(`${stored.sender}:\n`) ? decoded.slice(stored.sender.length + 2) : decoded
-  } : undefined)) }
+  } : undefined, encodedSubtype)) }
 }

@@ -1,7 +1,7 @@
 const READ_ROUTES = new Set([
   '/', '/history-check', '/favicon.svg', '/api/health', '/api/reader/local-accounts',
   '/api/reader/local-account/check', '/api/reader/history/avatar', '/api/reader/text-emoji',
-  '/api/reader/recent', '/api/reader/recent/image', '/api/reader/recent/emoji',
+  '/api/reader/recent', '/api/reader/recent/image', '/api/reader/recent/forwarded-image', '/api/reader/recent/emoji',
   '/api/reader/recent/video-cover', '/api/reader/recent/location-map',
   '/api/reader/recent/link-cover', '/api/reader/recent/mini-program-cover',
 ])
