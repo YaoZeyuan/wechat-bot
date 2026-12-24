@@ -17,19 +17,19 @@ const input = {
 }
 
 // Exercise the actual MCP controller and the HTTP client with an in-memory reader.
-async function fixture(t) {
+async function fixture(t, records) {
   const calls = []
   const reader = {
     accountRef: input.accountRef,
     history(group, params) {
       calls.push({ group, params })
       const count = params.message || params.memberId ? 1 : 41
-      const items = Array.from({ length: count }, (_, i) => ({
+      const items = records ?? Array.from({ length: count }, (_, i) => ({
         messageId: 'message_0:' + (i + 1), text: '羊'.repeat(99) + '🍜' + '素菜',
         timestampMs: Date.now() - 2000 - i * 1000, sender: { username: 'member', display_name: '小李' },
         kind: 'text', type_code: 1, message_label: null,
       }))
-      return { items, has_more: false }
+      return { items, has_more: !!records, last: [1n, 1n, 'message_0'] }
     },
   }
   const mcp = new McpController({ selected: () => reader })
@@ -74,10 +74,63 @@ test('recent context respects the character budget, binds the group, and support
   assert.equal(page.items[0].ref, '#1')
   assert.equal(calls.at(-1).params.memberId, input.memberId)
   const result = await detail.execute({ message_id: '#1' }, signal)
-  assert.equal(result.item.text_truncated, false)
+  assert.equal(result.item.text_truncated, undefined)
   assert.ok(result.item.text.endsWith('素菜'))
   assert.equal(calls.at(-1).group, input.groupId)
-  assert.ok(events.some(e => e.phase === 'mcp' && e.details.message_id === recent.at(-1).messageId))
+  const raw = events.find(e => e.phase === 'context_query' && e.comparison)
+  assert.equal(raw.details.items.length, 41)
+  assert.equal(recent.at(-1).messageId, undefined)
+  assert.ok(events.some(e => e.phase === 'mcp' && e.details.message_id === raw.details.items[0].messageId))
+})
+
+test('same 50 chat messages through each history tool keep the raw trace and shrink the model payload', async t => {
+  const now = Date.now()
+  const records = Array.from({ length: 50 }, (_, index) => ({
+    messageId: 'message_0:' + (index + 1), text: '周六聚餐，记得确认素菜🍜 ' + index,
+    timestampMs: now - 5000 - index * 1000,
+    sender: {
+      username: input.memberId, display_name: input.memberName, original_name: input.memberName,
+      group_nickname: input.memberName, remark: input.memberName, wechat_id: 'alias-fixture',
+      avatar_url: 'https://example.invalid/' + 'a'.repeat(96),
+    },
+    kind: 'text', type_code: 1, direction: 'in', message_label: null, is_system_notice: false,
+    mentioned_user_ids: [], quotes: [], forwarded: [], file_name: null, link: null,
+  }))
+  const { url, calls } = await fixture(t, records)
+  const events = []
+  const { signal } = new AbortController()
+  const { recent, tools } = await prepareHistory(url, input, now, signal, e => events.push(e))
+  const chars = value => [...JSON.stringify(value)].length
+  const context = events.find(e => e.phase === 'context_query' && e.comparison)
+  assert.equal(calls[0].params.limit, 100)
+  assert.deepEqual(context.comparison, { before: chars(context.details.items), after: chars(recent) })
+  assert.equal(recent.length, 50)
+  assert.ok(recent.every(row => row.sender.includes('提问者')))
+  assert.doesNotMatch(JSON.stringify(recent), /avatar_url|message_0:|alias-fixture/)
+  for (const tool of tools.slice(0, 2)) {
+    const args = tool === tools[1] ? { member_id: input.memberId } : {}
+    const page = await tool.execute(args, signal)
+    const raw = events.at(-1)
+    assert.equal(raw.phase, 'mcp')
+    assert.equal(raw.details.items.length, 50)
+    assert.equal(calls.at(-1).params.limit, 50)
+    assert.equal(raw.details.items[0].sender.avatar_url, records[0].sender.avatar_url)
+    assert.equal(raw.details.items[0].ref, undefined)
+    assert.deepEqual(raw.comparison, { before: chars(raw.details), after: chars(page) })
+    assert.ok(raw.comparison.after < raw.comparison.before)
+    assert.equal(page.has_more, true)
+    assert.ok(page.next_cursor)
+    assert.equal(page.next_cursor, raw.details.next_cursor)
+    assert.deepEqual(page.items.map(row => row.text), records.map(row => row.text))
+    assert.equal(page.items[0].ref, '#1')
+    assert.doesNotMatch(JSON.stringify(page), /avatar_url|message_0:|alias-fixture|text_truncated|account_ref/)
+    if (args.member_id) {
+      assert.equal(page.member.member_id, input.memberId)
+      assert.match(page.member.name, /提问者/)
+      assert.ok(page.items.every(row => !row.sender))
+    }
+    t.diagnostic(`${tool.name}: ${raw.comparison.before} → ${raw.comparison.after} JSON characters`)
+  }
 })
 
 test('owner starts an independent simulation, receives incremental snapshots, and cancels a pending turn', async t => {

@@ -1,4 +1,5 @@
 import type { AgentTool, Emit, Simulation } from './contracts.js'
+import { ModelMessages, type Message } from './model-messages.js'
 
 const history = 'query_group_history'
 const memberHistory = 'query_group_member_history'
@@ -10,12 +11,16 @@ interface ToolDefinition {
   description: string
   inputSchema: { properties: Record<string, unknown>; required: string[] }
 }
-interface Message {
-  messageId: string
-  text: string
-  text_truncated: boolean
-  timestampMs: number
-  [key: string]: unknown
+interface HistoryPage {
+  items: Message[]
+  has_more: boolean
+  next_cursor: string | null
+}
+
+function jsonChars(value: unknown) {
+  let count = 0
+  for (const _ of JSON.stringify(value)) count++
+  return count
 }
 
 function mcpClient(base: string, signal: AbortSignal) {
@@ -68,13 +73,10 @@ function mcpClient(base: string, signal: AbortSignal) {
 export async function prepareHistory(base: string, input: Simulation, now: number, signal: AbortSignal, emit: Emit) {
   const client = mcpClient(base, signal)
   const binding = { account_ref: input.accountRef, group_id: input.groupId }
-  const ids = new Map<string, string>()
-  function numbered(item: Message) {
-    if (!ids.has(item.messageId)) ids.set(item.messageId, '#' + (ids.size + 1))
-    return { ref: ids.get(item.messageId), ...item }
-  }
+  const messages = new ModelMessages(input, now)
 
-  async function query(name: string, args: Record<string, unknown>, cancellation: AbortSignal, automatic = false) {
+  async function query<T, Page = HistoryPage>(name: string, args: Record<string, unknown>, cancellation: AbortSignal,
+                                              project: (page: Page) => T, automatic = false) {
     const started = Date.now()
     const request = { ...args, ...binding }
     const phase = automatic ? 'context_query' : 'mcp'
@@ -82,9 +84,13 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
     try {
       const data = await client.call(name, request, cancellation)
       if (data.account_ref !== input.accountRef) throw new Error('读取账号已变化，请重新选择')
+      const durationMs = Date.now() - started
+      const result = project(data)
+      // Compare the same messages. Context selection may stop before the end of the MCP page.
+      const before = automatic && Array.isArray(result) ? data.items.slice(0, result.length) : data
       emit({ phase, summary: data.item ? '已取回单条全文' : `查到 ${data.items.length} 条`,
-        tool: name, durationMs: Date.now() - started, details: automatic ? undefined : data })
-      return data
+        tool: name, durationMs, details: data, comparison: { before: jsonChars(before), after: jsonChars(result) } })
+      return result
     } catch (error) {
       emit({ phase: 'error', summary: error instanceof Error ? error.message : 'MCP 查询失败',
         tool: name, durationMs: Date.now() - started })
@@ -93,18 +99,19 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
   }
 
   const definitions = await client.definitions()
-  const recent: Message[] = []
   let remaining = 3000
-  const page = await query(history, { end_ms: now, limit: 100 }, signal, true)
-  for (const item of page.items as Message[]) {
-    if (!remaining || recent.length >= 100) break
-    const characters = Array.from(item.text)
-    const count = Math.min(remaining, 100, characters.length)
-    recent.push(numbered({ ...item, text: characters.slice(0, count).join(''),
-      text_truncated: item.text_truncated || count < characters.length }))
-    remaining -= count
-  }
-  recent.reverse()
+  const recent = await query(history, { end_ms: now, limit: 100 }, signal, page => {
+    const rows = []
+    for (const item of page.items) {
+      if (!remaining || rows.length >= 100) break
+      const characters = Array.from(item.text)
+      const count = Math.min(remaining, 100, characters.length)
+      rows.push(messages.format({ ...item, text: characters.slice(0, count).join(''),
+        text_truncated: item.text_truncated || count < characters.length }))
+      remaining -= count
+    }
+    return rows.reverse()
+  }, true)
   emit({ phase: 'context', summary: `自动带入 ${recent.length} 条聊天，共 ${3000 - remaining} 字`, details: recent })
 
   // Keep the automatic context independent of the on-demand recall budget.
@@ -115,25 +122,25 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
   earliest.setFullYear(earliest.getFullYear() - 1)
   const tools: AgentTool[] = definitions.map(({ name, description, inputSchema }) => {
     const { account_ref, group_id, ...properties } = inputSchema.properties
-    if (name === detail) {
-      properties.message_id = { type: 'string', description: '填写本轮列表的 messageId 或 #序号，例如 #17。' }
+    if (name === memberHistory) {
+      properties.member_id = { type: 'string', description: '提问者的 member_id 或本轮发言人编号，如 @2。' }
+    } else if (name === detail) {
+      properties.message_id = { type: 'string', description: '填本轮消息的 ref，例如 #17。' }
     }
     return {
-      name, description,
+      name, description: description.replaceAll('messageId', 'ref'),
       parameters: { ...inputSchema, properties, required: inputSchema.required.filter(key => !(key in binding)) },
       async execute(args, toolSignal) {
         if ((args.account_ref !== undefined && args.account_ref !== input.accountRef)
           || (args.group_id !== undefined && args.group_id !== input.groupId)) throw new Error('本轮只能查询当前账号和群')
         const params = { ...args }
         if (name === detail) {
-          const id = params.message_id
-          if (typeof id !== 'string') throw new Error('请给出 message_id')
-          const messageId = id.startsWith('#') ? [...ids].find(([, ref]) => ref === id)?.[0] : id
-          if (!messageId || !ids.has(messageId)) throw new Error('请使用本轮查询或近期聊天中的消息 ID 或序号')
-          params.message_id = messageId
-          const data = await query(name, params, toolSignal)
-          return { item: numbered(data.item) }
+          params.message_id = messages.messageId(params.message_id)
+          return query(name, params, toolSignal, ({ item }: { item: Message }) => ({ item: messages.format(item) }))
         }
+        const member = name === memberHistory && typeof params.member_id === 'string'
+          ? messages.memberId(params.member_id) : undefined
+        if (member) params.member_id = member
         const ordinary = params.start_ms == null && params.end_ms == null
           && params.full_text !== true && params.preview_chars == null
         if (ordinary && !recallRemaining) throw new Error('本轮普通记忆已读满 30 万字，请明确指定查询范围')
@@ -141,22 +148,26 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
         if (params.end_ms == null) params.end_ms = now
         if (typeof params.start_ms === 'number' && params.start_ms < earliest.getTime()) throw new Error('最多回看最近一年')
         if (typeof params.end_ms === 'number' && params.end_ms > now) throw new Error('结束时间不能晚于本轮提问')
-        const data = await query(name, params, toolSignal)
-        const items = []
-        for (const item of data.items as Message[]) {
-          if (ordinary) {
-            if (!recallRemaining) break
-            const chars = Array.from(item.text)
-            if (chars.length > recallRemaining) {
-              item.text = chars.slice(0, recallRemaining).join('')
-              item.text_truncated = true
+        return query(name, params, toolSignal, page => {
+          const items = []
+          for (const item of page.items) {
+            if (ordinary && !recallRemaining) break
+            let preview = item
+            if (ordinary) {
+              const chars = Array.from(item.text)
+              if (chars.length > recallRemaining) {
+                preview = { ...item, text: chars.slice(0, recallRemaining).join(''), text_truncated: true }
+              }
+              recallRemaining = Math.max(0, recallRemaining - chars.length)
             }
-            recallRemaining = Math.max(0, recallRemaining - chars.length)
+            items.push(messages.format(preview, member))
           }
-          items.push(numbered(item))
-        }
-        const exhausted = ordinary && !recallRemaining
-        return { items, has_more: !exhausted && data.has_more, next_cursor: exhausted ? null : data.next_cursor }
+          const exhausted = ordinary && !recallRemaining
+          return {
+            member: member ? messages.member(member, page.items[0]) : undefined,
+            items, has_more: !exhausted && page.has_more, next_cursor: exhausted ? null : page.next_cursor,
+          }
+        })
       },
     }
   })

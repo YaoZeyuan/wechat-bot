@@ -26,7 +26,7 @@ test('DSH AgentLoop reads Markdown, calls the three MCP tools and reports each s
   }
   const item = {
     messageId: 'message_0:2', timestampMs: now - 100_000,
-    sender: { username: input.memberId, display_name: input.memberName },
+    sender: { username: input.memberId, display_name: input.memberName, avatar_url: 'https://example.invalid/member-photo' },
     text: '我约大家去爬山。'.repeat(23), kind: 'text', message_label: null, type_code: 1,
   }
   const controller = new McpController({
@@ -82,14 +82,26 @@ test('DSH AgentLoop reads Markdown, calls the three MCP tools and reports each s
   const emit: Emit = event => events.push(event)
   const prepared = await prepareHistory(base, input, now, signal, emit)
   assert.equal(prepared.recent[0].text.length, 100)
+  assert.equal(prepared.recent[0].ref, '#1')
+  assert.doesNotMatch(JSON.stringify(prepared.recent), /message_0:2|avatar_url|type_code/)
   const answer = await runOnce(runtime, { ...input, ...prepared, now, skillDir }, signal, emit)
   assert.equal(answer, expected)
   assert.equal(adapter.requests.length, 5)
-  assert.equal(events.filter(event => event.phase === 'model_request').length, 5)
+  const requests = events.filter(event => event.phase === 'model_request')
+  assert.equal(requests.length, 5)
+  assert.doesNotMatch(JSON.stringify(requests.map(e => e.details)), /message_0:2|avatar_url|type_code/)
+  assert.equal(events.filter(event => event.comparison).length, 4)
   const calls = events.filter(event => event.phase === 'tool')
   assert.deepEqual(calls.map(e => e.tool),
     ['read_skill', 'query_group_member_history', 'query_group_message', 'query_group_history'])
   for (const call of calls) assert.equal((call.details as { isError: boolean }).isError, false, call.tool)
   const result = events.find(event => event.phase === 'mcp' && event.details && typeof event.details === 'object' && 'item' in event.details)
-  assert.equal((result?.details as { item: { text: string } }).item.text, item.text)
+  assert.ok(result)
+  const raw = result.details as { item: typeof item }
+  assert.equal(raw.item.text, item.text)
+  assert.equal(raw.item.messageId, item.messageId)
+  assert.equal(raw.item.sender.avatar_url, item.sender.avatar_url)
+  const rendered = calls.find(event => event.tool === 'query_group_message')!.details as { content: string[] }
+  assert.equal(JSON.parse(rendered.content[0]).item.text, item.text)
+  assert.equal(result.comparison?.after, Array.from(rendered.content[0]).length)
 })

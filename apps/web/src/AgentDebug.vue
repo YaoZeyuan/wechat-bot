@@ -3,7 +3,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { Select as ASelect } from '@arco-design/web-vue'
 import { api, type Conversation } from './api'
 import { readerContextError, readerContextLoaded, selectedReaderAccount } from './readerContext'
-import { requestAgent, type AgentSnapshot } from './agentBridge'
+import { requestAgent, type AgentEvent, type AgentSnapshot } from './agentBridge'
 
 const accountRef = computed(() => selectedReaderAccount.value?.account_ref)
 const groups = ref<Conversation[]>([])
@@ -76,6 +76,19 @@ const phases: Record<string, string> = {
   tool_call: '工具调用', tool: '工具返回', model: '模型选择',
   model_request: '模型请求', model_response: '模型输出', skills: '可用 Skill', skill: '选中 Skill', error: '错误',
 }
+function phaseLabel(event: AgentEvent) {
+  if (event.comparison) return 'MCP 原始结果'
+  if (event.phase === 'context') return '自动带入模型'
+  if (event.phase === 'tool' && event.tool?.startsWith('query_group_')) return '工具返回给模型'
+  return phases[event.phase] || event.phase
+}
+
+function comparisonLabel({ before, after }: NonNullable<AgentEvent['comparison']>) {
+  const change = before ? Math.round((before - after) * 100 / before) : 0
+  const percent = change === 0 ? '' : `（${change > 0 ? '减少' : '增加'} ${Math.abs(change)}%）`
+  return `${before.toLocaleString('zh-CN')} 字 → 模型 ${after.toLocaleString('zh-CN')} 字${percent}`
+}
+
 const rounds = ref<Round[]>([])
 const selected = ref(0)
 const shown = computed(() => rounds.value[selected.value])
@@ -299,9 +312,12 @@ onUnmounted(() => {
             <li v-for="event in shown.events" :key="event.seq">
               <details>
                 <summary>
-                  <span class="stage">{{ phases[event.phase] || event.phase }}</span>
+                  <span class="stage">{{ phaseLabel(event) }}</span>
                   {{ event.summary }}
                   <small v-if="event.durationMs != null">{{ event.durationMs }} ms</small>
+                  <span v-if="event.comparison" class="comparison" title="比较消息 JSON 的字符数，不代表输入 token 用量">
+                    {{ comparisonLabel(event.comparison) }}
+                  </span>
                 </summary>
                 <pre>{{ JSON.stringify(event, null, 2) }}</pre>
               </details>
@@ -348,5 +364,6 @@ li { border-top: 1px solid var(--console-border); padding: 10px 0; }
 summary { cursor: pointer; }
 .stage { margin-right: 6px; font-size: 12px; color: var(--console-accent); }
 small { color: var(--console-muted); }
+.comparison { display: block; margin-top: 4px; font-size: 12px; color: var(--console-muted); font-variant-numeric: tabular-nums; }
 pre { max-height: 340px; overflow: auto; padding: 12px; background: var(--console-canvas); font-size: 12px; }
 </style>

@@ -6,6 +6,7 @@ export type AgentEvent = {
   phase: string
   summary: string
   details?: unknown
+  comparison?: { before: number; after: number }
   durationMs?: number
   tool?: string
 }

@@ -72,9 +72,10 @@ export class AgentRuns {
       if (event.phase === 'mcp') run.queried = true
       if (remaining <= 0 || events.length > 500) return
       const raw = JSON.stringify(event.details ?? null)
-      const size = Math.min(remaining, 256 * 1024)
+      // Keep raw MCP responses as structured data for comparisons, subject to the per-run budget.
+      const size = event.comparison ? remaining : Math.min(remaining, 256 * 1024)
       const details = raw.length <= size ? event.details : raw.slice(0, size) + '…（调试展示已截断）'
-      remaining -= raw.length
+      remaining -= Math.min(raw.length, size)
       events.push({ ...event, details, seq: events.length + 1 })
     }
     try {

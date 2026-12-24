@@ -51,6 +51,26 @@ test('Agent waits for the workbench parent and ignores unrelated run responses',
   assert.equal(handlers.size, 0)
 })
 
+test('trace summaries distinguish raw MCP data from model inputs and compare JSON characters', () => {
+  const { phaseLabel, comparisonLabel } = load(parse(read('AgentDebug.vue')).descriptor.scriptSetup.content, {
+    vue: { ...vue, onUnmounted: () => {} },
+    '@arco-design/web-vue': {},
+    './api': {},
+    './readerContext': { selectedReaderAccount: vue.ref(null) },
+    './agentBridge': {},
+  }, { clearTimeout() {} }, '{phaseLabel,comparisonLabel}')
+  const comparison = { before: 1250, after: 250 }
+  assert.equal(phaseLabel({ phase: 'mcp', comparison }), 'MCP 原始结果')
+  assert.equal(phaseLabel({ phase: 'context_query', comparison }), 'MCP 原始结果')
+  assert.equal(phaseLabel({ phase: 'mcp' }), '主动查询')
+  assert.equal(phaseLabel({ phase: 'context' }), '自动带入模型')
+  assert.equal(phaseLabel({ phase: 'tool', tool: 'query_group_message' }), '工具返回给模型')
+  assert.equal(phaseLabel({ phase: 'tool', tool: 'read_skill' }), '工具返回')
+  assert.equal(comparisonLabel(comparison), '1,250 字 → 模型 250 字（减少 80%）')
+  assert.equal(comparisonLabel({ before: 10, after: 11 }), '10 字 → 模型 11 字（增加 10%）')
+  assert.equal(comparisonLabel({ before: 0, after: 0 }), '0 字 → 模型 0 字')
+})
+
 test('simulation shows partial events, keeps the last two rounds and ignores late results on account switch', async t => {
   const account = vue.ref({ account_ref: '0123456789abcdef01234567' })
   const calls = []
@@ -99,6 +119,7 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
   assert.deepEqual(vm.rounds.value.map(r => r.reply), ['第2次', '第1次'])
   vm.selected.value = 1
   const round = vm.shown.value
+  round.events[1].comparison = { before: 1250, after: 250 }
   round.events[1].details = { text: '引号 " 和换行\n下半句', list: ['群友', '🙂'] }
   let copied, selected
   window.navigator = { clipboard: { writeText: async text => { copied = text } } }
