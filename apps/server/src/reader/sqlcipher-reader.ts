@@ -513,15 +513,16 @@ export class SqlcipherReader {
   }
 
   history(sessionId: string, options: {
-    limit: number; offset: number; before?: CursorPosition; after?: CursorPosition
+    limit: number; offset: number; before?: CursorPosition; after?: CursorPosition; ascending?: boolean
     message?: { shard: string; localId: bigint }
-    memberId?: string; startSeconds?: number; endSeconds?: number
+    memberId?: string; startSeconds?: number; endSeconds?: number; primaryTypes?: number[]
     mediaRows?: Map<string, { localId: bigint; type: number; stamp: bigint; content: unknown; alternate?: unknown; packed: unknown }>
     measure?: (step: string, started: number) => void
   }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
     const target = options.offset + options.limit + 1
-    const order = options.after ? 'ASC' : 'DESC'
+    const ascending = options.ascending || !!options.after
+    const order = ascending ? 'ASC' : 'DESC'
     const queryStarted = performance.now()
     const gathered: Array<{ row: Row; position: CursorPosition }> = []
     const quoteShards: Array<{ name: string; fields: string; join: string }> = []
@@ -543,6 +544,10 @@ export class SqlcipherReader {
         if (options.memberId !== undefined) {
           conditions.push('m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)')
           parameters.push(options.memberId)
+        }
+        if (options.primaryTypes?.length) {
+          conditions.push(`(m.local_type & 4294967295) IN (${options.primaryTypes.map(() => '?').join(',')})`)
+          parameters.push(...options.primaryTypes)
         }
         const cursor = options.after ?? options.before
         if (cursor) {
@@ -570,7 +575,7 @@ export class SqlcipherReader {
           }))
       })
       for (const row of rows) gathered.push({ row, position: [intField(row.sort_seq), intField(row.local_id), stem] })
-      gathered.sort((a, b) => options.after ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
+      gathered.sort((a, b) => ascending ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
       if (gathered.length > target) gathered.length = target
     }
     const page = gathered.slice(options.offset, options.offset + options.limit)
@@ -622,7 +627,8 @@ export class SqlcipherReader {
     })
     this.#nameForwardedSources(items)
     options.measure?.('shard_query_decode', queryStarted + decodeStarted - profilesStarted)
-    return { items, has_more: gathered.length > options.offset + options.limit, last: page.at(-1)?.position }
+    return { items, has_more: gathered.length > options.offset + options.limit,
+      last: page.at(-1)?.position, positions: page.map(row => row.position) }
   }
 
   recent(limit: number) {

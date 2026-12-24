@@ -1,5 +1,6 @@
 import type { UserPluginEvent } from '@wechat-bot/builtin-plugins'
 import { ReaderError } from '../shared/input.js'
+import { quotedMessageServerId } from '../messages/message-structured.js'
 
 export const POLL_PAGE_SIZE = 50
 export const POLL_MAX_PAGES = 100
@@ -19,6 +20,7 @@ interface PollMessage {
   } | null
   mentioned_user_ids?: string[]
   quotes?: readonly { sender: string; text: string }[]
+  [quotedMessageServerId]?: string
 }
 
 export interface PollSource {
@@ -31,7 +33,7 @@ export interface PollStorage {
   saveCursor(key: string, value: string): void
 }
 
-export type DispatchIncoming = (event: UserPluginEvent, quotes?: PollMessage['quotes']) => Promise<void>
+export type DispatchIncoming = (event: UserPluginEvent, quotes?: PollMessage['quotes'], quoteServerId?: string) => Promise<void>
 
 function messageIdentity(row: PollMessage) {
   if (!row.messageId) throw new ReaderError(502, '消息源未返回稳定的消息标识')
@@ -111,10 +113,11 @@ export class GroupPoller {
     const events = [...rows].reverse().map(([id, row]) => ({
       event: incoming(group, `${source.accountRef}:${id}`, row),
       quotes: row.kind === 'quote' ? row.quotes ?? [] : undefined,
+      quoteServerId: row.kind === 'quote' ? row[quotedMessageServerId] : undefined,
     }))
-    for (const { event, quotes } of events) {
+    for (const { event, quotes, quoteServerId } of events) {
       if (!options.active()) return 0
-      if (event && event.sender_id !== options.botId) await dispatch(event, quotes)
+      if (event && event.sender_id !== options.botId) await dispatch(event, quotes, quoteServerId)
     }
     if (!options.active()) return 0
     this.store.saveCursor(key, newest)

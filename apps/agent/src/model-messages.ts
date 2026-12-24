@@ -28,6 +28,7 @@ export interface Message {
   kind: string
   message_label?: string | null
   is_system_notice?: boolean
+  missing_body?: boolean
   mentioned_user_ids?: string[]
   quotes?: Quoted[]
   forwarded?: Forwarded[]
@@ -108,6 +109,10 @@ export class ModelMessages {
     return { member_id: id === this.input.memberId ? id : this.memberRef(id), name: this.label(id, name) }
   }
 
+  memberCandidate(id: string, name: string) {
+    return { member_id: id === this.input.memberId ? id : this.memberRef(id), name: this.label(id, name) }
+  }
+
   format(row: Message, memberId?: string) {
     let ref = this.ids.get(row.messageId)
     if (!ref) {
@@ -128,6 +133,7 @@ export class ModelMessages {
       text: text || row.file_name || row.link?.title || undefined,
       kind: media ? message_label || (kind === 'image' ? '图片' : kind === 'emoji' ? '表情' : kind) : undefined,
       text_truncated: row.text_truncated || undefined,
+      missing_body: row.missing_body || undefined,
       quotes: quoteLines(row.quotes),
       mentions: mentioned_user_ids?.length ? mentioned_user_ids.map(id => this.label(id)) : undefined,
       forwarded: forwarded(row.forwarded),

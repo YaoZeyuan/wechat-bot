@@ -29,8 +29,11 @@ function simulation(input: Record<string, unknown>): Simulation {
   const accountRef = text(input.accountRef, '账号', 24)
   const groupId = text(input.groupId, '群', 256)
   if (!/^[a-f0-9]{24}$/.test(accountRef) || !groupId.endsWith('@chatroom')) throw new Error('请选择当前账号和群聊')
+  const quotedText = Array.isArray(input.quotedText)
+    ? input.quotedText.filter((value): value is string => typeof value === 'string').slice(0, 3).map(value => value.slice(0, 1000))
+    : undefined
   return {
-    accountRef, groupId, quotedMessageId, memberId: text(input.memberId, '提问者 ID', 256),
+    accountRef, groupId, quotedMessageId, quotedText, memberId: text(input.memberId, '提问者 ID', 256),
     memberName: text(input.memberName, '群成员名', 256), text: text(input.text, '提问', 4000),
     sessionId: input.sessionId ? text(input.sessionId, 'DSH 会话', 256) : undefined,
   }
@@ -39,7 +42,7 @@ function simulation(input: Record<string, unknown>): Simulation {
 async function ensureSkills(directory: string) {
   // Upgrade existing installations without replacing edited or removed SKILL.md files.
   const fresh = await mkdir(directory, { recursive: true })
-  for (const name of fresh ? ['member-review', 'verification'] : ['verification']) {
+  for (const name of fresh ? ['member-review', 'verification', 'free-dialogue'] : ['verification', 'free-dialogue']) {
     const target = join(directory, name)
     if (await mkdir(target, { recursive: true })) {
       await copyFile(fileURLToPath(new URL('./skills/' + name + '/SKILL.md', import.meta.url)), join(target, 'SKILL.md'))
@@ -49,12 +52,40 @@ async function ensureSkills(directory: string) {
 
 export class AgentRuns {
   private readonly runs = new Map<string, Run>()
+  private installing?: Promise<void>
   constructor(private readonly ctx: DshRuntime, private readonly skillDir: string) {}
 
+  private install() {
+    this.installing ??= ensureSkills(this.skillDir).finally(() => { this.installing = undefined })
+    return this.installing
+  }
+
   async refresh() {
-    await ensureSkills(this.skillDir)
+    await this.install()
     const entries = await loadSkills(this.skillDir, AbortSignal.timeout(5000))
     return { skillDir: this.skillDir, skills: entries.map(({ name, description }) => ({ name, description })) }
+  }
+
+  private async generate(base: string, input: Simulation, runId: string, now: number, signal: AbortSignal, emit: Emit) {
+    await this.install()
+    signal.throwIfAborted()
+    const prepared = await prepareHistory(base, input, now, signal, emit).catch(error => {
+      if (!input.quotedMessageId || !input.quotedText?.length || !(error instanceof Error)
+          || !error.message.startsWith('404 当前群未找到这条消息')) throw error
+      emit({ phase: 'context', summary: '引用原文无法读取，使用微信保留的引用预览' })
+      return prepareHistory(base, { ...input, quotedMessageId: undefined }, now, signal, emit)
+    })
+    return runOnce(this.ctx, { ...input, runId, now, skillDir: this.skillDir, ...prepared }, signal, emit)
+  }
+
+  async reply(base: string, body: Record<string, unknown>, cancelled: AbortSignal) {
+    const input = simulation(body)
+    // Automated requests use the current DSH default and the incoming message's time.
+    input.sessionId = undefined
+    const now = typeof body.nowMs === 'number' && Number.isSafeInteger(body.nowMs)
+      ? Math.max(1, Math.min(Date.now(), body.nowMs)) : Date.now()
+    const signal = AbortSignal.any([cancelled, AbortSignal.timeout(180_000)])
+    return this.generate(base, input, randomBytes(16).toString('hex'), now, signal, () => undefined)
   }
 
   start(base: string, body: Record<string, unknown>) {
@@ -85,10 +116,8 @@ export class AgentRuns {
       events.push({ ...event, details, seq: events.length + 1 })
     }
     try {
-      await ensureSkills(this.skillDir)
       emit({ phase: 'input', summary: `模拟 ${input.memberName} @ 机器人`, details: { ...input, now, skillDir: this.skillDir } })
-      const prepared = await prepareHistory(base, input, now, signal, emit)
-      const reply = await runOnce(this.ctx, { ...input, runId, now, skillDir: this.skillDir, ...prepared }, signal, emit)
+      const reply = await this.generate(base, input, runId, now, signal, emit)
       signal.throwIfAborted()
       run.reply = reply
       run.status = 'completed'

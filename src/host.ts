@@ -219,10 +219,13 @@ export function apply(ctx: Context, config: Config = {}) {
     throw new Error('微信工作台需使用绝对的运行与数据目录')
   }
   const pluginDirectory = fileURLToPath(new URL('../', import.meta.url))
-  const service = new WorkbenchService({ ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir })
+  const runs = new AgentRuns(ctx, join(dataDir, 'skills'))
+  const service = new WorkbenchService({
+    ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir,
+    agentReply: (base, input, signal) => runs.reply(base, input, signal),
+  })
   ctx.provide('wechatWorkbench', { status: () => service.status() })
   ctx.effect(() => {
-    const runs = new AgentRuns(ctx, join(dataDir, 'skills'))
     const includeLogs = ctx.sessionLogDeepSeek?.registerExclusion(({ sessionId }) => sessionId.startsWith(DEBUG_SESSION_PREFIX))
     const unregister = ctx.webServer.register({
       kind: 'prefix', path: PATH, auth: 'required',

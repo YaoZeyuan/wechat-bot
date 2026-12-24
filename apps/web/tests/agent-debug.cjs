@@ -67,6 +67,13 @@ test('trace summaries distinguish raw MCP data from model inputs and compare JSO
   assert.equal(phaseLabel({ phase: 'context' }), '自动带入模型')
   assert.equal(phaseLabel({ phase: 'tool', tool: 'query_group_message' }), '工具返回给模型')
   assert.equal(phaseLabel({ phase: 'tool', tool: 'read_skill' }), '工具返回')
+  assert.equal(phaseLabel({ phase: 'dialogue_budget' }), '自由对话预算')
+  for (const [tool, label] of [
+    ['find_group_members', '群成员检索结果'],
+    ['search_group_messages', '群消息检索结果'],
+    ['summarize_group_messages', '群消息统计结果'],
+    ['read_query_result', '分段读取结果'],
+  ]) assert.equal(phaseLabel({ phase: 'tool', tool }), label)
   assert.equal(comparisonLabel(comparison), '1,250 字 → 模型 250 字（减少 80%）')
   assert.equal(comparisonLabel({ before: 10, after: 11 }), '10 字 → 模型 11 字（增加 10%）')
   assert.equal(comparisonLabel({ before: 0, after: 0 }), '0 字 → 模型 0 字')

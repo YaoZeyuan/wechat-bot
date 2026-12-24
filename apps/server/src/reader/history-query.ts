@@ -7,7 +7,7 @@ export const MCP_PAGE_SIZE = 100
 export const MAX_CURSOR = 256
 const MAX_INT64 = (1n << 63n) - 1n
 
-function decodeCursor(cursor: string, scope: string): CursorPosition {
+export function decodeCursor(cursor: string, scope: string): CursorPosition {
   const decoded = /^[A-Za-z0-9_-]+$/.test(cursor) ? Buffer.from(cursor, 'base64url').toString('utf8') : ''
   const match = /^\["([a-f0-9]{64})",(-?\d+),(-?\d+),"((?:biz_)?message_\d+)"\]$/.exec(decoded)
   if (!match) throw new ReaderError(422, '分页游标格式无效')
@@ -17,6 +17,10 @@ function decodeCursor(cursor: string, scope: string): CursorPosition {
   }
   if (match[1] !== scope) throw new ReaderError(409, '账号、会话或查询条件已变化，请重新查询')
   return [ordering, id, match[4]]
+}
+
+export function encodeCursor([ordering, id, shard]: CursorPosition, scope: string) {
+  return Buffer.from(`["${scope}",${ordering},${id},"${shard}"]`).toString('base64url')
 }
 
 export function queryHistory(reader: SqlcipherReader, parameters: {
@@ -38,7 +42,6 @@ export function queryHistory(reader: SqlcipherReader, parameters: {
     measure: parameters.measure,
   })
   const last = page.last
-  const next = page.has_more && last
-    ? Buffer.from(`["${scope}",${last[0]},${last[1]},"${last[2]}"]`).toString('base64url') : null
+  const next = page.has_more && last ? encodeCursor(last, scope) : null
   return { account_ref: reader.accountRef, items: page.items, has_more: page.has_more, next_cursor: next }
 }

@@ -20,8 +20,10 @@ import { automationBrowser, openRuleBrowser, reserveBrowserDelivery } from './au
 import { activityCommands, activityStart, groupActivity } from './automation-activity.js'
 import { stableJobId } from './automation-job-id.js'
 import { AutomationTrial, automaticTrial, trialPlugin } from './automation-trial.js'
+import { agentDialogueFallback, agentDialoguePlugin, agentQuestion, authorName, automationAgent,
+  requestDesktopAgent, type RequestAgent } from './automation-agent-dialogue.js'
 
-const builtinIds = ['chat_trial', 'group_order', 'member_review', 'ai_chat', 'chat_summary', 'self_intro', 'activity_stats']
+const builtinIds = ['chat_trial', 'group_order', 'member_review', 'ai_chat', agentDialoguePlugin, 'chat_summary', 'self_intro', 'activity_stats']
 export const automaticSummary = Symbol('automaticSummary')
 const monitors = new Map<string, Set<() => boolean>>()
 
@@ -101,6 +103,12 @@ function storedPlan(db: DatabaseSync, dataDir: string, accountRef: string, group
 
 type Plan = ReturnType<typeof storedPlan>
 type ChatReader = ReturnType<ReaderState['selected']>
+interface AgentDialogueTask {
+  eventId: string
+  name: string
+  controller: AbortController
+  done: Promise<void>
+}
 
 function* reviewHistory(reader: ChatReader, group: string, endSeconds: number, active: () => boolean) {
   let before: Parameters<ChatReader['history']>[1]['before']
@@ -121,11 +129,12 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
   readonly #trial: AutomationTrial
   readonly #plugins: UserPluginRunner
   readonly #dataDir: string
+  readonly #agentTasks = new Map<string, AgentDialogueTask>()
   #queueReady = false
   #initialized = false
   readonly #isActive = () => {
     const state = this.#scheduler.status()
-    return state.enabled || state.running || this.#trial.running
+    return state.enabled || state.running || this.#trial.running || this.#agentTasks.size > 0
   }
 
   constructor(
@@ -136,6 +145,7 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
     @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
     @Optional() @Inject(automationBrowser) private readonly openBrowser: typeof openRuleBrowser = openRuleBrowser,
     @Optional() @Inject(automaticTrial) buildTrial: typeof buildAutomaticTrial = buildAutomaticTrial,
+    @Optional() @Inject(automationAgent) private readonly requestAgent: RequestAgent = requestDesktopAgent,
   ) {
     this.#dataDir = resolve(settings.dataDir)
     this.#db = createAutomationDatabase(settings.dataDir)
@@ -226,7 +236,7 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
       }
     })
     this.#scheduler.configure(body.enabled, interval)
-    if (!body.enabled) await this.#scheduler.stop()
+    if (!body.enabled) await Promise.all([this.#scheduler.stop(), this.#cancelAgentTasks()])
     this.logs?.lifecycle({ module: 'automation', event: 'automation.poll', stage: 'configure',
       status: body.enabled ? 'enabled' : 'disabled', startedAt })
     return this.status()
@@ -268,7 +278,12 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
         accountRef: reader.accountRef,
         page: (groupId: string, offset: number, limit: number) => reader.history(groupId, { offset, limit }).items,
       }
-      const dispatch: Parameters<GroupPoller['poll']>[2] = async (event, quotes) => {
+      const dispatch: Parameters<GroupPoller['poll']>[2] = async (event, quotes, quoteServerId) => {
+        const dialogue = plan.builtins.get(agentDialoguePlugin)
+        if (stillSelected() && dialogue?.enabled && dialogue.global_enabled && bot && event.mentioned_user_ids.includes(bot)) {
+          this.#agentReply(reader, event, quotes, quoteServerId, bot, stillSelected, suppressSend)
+          return
+        }
         if (quotes === undefined && stillSelected()) await this.#dispatchBrowser(event)
         for (const { plugin, settings } of plan.user) {
           if (!stillSelected()) return
@@ -307,9 +322,9 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
         }
       }
       const startedAt = performance.now()
-      const count = await this.#poller.poll(source, plan.groupId, (event, quotes) => this.logs
-        ? this.logs.withBusinessTrace(() => dispatch(event, quotes), { fresh: true })
-        : dispatch(event, quotes), {
+      const count = await this.#poller.poll(source, plan.groupId, (event, quotes, quoteServerId) => this.logs
+        ? this.logs.withBusinessTrace(() => dispatch(event, quotes, quoteServerId), { fresh: true })
+        : dispatch(event, quotes, quoteServerId), {
         botId: bot, active: stillSelected,
         onRead: (startedAt, count) => this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
           stage: 'read_history', status: 'completed', startedAt, count }),
@@ -375,6 +390,82 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
       const settings = inheritedSettings(db, group, plugin)
       return settings.enabled && settings.global_enabled
     })
+  }
+
+  #agentReply(reader: ChatReader, event: UserPluginEvent,
+    quotes: readonly { sender: string; text: string }[] | undefined, quoteServerId: string | undefined, bot: string,
+    active: () => boolean, suppressSend: boolean,
+  ) {
+    const id = stableJobId(event.group_id, event.message_id, agentDialoguePlugin)
+    const key = `${reader.accountRef}:${event.group_id}`
+    const running = this.#agentTasks.get(key)
+    if (running?.eventId === event.message_id || this.#hasJob(id)) return
+    if (running) {
+      this.#queueText(reader, event, agentDialoguePlugin, `机器人正忙，请等我处理完@${running.name}的消息吧`, suppressSend)
+      return
+    }
+    const botNames = [bot]
+    if (event.text.trimStart().startsWith('@')) {
+      try {
+        const profile = reader.contacts([bot], event.group_id).get(bot)
+        if (profile) botNames.push(profile.group_nickname, profile.original_name, profile.remark)
+      } catch { /* The mention metadata already identifies the robot. */ }
+    }
+    const text = agentQuestion(event.text, botNames)
+    if (text.length > 4000) {
+      this.#queueText(reader, event, agentDialoguePlugin, '这条提问太长了，请缩短后再 @ 我。', suppressSend)
+      return
+    }
+    if (!text && !quotes?.length) {
+      this.#queueText(reader, event, agentDialoguePlugin, '我在，请问需要帮你做什么？', suppressSend)
+      return
+    }
+    const name = authorName(event)
+    const controller = new AbortController()
+    const signal = controller.signal
+    const startedAt = performance.now()
+    const details = { module: agentDialoguePlugin, event: 'automation.dispatch', jobId: id, startedAt }
+    let quotedMessageId: string | undefined
+    if (quoteServerId) {
+      try {
+        const candidate = reader.localMessageId(event.group_id, quoteServerId)
+        if (candidate && !event.message_id.endsWith(':' + candidate)) quotedMessageId = candidate
+      } catch { /* Keep the decoded quote preview when the original shard cannot be read. */ }
+    }
+    const input = {
+      accountRef: reader.accountRef, groupId: event.group_id, memberId: event.sender_id, memberName: name,
+      text: text || '请问你如何看待我引用的消息？', eventId: event.message_id, nowMs: event.timestamp_ms,
+      ...(quotedMessageId ? { quotedMessageId } : {}),
+      ...(quotes?.length ? { quotedText: quotes.slice(0, 3).map(quote => `${quote.sender}：${quote.text}`.slice(0, 1000)) } : {}),
+    }
+    // Commit the busy slot before entering the asynchronous DSH request.
+    const done = Promise.resolve().then(async () => {
+      let reply: string
+      try {
+        signal.throwIfAborted()
+        this.logs?.lifecycle({ ...details, stage: 'request_desktop_agent', status: 'running' })
+        reply = (await this.requestAgent(input, signal)).trim()
+        if (!reply) throw new ReaderError(502, 'DSH Agent 未生成答复')
+      } catch (error) {
+        if (signal.aborted || !active()) return
+        this.logs?.lifecycle({ ...details, stage: 'request_desktop_agent', status: 'failed', error })
+        reply = agentDialogueFallback
+      }
+      if (!signal.aborted && active() && this.#pluginEnabled(event.group_id, agentDialoguePlugin)) {
+        this.#queueText(reader, event, agentDialoguePlugin, reply, suppressSend)
+      }
+    }).catch(error => {
+      this.logs?.lifecycle({ ...details, stage: 'agent_dialogue', status: 'failed', error })
+    }).finally(() => {
+      if (this.#agentTasks.get(key)?.controller === controller) this.#agentTasks.delete(key)
+    })
+    this.#agentTasks.set(key, { eventId: event.message_id, name, controller, done })
+  }
+
+  async #cancelAgentTasks() {
+    const tasks = [...this.#agentTasks.values()]
+    for (const task of tasks) task.controller.abort()
+    await Promise.all(tasks.map(task => task.done))
   }
 
   async #modelReply(reader: ChatReader, plan: Plan, event: UserPluginEvent,
@@ -569,7 +660,7 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
 
   async onApplicationShutdown() {
     try {
-      await Promise.all([this.#scheduler.stop(), this.#trial.stop()])
+      await Promise.all([this.#scheduler.stop(), this.#trial.stop(), this.#cancelAgentTasks()])
     } finally {
       const active = monitors.get(this.#dataDir)
       active?.delete(this.#isActive)

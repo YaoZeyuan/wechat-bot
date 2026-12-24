@@ -12,8 +12,11 @@ description: 用 Node.js 从本机微信工作台查询群聊和成员发言，�
 | [`query_group_member_history`](./mcp-tools#query_group_member_history) | 只查询该群中指定成员的发言 |
 | [`query_group_message`](./mcp-tools#query_group_message) | 按历史查询中的消息 ID 读取单条全文 |
 | [`query_group_context`](./mcp-tools#query_group_context) | 以群内一条消息为中心查看原文和周边讨论 |
+| [`find_group_members`](./mcp-tools#find_group_members) | 查本群的成员候选 |
+| [`search_group_messages`](./mcp-tools#search_group_messages) | 按关键词、类型和时间找消息 |
+| [`summarize_group_messages`](./mcp-tools#summarize_group_messages) | 查消息总数和分组计数 |
 
-四项工具只读群聊记录。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
+这些工具只读本机群聊数据。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
 
 ## 确定服务地址
 
@@ -111,7 +114,7 @@ node history.mjs "test-room@chatroom" "fixture-member"
 
 MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RPC 2.0。发送 `initialize` 后，将协商的版本写入 `MCP-Protocol-Version` 请求头。服务支持 `2025-11-25`、`2025-06-18` 和 `2025-03-26`。初始化通知 `notifications/initialized` 省略 `id`，服务返回 HTTP `202` 和空响应体。其余请求使用整数或字符串 ID。
 
-`tools/list` 返回四项工具的 `inputSchema` 和 `outputSchema`。发送 `tools/call` 时，`params.name` 填工具名，`params.arguments` 按[各工具的参数表](./mcp-tools)构造。服务会拒绝多余的字段。
+`tools/list` 返回工具的 `inputSchema` 和 `outputSchema`。发送 `tools/call` 时，`params.name` 填工具名，`params.arguments` 按[各工具的参数表](./mcp-tools)构造。服务会拒绝多余的字段。
 
 **已有客户端升级时请检查正文长度。** 两个历史工具的 `text` 现在默认每条预览 100 字。需要完整正文的调用方请传 `full_text: true`，同时省略 `preview_chars`。只需展开一条时，保留同一账号和群，把列表的 `messageId` 传给 `query_group_message` 的 `message_id`。
 

@@ -22,6 +22,19 @@ const fakeService = `
     response.setHeader('Content-Type', 'application/json')
     if (request.url === '/crash') {
       response.end('{}', () => process.exit(3))
+    } else if (request.url === '/agent-fixture') {
+      const id = 'a'.repeat(32)
+      function result(message) {
+        if (message?.type !== 'wechat-bot:agent-result' || message.id !== id) return
+        process.off('message', result)
+        response.end(JSON.stringify(message))
+      }
+      process.on('message', result)
+      response.once('close', () => process.off('message', result))
+      process.send({ type: 'wechat-bot:agent-request', id, input: {
+        accountRef: 'b'.repeat(24), groupId: 'fixture@chatroom', text: '有几条消息？',
+        base: 'http://unexpected.invalid'
+      } })
     } else {
       response.end(JSON.stringify({ ok: true, runtime: 'node', database: dataDir }))
     }
@@ -47,14 +60,14 @@ const fakeService = `
   else start()
 `
 
-async function fixture(t, delayed = false) {
+async function fixture(t, delayed = false, agentReply) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-workbench-supervisor-'))
   const webDist = join(root, 'web')
   const dataDir = join(root, 'data')
   const entry = join(root, delayed ? 'delayed.mjs' : 'service.mjs')
   await mkdir(webDist)
   await Promise.all([writeFile(entry, fakeService), writeFile(join(webDist, 'index.html'), '<title>fixture</title>')])
-  const options = { entry, webDist, dataDir, startupMs: 5000, shutdownMs: 1000 }
+  const options = { entry, webDist, dataDir, startupMs: 5000, shutdownMs: 1000, agentReply }
   const service = new WorkbenchService(options)
   const launches = join(dataDir, 'launches')
   t.after(async () => {
@@ -90,6 +103,20 @@ test('starts disabled, checks the managed listener and serializes repeated start
   assert.equal((await service.stop()).status, 'stopped')
   assert.equal(await readFile(launches, 'utf8'), 'launch\nshutdown\n')
   await assert.rejects(fetch(first.url))
+})
+
+test('the managed child uses the supervisor IPC to get a reply against its own workbench', async t => {
+  const seen = []
+  const { service } = await fixture(t, false, async (base, input, signal) => {
+    seen.push({ base, input, aborted: signal.aborted })
+    return '本群有 3 条。'
+  })
+  const snapshot = await service.start(0)
+  assert.equal(snapshot.status, 'running', snapshot.error)
+  const response = await fetch(snapshot.url + '/agent-fixture', { signal: AbortSignal.timeout(5000) })
+  assert.deepEqual(await response.json(), { type: 'wechat-bot:agent-result', id: 'a'.repeat(32), reply: '本群有 3 条。' })
+  assert.deepEqual(seen.map(({ base, input, aborted }) => [base, input.text, aborted]),
+    [[snapshot.url, '有几条消息？', false]])
 })
 
 test('reports an occupied port without reusing or stopping its listener', async t => {

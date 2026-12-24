@@ -187,6 +187,11 @@ onUnmounted(() => { disposed = true; loadVersion++; pluginVersion++; window.remo
         <details class="group-diagnostics"><summary>群信息与配置说明</summary><dl><dt>群 ID</dt><dd>{{ currentGroup.group_id }}</dd><dt>微信原群名</dt><dd>{{ currentGroup.original_name || currentGroup.name }}</dd></dl><p>群及插件配置由本机共享，不随读取账号切换而自动隔离。切换账号后，请核对群和机器人身份。</p><RouterLink to="/rules">全局配置</RouterLink><RouterLink to="/sender-history">查看发送记录</RouterLink></details>
         <a-modal :visible="!!detailPlugin" :title="detailPlugin?.name" :footer="false" :mask-closable="false" :closable="!hasBusyForm" :esc-to-close="!hasBusyForm" :width="detailPlugin?.id === 'chat_trial' ? 'min(1040px, 95vw)' : 'min(720px, 94vw)'" @cancel="closePlugin">
           <template v-if="detailPlugin"><p class="plugin-scope">当前群：<strong>{{ groupName }}</strong></p><p class="muted">{{ detailPlugin.description }}</p><a-alert v-if="detailPlugin.global_enabled === false" type="warning">此插件已被全局停用，保存本群配置不会启动它。</a-alert>
+            <template v-if="detailPlugin.id === 'agent_dialogue'">
+              <p>使用 DSH 默认模型。启用本群和自由对话插件，启动全局监听后，群友可直接 @ 已配置的机器人账号提问。</p>
+              <p>试发前，在<RouterLink to="/rules">全局配置</RouterLink>核对机器人账号，在<RouterLink to="/sender">发送调试</RouterLink>验证发送手机。开启「默认使用演练模式」时，自动回复会停在发送前。</p>
+              <RouterLink to="/sender-history">查看发送记录 →</RouterLink>
+            </template>
             <PluginSettings v-if="detailPlugin.fields?.length" :key="groupId + ':' + detailPlugin.id" :plugin="detailPlugin" :group-id="groupId" @saved="updatePlugin" @dirty="dirtyForms.parameters = $event" @busy="busyForms.parameters = $event" />
             <OrderAdmins v-if="detailPlugin.id === 'group_order'" :key="groupId" :group-id="groupId" :plugin="detailPlugin" @saved="updatePlugin" @dirty="dirtyForms.admins = $event" @busy="busyForms.admins = $event" />
             <AiChatSettings v-if="detailPlugin.id === 'ai_chat'" :key="groupId" :group-id="groupId" @dirty="dirtyForms.routes = $event" @busy="busyForms.routes = $event" />

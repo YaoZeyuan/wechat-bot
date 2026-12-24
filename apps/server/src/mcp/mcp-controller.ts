@@ -5,6 +5,7 @@ import { DEFAULT_PREVIEW, messageIdPattern, tools } from './tools.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
+import { findGroupMembers, searchGroupMessages, summarizeGroupMessages } from './group-insights.js'
 
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
 
@@ -111,27 +112,37 @@ export class McpController {
           rpcError(response, id, -32602, '未知的工具名称')
           return
         }
+        const controller = new AbortController()
+        const abort = () => controller.abort()
+        response.once?.('close', abort)
         try {
-          const run = async () => this.history(tool, params.arguments)
+          const run = async () => this.history(tool, params.arguments, controller.signal)
           const page = this.logs ? await this.logs.businessOperation({
             operation: `mcp.${tool.name}`, source: 'mcp',
             request: [{ label: '工具名称', text: tool.name }],
             result: result => 'item' in result ? [
               { label: '返回条数', text: 'before' in result ? String(1 + result.before.length + result.after.length) : '1' },
+            ] : 'total_matches' in result ? [
+              { label: '命中条数', text: String(result.total_matches) },
+              { label: '统计完整', text: result.coverage.complete ? '是' : '否' },
             ] : [
               { label: '返回条数', text: String(result.items.length) },
               { label: '还有下一页', text: result.has_more ? '是' : '否' },
             ],
           }, run) : await run()
+          if (controller.signal.aborted) return
           rpc(response, id, {
             result: { content: [{ type: 'text', text: JSON.stringify(page) }], structuredContent: page },
           })
         } catch (error) {
+          if (controller.signal.aborted) return
           if (!(error instanceof ReaderError)) {
             rpcError(response, id, -32603, '历史查询失败')
             return
           }
           rpc(response, id, { result: { isError: true, content: [{ type: 'text', text: `${error.status} ${error.message}` }] } })
+        } finally {
+          response.off?.('close', abort)
         }
         return
       }
@@ -140,7 +151,7 @@ export class McpController {
     }
   }
 
-  private history(tool: typeof tools[number], input: unknown) {
+  private history(tool: typeof tools[number], input: unknown, signal: AbortSignal) {
     const args = input === undefined ? {} : input
     if (!record(args) || Object.keys(args).some(key => !Object.hasOwn(tool.inputSchema.properties, key))) {
       throw new ReaderError(422, '参数不符合工具输入约束')
@@ -150,6 +161,9 @@ export class McpController {
     if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
       throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
     }
+    if (tool.name === 'find_group_members') return findGroupMembers(this.state.selected(reference), group, args)
+    if (tool.name === 'search_group_messages') return searchGroupMessages(this.state.selected(reference), group, args, signal)
+    if (tool.name === 'summarize_group_messages') return summarizeGroupMessages(this.state.selected(reference), group, args, signal)
     if (tool.name === 'query_group_message' || tool.name === 'query_group_context') {
       const match = typeof args.message_id === 'string' && messageIdPattern.exec(args.message_id)
       if (!match) throw new ReaderError(422, 'message_id 格式无效，请使用列表返回的 messageId')

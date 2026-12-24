@@ -21,6 +21,7 @@ export interface Simulation {
   memberName: string
   text: string
   quotedMessageId?: string
+  quotedText?: string[]
   sessionId?: string
 }
 

@@ -6,6 +6,9 @@ const history = 'query_group_history'
 const memberHistory = 'query_group_member_history'
 const detail = 'query_group_message'
 const context = 'query_group_context'
+const findMembers = 'find_group_members'
+const search = 'search_group_messages'
+const summarize = 'summarize_group_messages'
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
 
 interface ToolDefinition {
@@ -58,11 +61,15 @@ function mcpClient(base: string, signal: AbortSignal) {
       version = hello.protocolVersion
       await rpc('notifications/initialized', {})
       const { tools } = await rpc('tools/list', {})
-      return [history, memberHistory, detail].map(name => {
+      const existing = [history, memberHistory, detail].map(name => {
         const tool = tools?.find((item: ToolDefinition) => item.name === name)
         if (!tool) throw new Error(`工作台缺少工具 ${name}，请更新工作台服务`)
         return tool
       })
+      return [...existing, ...[findMembers, search, summarize, context].flatMap(name => {
+        const tool = tools?.find((item: ToolDefinition) => item.name === name)
+        return tool ? [tool] : []
+      })]
     },
     async call(name: string, args: object, cancellation: AbortSignal) {
       const result = await rpc('tools/call', { name, arguments: args }, cancellation)
@@ -92,7 +99,7 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
       // Compare the same messages. Context selection may stop before the end of the MCP page.
       const before = automatic && Array.isArray(result) ? data.items.slice(0, result.length) : data
       const summary = name === context ? `原消息前 ${data.before.length} 条、后 ${data.after.length} 条`
-        : data.item ? '已取回单条全文' : `查到 ${data.items.length} 条`
+        : name === summarize ? '已返回匹配消息的统计' : data.item ? '已取回单条全文' : `查到 ${data.items.length} 条`
       emit({ phase, summary,
         tool: name, durationMs, details: data, comparison: { before: jsonChars(before), after: jsonChars(result) } })
       return result
@@ -169,10 +176,20 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
       properties.member_id = { type: 'string', description: '提问者的 member_id 或本轮发言人编号，如 @2。' }
     } else if (name === detail) {
       properties.message_id = { type: 'string', description: '填本轮消息的 ref，例如 #17。' }
+    } else if (name === context) {
+      delete properties.end_ms
+      properties.message_id = { type: 'string', description: '填本轮消息 ref，如 #17。截止时间自动绑定到提问前。' }
+    } else if (name === search || name === summarize) {
+      properties.period = {
+        type: 'string', enum: ['all_available', 'last_month'],
+        description: 'all_available 为本机全部可读历史；last_month 为上个自然月。与明确起止时间二选一。',
+      }
+      properties.sender = { type: 'string', description: '本轮可见的发言人编号，例如 @2。' }
+      properties.mentioned = { type: 'string', description: '本轮可见的被提及人编号，例如 @2。' }
     }
     return {
       name, description: description.replaceAll('messageId', 'ref'),
-      parameters: { ...inputSchema, properties, required: inputSchema.required.filter(key => !(key in binding)) },
+      parameters: { ...inputSchema, properties, required: inputSchema.required.filter(key => Object.hasOwn(properties, key)) },
       async execute(args, toolSignal) {
         if ((args.account_ref !== undefined && args.account_ref !== input.accountRef)
           || (args.group_id !== undefined && args.group_id !== input.groupId)) throw new Error('本轮只能查询当前账号和群')
@@ -180,6 +197,54 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
         if (name === detail) {
           params.message_id = messages.messageId(params.message_id)
           return query(name, params, toolSignal, ({ item }: { item: Message }) => ({ item: messages.format(item) }))
+        }
+        if (name === context) {
+          return query(name, {
+            message_id: messages.messageId(params.message_id), end_ms: now, before: params.before, after: params.after,
+          }, toolSignal, (page: ContextPage) => ({
+            item: messages.format(page.item), before: page.before.map(row => messages.format(row)),
+            after: page.after.map(row => messages.format(row)),
+          }))
+        }
+        if (name === findMembers) {
+          return query(name, params, toolSignal, (page: {
+            items: Array<{ id: string; name: string; group_nickname: string }>; has_more: boolean; complete: boolean
+          }) => ({
+            items: page.items.map(row => messages.memberCandidate(row.id, row.group_nickname || row.name)),
+            has_more: page.has_more, complete: page.complete,
+          }))
+        }
+        if (name === search || name === summarize) {
+          const { period } = params
+          delete params.period
+          if (period != null && (params.start_ms != null || params.end_ms != null)) throw new Error('时间段和起止时间只能选一种')
+          if (period === 'last_month') {
+            const date = new Date(now)
+            params.start_ms = new Date(date.getFullYear(), date.getMonth() - 1, 1).getTime()
+            params.end_ms = new Date(date.getFullYear(), date.getMonth(), 1).getTime()
+          } else if (period != null && period !== 'all_available') throw new Error('时间段无效')
+          params.end_ms ??= now
+          if (typeof params.end_ms === 'number' && params.end_ms > now) throw new Error('结束时间不能晚于本轮提问')
+          for (const field of ['sender', 'mentioned']) {
+            if (typeof params[field] === 'string') params[field] = messages.memberId(params[field])
+          }
+          if (name === search) {
+            return query(name, params, toolSignal, (page: HistoryPage & { coverage: unknown }) => ({
+              items: page.items.map(row => messages.format(row)),
+              has_more: page.has_more, next_cursor: page.next_cursor, coverage: page.coverage,
+            }))
+          }
+          return query(name, params, toolSignal, (aggregate: {
+            total_matches: number; distinct_senders?: number; estimated_body_chars?: number; estimate_sample_count?: number;
+            groups?: Array<{ key: string | null; label: string; count: number }>; has_more: boolean; coverage: unknown
+          }) => ({
+            total_matches: aggregate.total_matches, distinct_senders: aggregate.distinct_senders,
+            estimated_body_chars: aggregate.estimated_body_chars, estimate_sample_count: aggregate.estimate_sample_count,
+            has_more: aggregate.has_more, coverage: aggregate.coverage,
+            groups: aggregate.groups?.map(row => params.group_by === 'sender' && row.key
+              ? { ...messages.memberCandidate(row.key, row.label), count: row.count }
+              : { label: row.label, count: row.count }),
+          }))
         }
         const member = name === memberHistory && typeof params.member_id === 'string'
           ? messages.memberId(params.member_id) : undefined

@@ -1,5 +1,5 @@
 ---
-description: 在 Apifox 里试调微信工作台的四个只读 MCP 工具。按群或成员查询发言、展开单条全文，附请求、响应、参数与排错示例。
+description: 在 Apifox 里试调微信工作台的只读 MCP 工具。查找成员、筛选和统计群消息、展开单条全文，附请求、响应、参数与排错示例。
 ---
 
 # MCP 工具参考
@@ -10,6 +10,9 @@ description: 在 Apifox 里试调微信工作台的四个只读 MCP 工具。按
 | 一位群友昨天提过哪些具体安排？ | [查成员发言](#query_group_member_history) | 这个人在本群的发言 |
 | 预览末尾还有什么要求？ | [读单条全文](#query_group_message) | 一条消息的正文、发言人、时间和类型 |
 | 这句话前后在讨论什么？ | [查消息前后文](#query_group_context) | 原消息全文、前文和后文预览 |
+| 群里叫小林的是哪位？ | [查找群成员](#find_group_members) | 匹配的本群成员候选 |
+| 本群的系统通知有哪些？ | [搜消息](#search_group_messages) | 类型和关键词匹配的消息片段 |
+| 半年里谁发的网页最多？ | [统计消息](#summarize_group_messages) | 命中总数、分组计数和扫描范围 |
 
 ## 在 Apifox 中试调 {#apifox}
 
@@ -197,6 +200,72 @@ description: 在 Apifox 里试调微信工作台的四个只读 MCP 工具。按
 ```
 
 返回的 `item` 是原消息全文，`before` 和 `after` 分别按从旧到新的顺序排列，周边正文默认预览前 100 字。原消息单独计算，前后条数之和最多 100，后文最多 10 条。想再向前读时，可用 `before` 第一条的消息 ID 作为下一次的起点，将 `after` 设为 0，并沿用同一账号、群和截止时刻。
+
+## 查找群成员 {#find_group_members}
+
+<!-- mcp-reference: find_group_members -->
+
+以下 JSON 是 `tools/call` 的 `params`。换成本机已选账号和目标群。结果保留同名候选，优先返回全名匹配项。若 `complete: false`，群成员名单在本机不完整，不能根据空结果判断其是否在群。
+
+```json
+{
+  "name": "find_group_members",
+  "arguments": {
+    "account_ref": "0123456789abcdef01234567",
+    "group_id": "test-room@chatroom",
+    "query": "小林"
+  }
+}
+```
+
+## 搜消息 {#search_group_messages}
+
+<!-- mcp-reference: search_group_messages -->
+
+将 `kinds` 设为 `["system"]` 可以查本地留存的系统通知。下面示例从新到旧查看提到「小林」的通知。省略关键词可按类型浏览。几种类型之间任一匹配即可，时间、发言人、被 @ 的人等不同条件同时生效。正文、网页卡片和转发文字在解码后匹配。
+
+```json
+{
+  "name": "search_group_messages",
+  "arguments": {
+    "account_ref": "0123456789abcdef01234567",
+    "group_id": "test-room@chatroom",
+    "kinds": ["system"],
+    "keywords": ["小林"],
+    "end_ms": 1710001000000,
+    "limit": 10
+  }
+}
+```
+
+- 每条返回命中处附近的片段，最长 200 个 Unicode 码点。按 `messageId` 可以继续查原文。
+- `coverage.complete` 表示已扫到当前查询末尾。每次最多处理 4,000 个候选，也有约 8 秒的扫描时间限制。即使本页没有命中，只要还有 `next_cursor`，就可以沿用同一组条件继续查。
+- `coverage.start_ms`、`end_ms` 表示请求范围，`first_scanned_ms`、`last_scanned_ms` 表示本次考察候选的时间跨度。省略请求起点可以查到本机最早的数据。为保持翻页截止时间一致，建议显式传 `end_ms`。
+
+## 统计消息 {#summarize_group_messages}
+
+<!-- mcp-reference: summarize_group_messages -->
+
+统计支持相同的筛选条件。省略 `group_by` 时返回匹配消息总数。指定 `group_by` 时，`groups` 可按发言人、消息类型或北京时间日期分组。以下示例统计指定时间内每名成员发布的网页消息，返回前五组。
+
+```json
+{
+  "name": "summarize_group_messages",
+  "arguments": {
+    "account_ref": "0123456789abcdef01234567",
+    "group_id": "test-room@chatroom",
+    "kinds": ["link"],
+    "start_ms": 1709251200000,
+    "end_ms": 1711929600000,
+    "group_by": "sender",
+    "limit": 5
+  }
+}
+```
+
+- 一条消息计一次。分组列表受 `limit` 限制，`total_matches` 仍计入本次扫描全部命中。统计中的 `has_more` 表示还有未显示的分组，`coverage.complete` 表示扫描完整性。
+- 仅按时间查总数时，直接在本群消息分片计数，无需扫描原文。其他统计每次最多扫描 50,000 条候选，也有约 8 秒的扫描时间限制。若 `coverage.complete: false`，总数和各组计数仅包含本次已查部分。可以缩小时间或筛选范围再查。
+- 传 `estimate_chars: true` 可附带正文长度估计。`estimate_sample_count` 记录参与估算的命中条数。工具不会为估算向模型传正文。
 
 ## 检查预览边界 {#preview}
 

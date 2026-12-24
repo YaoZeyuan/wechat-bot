@@ -80,13 +80,22 @@ type Round = AgentSnapshot & { group: string; speaker: string; question: string;
 const labels = { running: '运行中', completed: '已完成', failed: '失败', cancelled: '已取消' }
 const phases: Record<string, string> = {
   input: '模拟输入', context_query: '预读历史', context: '自动带入', mcp: '主动查询',
-  tool_call: '工具调用', tool: '工具返回', model: '模型选择',
+  tool_call: '工具调用', tool: '工具返回', model: '模型选择', dialogue_budget: '自由对话预算',
   model_request: '模型请求', model_response: '模型输出', skills: '可用 Skill', skill: '选中 Skill', error: '错误',
+}
+const toolResults: Record<string, string> = {
+  find_group_members: '群成员检索结果',
+  search_group_messages: '群消息检索结果',
+  summarize_group_messages: '群消息统计结果',
+  read_query_result: '分段读取结果',
 }
 function phaseLabel(event: AgentEvent) {
   if (event.comparison) return 'MCP 原始结果'
   if (event.phase === 'context') return '自动带入模型'
-  if (event.phase === 'tool' && event.tool?.startsWith('query_group_')) return '工具返回给模型'
+  if (event.phase === 'tool' && event.tool) {
+    if (event.tool.startsWith('query_group_')) return '工具返回给模型'
+    if (Object.hasOwn(toolResults, event.tool)) return toolResults[event.tool]
+  }
   return phases[event.phase] || event.phase
 }
 

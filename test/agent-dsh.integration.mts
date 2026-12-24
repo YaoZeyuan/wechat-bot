@@ -197,3 +197,72 @@ test('quoted image uses a DSH attachment, redacts it from traces and handles a t
   assert.match(JSON.stringify(adapter.requests[1].messages), /不支持识图/)
   assert.equal(saved, 1)
 })
+
+test('the DSH dialogue uses scoped statistics and system notifications from old history', async t => {
+  const ctx = await createContext()
+  t.after(() => ctx.fiber.dispose())
+  const now = Date.now()
+  const input = {
+    accountRef: '1234567890abcdef12345678', groupId: 'fixture@chatroom', memberId: 'asker',
+    memberName: '提问者', text: '过去一共几条系统通知？谁邀请小林进的群？',
+  }
+  const events: Parameters<Emit>[0][] = []
+  const calls: string[] = []
+  const oldNotice = {
+    messageId: 'message_3:874', timestampMs: now - 800 * 86_400_000,
+    sender: { username: null, display_name: null }, kind: 'other', type_code: 10000,
+    is_system_notice: true, text: '「阿梅」邀请「小林」加入了群聊。', text_truncated: false,
+  }
+  const tools = ['query_group_history', 'query_group_member_history', 'query_group_message', 'query_group_context',
+    'find_group_members', 'search_group_messages', 'summarize_group_messages'].map(name => ({
+    name, description: name, inputSchema: {
+      properties: { account_ref: {}, group_id: {}, end_ms: {}, message_id: {}, kinds: { type: 'array', items: { type: 'string' } } },
+      required: ['account_ref', 'group_id'],
+    },
+  }))
+  t.mock.method(globalThis, 'fetch', async (_url: URL, options: RequestInit) => {
+    const { id, method, params } = JSON.parse(String(options.body))
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 })
+    let result: unknown
+    if (method === 'initialize') result = { protocolVersion: '2025-11-25', capabilities: { tools: {} } }
+    if (method === 'tools/list') result = { tools }
+    if (method === 'tools/call') {
+      const { name, arguments: args } = params
+      assert.equal(args.account_ref, input.accountRef)
+      assert.equal(args.group_id, input.groupId)
+      assert.equal(args.end_ms, now)
+      assert.equal(args.period, undefined)
+      calls.push(name)
+      const coverage = { complete: true, start_ms: null, end_ms: now }
+      const page = name === 'summarize_group_messages' ? { total_matches: 1, has_more: false, coverage }
+        : name === 'search_group_messages' ? { items: [oldNotice], has_more: false, next_cursor: null, coverage }
+        : { items: [], has_more: false, next_cursor: null }
+      result = { structuredContent: { account_ref: input.accountRef, ...page } }
+    }
+    return Response.json({ jsonrpc: '2.0', id, result })
+  })
+  const adapter = new MockAdapter([
+    toolCallResponse('1', 'read_skill', { name: '自由对话' }),
+    toolCallResponse('2', 'summarize_group_messages', { kinds: ['system'], period: 'all_available' }),
+    toolCallResponse('3', 'search_group_messages', { kinds: ['system'], period: 'all_available' }),
+    textResponse('本机找到 1 条系统通知。通知写的是阿梅邀请小林加入群聊。'),
+  ])
+  ctx.llm.registerAdapter(['mock'], adapter)
+  const signal = AbortSignal.timeout(15_000)
+  const emit: Emit = event => events.push(event)
+  const prepared = await prepareHistory('http://127.0.0.1:53999', input, now, signal, emit)
+  const answer = await runOnce({
+    agents: ctx.agents, on: ctx.on.bind(ctx),
+    agentDefaultModel: { currentSelection: () => ({ provider: 'mock', model: 'mock' }) },
+  }, {
+    ...input, ...prepared, now, runId: 'free-dialogue-notice',
+    skillDir: fileURLToPath(new URL('../dist/agent/skills/', import.meta.url)),
+  }, signal, emit)
+  assert.match(answer, /阿梅邀请小林/)
+  assert.deepEqual(calls, ['query_group_history', 'summarize_group_messages', 'search_group_messages'])
+  const model = JSON.stringify(adapter.requests.at(-1)?.messages)
+  assert.match(model, /total_matches/)
+  assert.match(model, /阿梅/)
+  assert.doesNotMatch(model, /message_3:874/)
+  assert.ok(events.some(event => event.phase === 'dialogue_budget'))
+})

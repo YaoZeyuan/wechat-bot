@@ -11,6 +11,7 @@ import { defaultAiRoutes, defaultSenderConfig, defaultSummaryPrompt,
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { boundedText, ReaderError } from '../shared/input.js'
+import { agentDialoguePlugin } from './automation-agent-dialogue.js'
 
 type Json = Record<string, unknown>
 
@@ -63,6 +64,9 @@ const catalog: Record<string, PluginMetadata> = {
   group_order: groupOrderMetadata,
   member_review: { group: 'AI', order: 0, ...memberReviewMetadata },
   ai_chat: { group: 'AI', order: 0, ...aiChatMetadata },
+  [agentDialoguePlugin]: { name: '自由对话',
+    description: '群友直接 @ 机器人时，由 DSH Agent 按需查询本群记录并回复',
+    default_enabled: false, version: '1.0.0', capability: 'DSH Agent、手机发送', group: 'AI' },
   chat_summary: { group: 'AI', order: 0, ...chatSummaryMetadata },
   self_intro: { group: '群聊工具', order: 0, ...selfIntroMetadata },
   activity_stats: { name: '活跃统计', description: '支持活跃日榜、活跃总榜和潜水总榜',

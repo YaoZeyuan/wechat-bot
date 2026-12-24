@@ -271,7 +271,7 @@ test('an existing skill directory gets verification once and retains custom inst
   await writeFile(join(dir, 'review', 'SKILL.md'), original)
   const runs = new AgentRuns({}, dir)
   const result = await runs.refresh()
-  assert.deepEqual(result.skills.map(s => s.name).sort(), ['个人回顾', '查证'].sort())
+  assert.deepEqual(result.skills.map(s => s.name).sort(), ['个人回顾', '查证', '自由对话'].sort())
   const file = join(dir, 'verification', 'SKILL.md')
   const edited = (await readFile(file, 'utf8')) + '\n一条本地规则'
   await writeFile(file, edited)
@@ -314,20 +314,21 @@ test('owner starts an independent simulation, receives incremental snapshots, an
   assert.equal(snapshot.status, 'failed')
   assert.match(snapshot.error, /模型/)
   assert.equal(snapshot.queried, false)
-  assert.ok(snapshot.events.some(e => e.phase === 'skills' && e.details.length === 2))
+  assert.ok(snapshot.events.some(e => e.phase === 'skills' && e.details.length === 3))
   const after = snapshot.events.at(-1).seq
   assert.deepEqual((await (await fetch(base + '/' + runId + '?after=' + after)).json()).events, [])
   const refresh = () => fetch(base.replace(/runs$/, 'skills/refresh'), {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Wechat-Workbench': '1' }, body: '{}',
   })
   const catalog = (await (await refresh()).json()).skills
-  assert.equal(catalog.length, 2)
+  assert.equal(catalog.length, 3)
   assert.ok(catalog.some(skill => skill.name === '查证'))
   const next = await (await start(input)).json()
   assert.equal((await start({}, '/' + next.runId + '/cancel')).status, 200)
   assert.equal((await wait(next.runId)).status, 'cancelled')
   await rm(join(directory, 'skills', 'member-review', 'SKILL.md'))
   await rm(join(directory, 'skills', 'verification', 'SKILL.md'))
+  await rm(join(directory, 'skills', 'free-dialogue', 'SKILL.md'))
   assert.deepEqual((await (await refresh()).json()).skills, [])
   const fallback = await wait((await (await start(input)).json()).runId)
   assert.equal(fallback.status, 'completed')

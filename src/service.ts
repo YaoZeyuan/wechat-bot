@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { NativeSaveBridge } from './native-save.js'
 import { readServerLogs } from './server-logs.js'
+import { AgentIpcBridge } from './agent-ipc.js'
 
 type Status = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
 type PluginLog = { timestamp: string; level: 'info' | 'error'; message: string }
@@ -25,11 +26,13 @@ interface WorkbenchOptions {
   execPath?: string
   startupMs?: number
   shutdownMs?: number
+  agentReply?: (base: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
 }
 
 interface OwnedChild {
   process: ChildProcess
   nativeSave: NativeSaveBridge
+  agent: AgentIpcBridge
   closed: Promise<void>
   exited: boolean
 }
@@ -239,6 +242,11 @@ export class WorkbenchService {
   #launch(entry: string, requestedPort: number, lease: DatabaseSync): OwnedChild {
     const { webDist, dataDir, pluginsDir, execPath } = this.#options
     const nativeSave = new NativeSaveBridge()
+    const agent = new AgentIpcBridge(async (input, signal) => {
+      const base = this.#snapshot.status === 'running' && this.#child === child ? this.#snapshot.url : undefined
+      if (!base || !this.#options.agentReply) throw new Error('DSH 工作台 Agent 尚未就绪')
+      return this.#options.agentReply(base, input, signal)
+    })
     const process = fork(entry, [], {
       cwd: dataDir,
       execPath: execPath ?? globalThis.process.execPath,
@@ -259,9 +267,11 @@ export class WorkbenchService {
     const child: OwnedChild = {
       process,
       nativeSave,
+      agent,
       exited: false,
       closed: new Promise(resolveClosed => {
         process.once('close', () => {
+          agent.clear()
           lease.close()
           child.exited = true
           if (this.#child === child) {
@@ -277,9 +287,19 @@ export class WorkbenchService {
     process.on('error', (error: NodeJS.ErrnoException) => {
       this.#record('服务子进程异常 · ' + (error.code ?? error.name), 'error')
     })
-    process.on('message', message => nativeSave.receive(message, result => {
-      if (process.connected) process.send(result, () => undefined)
-    }))
+    const send = (result: object) => {
+      if (!process.connected) return
+      try {
+        process.send(result, () => undefined)
+      } catch {
+        // The fork can disconnect between checking and sending.
+      }
+    }
+    process.on('disconnect', () => agent.clear())
+    process.on('message', message => {
+      nativeSave.receive(message, send)
+      agent.receive(message, send)
+    })
     this.#child = child
     return child
   }
@@ -349,6 +369,7 @@ export class WorkbenchService {
   }
 
   async #terminate(child: OwnedChild) {
+    child.agent.clear()
     if (child.exited) return true
     if (child.process.connected) {
       try {

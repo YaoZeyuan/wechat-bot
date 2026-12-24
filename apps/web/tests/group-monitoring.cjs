@@ -21,7 +21,7 @@ function setupFactory(file, exports) {
 }
 const monitorSetup = setupFactory('GroupMonitoring.vue', ['refresh', 'changeMonitoring', 'interval', 'intervalDirty',
   'confirmedInterval', 'status', 'state', 'busy', 'allowLeave', 'beforeUnload'])
-const groupSetup = setupFactory('ReaderRules.vue', ['toggleGroup', 'notice', 'monitored', 'monitoring'])
+const groupSetup = setupFactory('ReaderRules.vue', ['toggleGroup', 'notice', 'monitored', 'monitoring', 'plugins', 'togglePlugin'])
 const stopped = { enabled: false, running: false, error: null, last_success_at: null, interval_seconds: 5 }
 function deferred() {
   let resolve
@@ -46,7 +46,11 @@ function harness(factory, options = {}) {
       return { ...backend }
     },
     monitoredGroups: async () => [{ group_id: 'fixture-group', name: 'Fixture group', enabled: false }],
-    groupPlugins: async () => [],
+    groupPlugins: async () => options.plugins ?? [],
+    saveGroupPlugin: async (group, id, enabled) => {
+      calls.push({ group, id, enabled })
+      return { ...options.plugins.find(plugin => plugin.id === id), enabled }
+    },
     saveMonitoredGroup: async group => ({ ...group }),
   }
   const scope = vue.effectScope()
@@ -172,4 +176,16 @@ test('enabling a group reports enabled, stopped and unknown global monitoring wi
     await app.vm.toggleGroup()
     assert.match(app.vm.notice.value, /本群已暂停/)
   }
+})
+
+test('a configured dialogue plugin can be enabled for just the selected group', async t => {
+  const plugin = { id: 'agent_dialogue', name: '自由对话', enabled: false, global_enabled: true }
+  const app = harness(groupSetup, { plugins: [plugin] })
+  t.after(() => app.close())
+  await settle()
+  assert.deepEqual(app.vm.plugins.value, [plugin])
+  await app.vm.togglePlugin(plugin, true)
+  assert.deepEqual(app.calls, [{ group: 'fixture-group', id: plugin.id, enabled: true }])
+  assert.equal(app.vm.plugins.value[0].enabled, true)
+  assert.equal(app.vm.monitored.value[0].enabled, false)
 })

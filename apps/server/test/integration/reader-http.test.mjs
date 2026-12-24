@@ -9,7 +9,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { Script } from 'node:vm'
 import { Worker } from 'node:worker_threads'
-import { inflateRawSync } from 'node:zlib'
+import { inflateRawSync, zstdCompressSync } from 'node:zlib'
 import Database from 'better-sqlite3-multiple-ciphers'
 import { startServer } from '../../dist/main.js'
 import { ReaderState } from '../../dist/reader/reader-state.js'
@@ -23,6 +23,8 @@ const secondGroup = 'other-contacts@chatroom'
 const secondTable = `Msg_${createHash('md5').update(secondGroup).digest('hex')}`
 const contextGroup = 'context@chatroom'
 const contextTable = `Msg_${createHash('md5').update(contextGroup).digest('hex')}`
+const insightGroup = 'insights@chatroom'
+const insightTable = `Msg_${createHash('md5').update(insightGroup).digest('hex')}`
 const serviceTable = `Msg_${createHash('md5').update('city-service').digest('hex')}`
 const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
 const pictureHash = createHash('md5').update(picture).digest('hex')
@@ -107,6 +109,14 @@ async function buildFixture(parent) {
       row.run(2, 3, 1710000002, 'fixture-member:\n第二条', 2)
       db.exec(`CREATE TABLE ${contextTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER, local_type INTEGER, message_content TEXT);
         INSERT INTO ${contextTable} VALUES (1, 100, 1, '甲'), (2, 100, 1, '${longText}'), (3, 100, 1, '丁'), (4, 101, 1, '提问之后');`)
+      db.exec(`CREATE TABLE ${insightTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
+        local_type INTEGER, message_content TEXT, real_sender_id INTEGER, source TEXT);
+        INSERT INTO ${insightTable} VALUES (1, 101, 1, '普通发言「小林加入群聊」', 1, ''),
+        (3, 103, 10000, '测试员甲邀请小林加入群聊。', 3, ''),
+        (4, 104, 21474836529, '<msg><appmsg><type>5</type><title>报名网页</title><url>https://example.invalid/events</url></appmsg></msg>', 2, '');`)
+      db.prepare(`INSERT INTO ${insightTable} VALUES (2, 102, 1, ?, 2, ?)`).run(
+        zstdCompressSync(Buffer.from('字'.repeat(260) + '报名')), '<msgsource><atuserlist>fixture-owner</atuserlist></msgsource>',
+      )
     }],
     ['message/message_1.db', db => {
       db.exec(`CREATE TABLE Name2Id (user_name TEXT);
@@ -120,6 +130,9 @@ async function buildFixture(parent) {
       for (const size of [99, 100, 101]) insert.run(size - 98, size, '字'.repeat(size))
       db.exec(`CREATE TABLE ${contextTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER, local_type INTEGER, message_content TEXT);
         INSERT INTO ${contextTable} VALUES (1, 100, 1, '乙'), (2, 100, 1, '丙'), (3, 100, 1, '戊');`)
+      db.exec(`CREATE TABLE ${insightTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
+        local_type INTEGER, message_content TEXT, real_sender_id INTEGER);
+        INSERT INTO ${insightTable} VALUES (1, 103, 49, '<msg><appmsg><type>62</type><title>小林拍了拍小夏</title></appmsg></msg>', 2);`)
     }],
     ['sns/sns.db', db => {
       db.exec('CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content BLOB); CREATE TABLE SnsIgnoredDataItem (tid INTEGER)')
@@ -331,6 +344,7 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   const list = await (await rpc(base, 'tools/list')).json()
   assert.deepEqual(list.result.tools.map(tool => tool.name), [
     'query_group_history', 'query_group_member_history', 'query_group_message', 'query_group_context',
+    'find_group_members', 'search_group_messages', 'summarize_group_messages',
   ])
   for (const tool of list.result.tools.slice(0, 2)) {
     assert.equal(tool.inputSchema.properties.preview_chars.default, 100)
@@ -354,6 +368,54 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   })).json()).result.structuredContent
   assert.deepEqual(member.items.map(row => row.text), ['第二条', longText.slice(0, -1)])
   assert.deepEqual(member.items.map(row => row.text_truncated), [false, true])
+  await t.test('finds group members and searches decoded text and system notices with scoped cursors', async () => {
+    const call = async (name, args) => (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result
+    const scope = { account_ref: selected.account_ref, group_id: insightGroup }
+    const found = (await call('find_group_members', { ...scope, group_id: group, query: '成员' })).structuredContent
+    assert.deepEqual(found.items, [{ id: 'fixture-member', name: '成员', group_nickname: '' }])
+    assert.equal(found.complete, true)
+    const missingRoster = (await call('find_group_members', { ...scope, query: '小林' })).structuredContent
+    assert.deepEqual([missingRoster.items, missingRoster.complete], [[], false])
+    const filters = { ...scope, kinds: ['system'], keywords: ['小林'], order: 'oldest', limit: 1 }
+    const first = (await call('search_group_messages', filters)).structuredContent
+    assert.deepEqual(first.items.map(row => row.messageId), ['message_1:1'])
+    assert.match(first.items[0].text, /拍了拍/)
+    assert.equal(first.coverage.complete, false)
+    assert.equal(first.coverage.stop_reason, 'page_limit')
+    const next = (await call('search_group_messages', { ...filters, cursor: first.next_cursor })).structuredContent
+    assert.deepEqual(next.items.map(row => row.messageId), ['message_0:3'])
+    assert.equal(next.items[0].is_system_notice, true)
+    const end = (await call('search_group_messages', { ...filters, cursor: next.next_cursor })).structuredContent
+    assert.deepEqual(end.items, [])
+    assert.equal(end.next_cursor, null)
+    assert.equal(end.coverage.complete, true)
+    const wrong = await call('search_group_messages', { ...filters, cursor: first.next_cursor, kinds: ['text'] })
+    assert.match(wrong.content[0].text, /^409 /)
+    const text = (await call('search_group_messages', { ...scope, sender: 'fixture-member',
+      mentioned: owner, keywords: ['报名'], kinds: ['text'] })).structuredContent
+    assert.equal(text.items[0].messageId, 'message_0:2')
+    assert.ok(text.items[0].text.endsWith('报名'))
+    assert.equal(text.items[0].text_truncated, true)
+  })
+  await t.test('counts all matches independently of the number of returned groups', async () => {
+    const query = async extra => (await (await rpc(base, 'tools/call', {
+      name: 'summarize_group_messages', arguments: { account_ref: selected.account_ref, group_id: insightGroup, ...extra },
+    })).json()).result.structuredContent
+    const total = await query({})
+    assert.equal(total.total_matches, 5)
+    assert.equal(total.coverage.complete, true)
+    assert.equal(total.groups, undefined)
+    const grouped = await query({ group_by: 'kind', limit: 1 })
+    assert.equal(grouped.total_matches, 5)
+    assert.equal(grouped.coverage.complete, true)
+    assert.equal(grouped.has_more, true)
+    assert.deepEqual(grouped.groups, [{ key: 'system', label: 'system', count: 2 }])
+    const views = await query({ group_by: 'sender', kinds: ['link'], keywords: ['报名'], estimate_chars: true })
+    assert.deepEqual(views.groups, [{ key: 'fixture-member', label: '成员', count: 1 }])
+    assert.equal(views.total_matches, 1)
+    assert.equal(views.estimate_sample_count, 1)
+    assert.ok(views.estimated_body_chars > 0)
+  })
   await t.test('MCP previews count Unicode code points and keep cursors independent of preview length', async () => {
     const call = async (name, args) => (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result
     const history = async options => (await call('query_group_history', { ...query, ...options })).structuredContent

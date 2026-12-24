@@ -20,6 +20,8 @@ export type ForwardedMedia = {
 
 // Lookup hints belong to the local reader, never the serialized HTTP/MCP response.
 export const forwardedMedia = new WeakMap<Forwarded, ForwardedMedia>()
+// The live poller can resolve this hint within its current group. It is omitted from HTTP and MCP JSON.
+export const quotedMessageServerId = Symbol('quotedMessageServerId')
 type QuoteLookup = (serverId: string) => string | undefined
 
 type StructuredMessage = {
@@ -27,6 +29,7 @@ type StructuredMessage = {
   articles?: Array<{ title: string; description: string; url: string; cover: string; pictures?: string[]; picture_count?: number }>
   link?: { title: string; url: string; description: string; source: string; cover: string; has_local_thumbnail?: boolean }
   quotes?: Quote[]; forwarded?: Forwarded[]
+  [quotedMessageServerId]?: string
   video_card?: { duration?: string; cover_url?: string }
   profile_card?: { name: string; subtitle?: string; avatar_url?: string; verified?: boolean }
   mini_program?: { name: string; title: string }
@@ -512,7 +515,11 @@ function appProjection(root: Element | undefined, base: StructuredMessage, looku
     const cover = resourceUrl(field(app, 'thumburl'), COVER_HOSTS)
     return { text: title, video_card: { ...(duration ? { duration } : {}), ...(cover ? { cover_url: cover } : {}) } }
   }
-  if (type === 57) return { message_label: null, quotes: quoteLines(app, 'refermsg', lookup) }
+  if (type === 57) {
+    const serverId = field(child(app, 'refermsg'), 'svrid')
+    return { message_label: null, quotes: quoteLines(app, 'refermsg', lookup),
+      ...(/^[1-9][0-9]{0,19}$/.test(serverId) ? { [quotedMessageServerId]: serverId } : {}) }
+  }
   if (type === 87) return { text: summary(field(app, 'textannouncement')) }
   if (type === 1) return { message_label: '' }
   if (type === 6 && title) return { message_label: null }
