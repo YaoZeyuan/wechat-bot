@@ -23,6 +23,7 @@ type AgentActions = {
   start: [AgentInput, Run]
   poll: [Run & { after: number }, AgentSnapshot]
   cancel: [Run, Run]
+  export: [Run & { file: Blob }, Run & { status: 'saved' | 'requested' | 'cancelled' }]
 }
 
 // Only the service status probe goes to '*'. Pin the verified parent origin
@@ -39,7 +40,7 @@ export function requestAgent<A extends keyof AgentActions>(
     const timeout = window.setTimeout(() => {
       cleanup()
       reject(new Error('DSH 工作台响应超时，请检查插件连接。'))
-    }, 10000)
+    }, action === 'export' ? 180000 : 10000)
     function cleanup() {
       window.clearTimeout(timeout)
       stopWatching?.()
@@ -54,6 +55,7 @@ export function requestAgent<A extends keyof AgentActions>(
       const result = message.result
       if (!result || typeof result.runId !== 'string' || !/^[a-f0-9]{32}$/.test(result.runId)
           || ('runId' in payload && result.runId !== payload.runId)
+          || (action === 'export' && !['saved', 'requested', 'cancelled'].includes(result.status))
           || (action === 'poll' && (!Array.isArray(result.events)
             || !['running', 'completed', 'cancelled', 'failed'].includes(result.status)))) {
         return reject(new Error('DSH 返回的调试数据无效。'))

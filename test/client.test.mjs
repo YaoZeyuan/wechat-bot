@@ -52,6 +52,7 @@ function session(fetch, fileActions = {}) {
       removeEventListener(_type, callback) { messages.delete(callback) },
     },
     URL,
+    Blob,
     AbortController,
     AbortSignal,
     fetch,
@@ -220,11 +221,20 @@ test('Agent bridge accepts only the workbench frame, binds the tab session and c
   const calls = []
   const responses = []
   const guest = { postMessage: (data, origin) => responses.push([JSON.parse(JSON.stringify(data)), origin]) }
+  const saves = []
   const renderer = session(async (path, options) => {
     if (path.endsWith('/status')) return Response.json(running)
+    if (path.endsWith('/native-save/claim')) return Response.json({ request: null })
+    if (path.endsWith('/native-save/session')) return Response.json({})
     calls.push([path, options.method ?? 'GET', options.body && JSON.parse(options.body)])
     if (path.endsWith('?after=2')) return Response.json({ runId, status: 'running', events: [{ seq: 3 }] })
     return Response.json({ runId })
+  }, {
+    canSaveAs: true,
+    async save(source, mode) {
+      saves.push({ mode, name: source.name, text: await (await source.read()).text() })
+      return { status: 'saved' }
+    },
   })
   t.after(renderer.dispose)
   const render = sessionId => renderer.view({ sessionId })
@@ -246,6 +256,7 @@ test('Agent bridge accepts only the workbench frame, binds the tab session and c
   send('poll', { runId: '../stop', after: 1 })
   send('poll', { runId, after: -1 })
   send('cancel', { runId: 'invalid' })
+  send('export', { runId, file: 'invalid' })
   send('stop', {})
   assert.equal(calls.length, 0)
   send('start', input)
@@ -261,6 +272,14 @@ test('Agent bridge accepts only the workbench frame, binds the tab session and c
     type: 'wechat-workbench:agent-result', requestId: action + '-request',
     result: action === 'poll' ? { runId, status: 'running', events: [{ seq: 3 }] } : { runId },
   }, running.url]))
+  const lines = '{"phase":"tool"}\n'
+  const file = new Blob([lines], { type: 'application/x-ndjson' })
+  send('export', { runId, file }, { source: {} })
+  send('export', { runId, file: new Blob([lines], { type: 'text/html' }) })
+  send('export', { runId, file, name: 'ignored.html' })
+  await turn()
+  assert.deepEqual(saves, [{ mode: 'saveAs', name: 'agent-' + runId + '.jsonl', text: lines }])
+  assert.deepEqual(responses.at(-1)[0].result, { runId, status: 'saved' })
 })
 
 test('the stopped and failed panels can open and refresh logs without launching a second service', async t => {

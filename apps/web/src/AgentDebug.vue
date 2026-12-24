@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { Select as ASelect } from '@arco-design/web-vue'
 import { api, type Conversation } from './api'
 import { readerContextError, readerContextLoaded, selectedReaderAccount } from './readerContext'
@@ -88,6 +88,61 @@ const busy = computed(() => !!running.value || starting.value)
 const canStart = computed(() => !busy.value && !!group.value && !!member.value && !!text.value.trim())
 let timer: number | undefined
 let ordinal = 0
+
+const logBox = ref<HTMLTextAreaElement>()
+const logText = ref('')
+const logNotice = ref('')
+const savingLog = ref(false)
+watch(shown, () => {
+  logText.value = ''
+  logNotice.value = ''
+}, { flush: 'sync' })
+
+function jsonl(round: AgentSnapshot) {
+  const { runId, events, status, queried, reply, error } = round
+  const lines = events.map(event => JSON.stringify({ runId, ...event }))
+  lines.push(JSON.stringify({ runId, phase: 'snapshot', status, queried, reply, error }))
+  return lines.join('\n') + '\n'
+}
+
+function toggleLog(round: Round) {
+  logText.value = logText.value ? '' : jsonl(round)
+  logNotice.value = ''
+}
+
+async function copyLog(round: Round) {
+  const content = jsonl(round)
+  if (logText.value) logText.value = content
+  try {
+    await window.navigator.clipboard.writeText(content)
+    if (shown.value === round) logNotice.value = `已复制第 ${round.ordinal} 轮日志`
+  } catch {
+    if (shown.value !== round) return
+    logText.value = content
+    logNotice.value = '剪贴板不可用，按 Ctrl+C 复制下方已选中的日志。'
+    await nextTick()
+    logBox.value?.select()
+  }
+}
+
+async function exportLog(round: Round) {
+  if (savingLog.value) return
+  savingLog.value = true
+  logNotice.value = ''
+  try {
+    const content = jsonl(round)
+    if (logText.value) logText.value = content
+    const file = new Blob([content], { type: 'application/x-ndjson' })
+    const { status } = await requestAgent('export', { runId: round.runId, file })
+    if (shown.value === round) {
+      logNotice.value = { saved: '日志已保存', requested: '已请求下载日志', cancelled: '已取消保存' }[status]
+    }
+  } catch (error) {
+    if (shown.value === round) logNotice.value = '导出失败，' + message(error)
+  } finally {
+    savingLog.value = false
+  }
+}
 
 async function poll(round: Round) {
   pollError.value = ''
@@ -228,8 +283,19 @@ onUnmounted(() => {
             <p v-if="shown.reply" class="answer">{{ shown.reply }}</p>
             <p v-if="shown.error" class="error">{{ shown.error }}</p>
           </div>
-          <h3>运行轨迹</h3>
-          <ol>
+          <div class="trace-bar">
+            <h3>运行轨迹</h3>
+            <button type="button" :aria-pressed="!!logText" @click="toggleLog(shown)">
+              {{ logText ? '查看轨迹' : '查看 JSONL' }}
+            </button>
+            <button type="button" @click="copyLog(shown)">复制 JSONL</button>
+            <button type="button" :disabled="savingLog" @click="exportLog(shown)">{{ savingLog ? '保存中…' : '导出 JSONL' }}</button>
+          </div>
+          <p v-if="logNotice" role="status" class="sub">{{ logNotice }}</p>
+          <p v-if="logText && shown.status === 'running'" class="sub">当前显示打开时的快照。复制或导出会同步最新进度。</p>
+          <textarea v-if="logText" ref="logBox" class="jsonl" aria-label="当前轮 JSONL 日志" readonly wrap="off"
+            spellcheck="false" :value="logText" />
+          <ol v-else>
             <li v-for="event in shown.events" :key="event.seq">
               <details>
                 <summary>
@@ -259,7 +325,12 @@ label:not(:first-of-type) { margin-top: 8px; }
 .actions, .result-header, .rounds, .outcome { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .actions { margin-top: 10px; }
 h2 { margin: 0; }
-h3 { margin: 20px 0 8px; font-size: 14px; }
+.trace-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 20px 0 8px; }
+.trace-bar h3 { margin: 0 auto 0 0; font-size: 14px; }
+.trace-bar button { color: var(--console-accent); background: transparent; font-size: 13px; padding: 4px; }
+.trace-bar button:disabled { cursor: wait; opacity: .6; }
+.jsonl { box-sizing: border-box; width: 100%; height: 340px; padding: 12px; resize: vertical;
+  font: 12px/1.6 Consolas, monospace; background: var(--console-canvas); border: 1px solid var(--console-border); }
 .result-header { margin-bottom: 16px; justify-content: space-between; }
 .rounds button, .more, .error button { background: transparent; color: var(--console-accent); padding: 4px 8px; font-size: 13px; }
 .rounds button[aria-pressed=true], .composer span { background: var(--console-tint); color: var(--console-accent); }

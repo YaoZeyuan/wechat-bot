@@ -62,6 +62,7 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
     calls.push({ action, payload })
     if (action === 'start') return { runId }
     if (action === 'cancel') return { runId }
+    if (action === 'export') return { runId, status: 'saved' }
     if (payload.after === 0) return { runId, status: 'running', events: [{ seq: 1, phase: 'context' }] }
     return new Promise(resolve => { finish = resolve })
   }
@@ -77,7 +78,7 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
   }
   const window = { setTimeout: fn => timers.push(fn), clearTimeout() {} }
   const vm = scope.run(() => load(parse(read('AgentDebug.vue')).descriptor.scriptSetup.content,
-    imports, window, '{selectGroup,memberId,start,shown,rounds,canStart,cancel}'))
+    imports, window, '{selectGroup,memberId,start,shown,rounds,canStart,cancel,selected,copyLog,exportLog,logText,logBox,logNotice}'))
   const tick = () => new Promise(resolve => setImmediate(resolve))
   await tick()
   vm.selectGroup('test-room@chatroom')
@@ -96,6 +97,27 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
     assert.equal(vm.shown.value.events.length, 2)
   }
   assert.deepEqual(vm.rounds.value.map(r => r.reply), ['第2次', '第1次'])
+  vm.selected.value = 1
+  const round = vm.shown.value
+  round.events[1].details = { text: '引号 " 和换行\n下半句', list: ['群友', '🙂'] }
+  let copied, selected
+  window.navigator = { clipboard: { writeText: async text => { copied = text } } }
+  await vm.copyLog(round)
+  assert.ok(copied.endsWith('\n'))
+  const lines = copied.trimEnd().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(lines.slice(0, 2), round.events.map(event => ({ runId, ...event })))
+  assert.deepEqual(lines[2], { runId, phase: 'snapshot', status: 'completed', queried: true, reply: '第1次' })
+  await vm.exportLog(round)
+  assert.equal(calls.at(-1).action, 'export')
+  assert.equal(await calls.at(-1).payload.file.text(), copied)
+  window.navigator = {}
+  vm.logBox.value = { select: () => { selected = true } }
+  await vm.copyLog(round)
+  assert.equal(selected, true)
+  assert.equal(vm.logText.value, copied)
+  vm.selected.value = 0
+  assert.equal(vm.logText.value, '')
+  assert.equal(vm.logNotice.value, '')
   await vm.start()
   timers.shift()()
   await vm.cancel()

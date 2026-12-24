@@ -495,7 +495,15 @@ wechatWorkbenchLoader.load({
                   const { runId, after } = payload
                   if (typeof runId !== 'string' || !/^[0-9a-f]{32}$/.test(runId)) return
                   const path = '/agent/runs/' + runId
-                  if (action === 'cancel') request = wechatWorkbenchRequest(path + '/cancel', signal, {})
+                  if (action === 'export') {
+                    const { file } = payload
+                    if (!(file instanceof Blob) || file.type !== 'application/x-ndjson') return
+                    request = context.fileActions.save({
+                      url: wechatWorkbenchPath + path,
+                      name: 'agent-' + runId + '.jsonl',
+                      read: async () => file,
+                    }, context.fileActions.canSaveAs ? 'saveAs' : 'download').then(({ status }) => ({ runId, status }))
+                  } else if (action === 'cancel') request = wechatWorkbenchRequest(path + '/cancel', signal, {})
                   else if (action === 'poll' && typeof after === 'number' && Number.isSafeInteger(after) && after >= 0) {
                     request = wechatWorkbenchRequest(path + '?after=' + after, signal)
                   } else return
@@ -518,6 +526,7 @@ wechatWorkbenchLoader.load({
             return h('div', { className: 'wxwb-frame' },
               h('style', null, wechatWorkbenchCss),
               h('iframe', { ref: iframe, className: 'wxwb-frame', src: frame.src, title: wechatWorkbenchTitle,
+                allow: 'clipboard-write',
                 sandbox: 'allow-scripts allow-forms allow-same-origin allow-popups allow-popups-to-escape-sandbox',
                 onLoad: sendFrameState,
               }))
