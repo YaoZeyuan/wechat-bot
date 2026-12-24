@@ -1,53 +1,35 @@
 import { Controller, Get, Inject, Optional, Post, Req, Res } from '@nestjs/common'
 import type { Request, Response } from 'express'
 import { MAX_CURSOR, MAX_TIMESTAMP, MCP_PAGE_SIZE, queryHistory } from '../reader/history-query.js'
+import { DEFAULT_PREVIEW, messageIdPattern, tools } from './tools.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
 
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
-const timestamp = { anyOf: [{ type: 'integer', minimum: 0, maximum: MAX_TIMESTAMP }, { type: 'null' }], default: null }
-const parameters = {
-  account_ref: { type: 'string', pattern: '^[0-9a-f]{24}$', description: '工作台当前读取账号的引用。' },
-  group_id: { type: 'string', minLength: 10, maxLength: 256, pattern: '@chatroom$', description: '会话的群 ID。' },
-  start_ms: { ...timestamp, description: '起点，Unix 毫秒，包含。' },
-  end_ms: { ...timestamp, description: '终点，Unix 毫秒，不包含。' },
-  limit: { type: 'integer', minimum: 1, maximum: MCP_PAGE_SIZE, default: 50, description: '每页条数，默认 50。' },
-  cursor: { anyOf: [{ type: 'string', minLength: 1, maxLength: MAX_CURSOR }, { type: 'null' }], default: null },
+
+function previewLength(args: Record<string, unknown>) {
+  if (args.full_text !== undefined && typeof args.full_text !== 'boolean') {
+    throw new ReaderError(422, 'full_text 必须是布尔值')
+  }
+  if (args.full_text && args.preview_chars !== undefined) {
+    throw new ReaderError(422, 'full_text 为 true 时不能同时指定 preview_chars')
+  }
+  if (args.full_text) return undefined
+  return args.preview_chars === undefined ? DEFAULT_PREVIEW
+    : boundedInt(args.preview_chars, 'preview_chars', 1, Number.MAX_SAFE_INTEGER)
 }
-const optionalText = { type: ['string', 'null'] }
-const outputSchema = {
-  type: 'object',
-  required: ['account_ref', 'items', 'has_more', 'next_cursor'],
-  properties: {
-    account_ref: { type: 'string' }, has_more: { type: 'boolean' }, next_cursor: optionalText,
-    items: {
-      type: 'array',
-      items: {
-        type: 'object',
-        required: ['messageId', 'timestampMs', 'sender', 'text', 'message_label', 'type_code', 'kind'],
-        properties: {
-          messageId: { type: 'string' }, timestampMs: { type: 'integer' }, text: { type: 'string' },
-          message_label: optionalText, type_code: { type: 'integer' }, kind: { type: 'string' },
-          sender: {
-            type: 'object', required: ['username', 'display_name'],
-            properties: { username: optionalText, display_name: optionalText },
-          },
-        },
-      },
-    },
-  },
+
+function preview<T extends { text: string }>(item: T, limit?: number) {
+  if (limit !== undefined && item.text.length > limit) {
+    let end = 0
+    for (const character of item.text) {
+      if (limit-- === 0) return { ...item, text: item.text.slice(0, end), text_truncated: true }
+      end += character.length
+    }
+  }
+  return { ...item, text_truncated: false }
 }
-const tools = [
-  { name: 'query_group_history', description: '按群和可选时间范围读取历史消息，按最新页优先返回。', member: false },
-  { name: 'query_group_member_history', description: '按内部成员 ID 读取指定群内的历史发言，按最新页优先返回。', member: true },
-].map(({ name, description, member }) => ({
-  name, description, inputSchema: {
-    type: 'object', additionalProperties: false, required: member ? ['account_ref', 'group_id', 'member_id'] : ['account_ref', 'group_id'],
-    properties: member ? { ...parameters, member_id: { type: 'string', minLength: 1, maxLength: 256 } } : parameters,
-  },
-  outputSchema, annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-}))
 
 type RpcID = number | string | null
 function rpc(response: Response, id: RpcID, body: { result: unknown } | { error: { code: number; message: string } }) {
@@ -134,7 +116,7 @@ export class McpController {
           const page = this.logs ? await this.logs.businessOperation({
             operation: `mcp.${tool.name}`, source: 'mcp',
             request: [{ label: '工具名称', text: tool.name }],
-            result: result => [
+            result: result => 'item' in result ? [{ label: '返回条数', text: '1' }] : [
               { label: '返回条数', text: String(result.items.length) },
               { label: '还有下一页', text: result.has_more ? '是' : '否' },
             ],
@@ -166,7 +148,18 @@ export class McpController {
     if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
       throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
     }
-    return queryHistory(this.state.selected(reference), {
+    if (tool.name === 'query_group_message') {
+      const match = typeof args.message_id === 'string' && messageIdPattern.exec(args.message_id)
+      if (!match) throw new ReaderError(422, 'message_id 格式无效，请使用列表返回的 messageId')
+      const localId = BigInt(match[2]!)
+      if (BigInt.asIntN(64, localId) !== localId) throw new ReaderError(422, 'message_id 超出有效范围')
+      const reader = this.state.selected(reference)
+      const [item] = reader.history(group, { message: { shard: match[1]!, localId }, limit: 1, offset: 0 }).items
+      if (!item) throw new ReaderError(404, '当前群未找到这条消息')
+      return { account_ref: reader.accountRef, item: preview(item) }
+    }
+    const length = previewLength(args)
+    const page = queryHistory(this.state.selected(reference), {
       sessionId: group,
       memberId: tool.name === 'query_group_member_history' ? boundedText(args.member_id, '成员 ID', 256) : undefined,
       start: args.start_ms == null ? undefined : boundedInt(args.start_ms, '开始时间', 0, MAX_TIMESTAMP),
@@ -174,5 +167,6 @@ export class McpController {
       limit: boundedInt(args.limit === undefined ? 50 : args.limit, '每页条数', 1, MCP_PAGE_SIZE),
       cursor: args.cursor == null ? undefined : boundedText(args.cursor, '分页游标', MAX_CURSOR),
     })
+    return { ...page, items: page.items.map(item => preview(item, length)) }
   }
 }

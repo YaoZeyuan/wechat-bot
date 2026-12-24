@@ -167,7 +167,7 @@ export class HistoryClient {
       name: memberId ? 'query_group_member_history' : 'query_group_history',
       arguments: {
         account_ref: accountRef, group_id: groupId, member_id: memberId,
-        start_ms: startMs, end_ms: endMs, cursor, limit,
+        start_ms: startMs, end_ms: endMs, cursor, limit, full_text: true,
       },
     }, version, signal)
     if (result.isError) {

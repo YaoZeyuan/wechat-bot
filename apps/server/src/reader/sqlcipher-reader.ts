@@ -514,6 +514,7 @@ export class SqlcipherReader {
 
   history(sessionId: string, options: {
     limit: number; offset: number; before?: CursorPosition
+    message?: { shard: string; localId: bigint }
     memberId?: string; startSeconds?: number; endSeconds?: number
     mediaRows?: Map<string, { localId: bigint; type: number; stamp: bigint; content: unknown; alternate?: unknown; packed: unknown }>
     measure?: (step: string, started: number) => void
@@ -530,8 +531,14 @@ export class SqlcipherReader {
         const columns = selectedColumns(db, table)
         const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, !!tableExists(db, 'Name2Id'))
         if (columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
+        // Other shards may still supply the original text of a quoted message.
+        if (options.message && options.message.shard !== stem) return []
         if (options.memberId !== undefined && !hasSenders) return []
         const { conditions, parameters } = messageDates(options)
+        if (options.message) {
+          conditions.push('m.local_id=?')
+          parameters.push(options.message.localId)
+        }
         if (options.memberId !== undefined) {
           conditions.push('m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)')
           parameters.push(options.memberId)

@@ -34,7 +34,7 @@ interface WechatWorkbenchContext {
     inject(name: 'sidebar.right.pane.tab' | 'sidebar.footer.action', register: () => () => void): void
     register(
       options: { name: 'sidebar.right.pane.tab'; key: string } | { name: 'sidebar.footer.action'; id: string },
-      component: (props: { wide: boolean }) => unknown,
+      component: (props: { wide: boolean; sessionId?: string }) => unknown,
     ): () => void
   }
   sidebarRightTabs: {
@@ -350,7 +350,7 @@ wechatWorkbenchLoader.load({
           return embeddedUrl.href
         }
 
-        function WorkbenchTab() {
+        function WorkbenchTab(props?: { sessionId?: string }) {
           const [state, setState] = useState<WechatWorkbenchSnapshot | undefined>(undefined)
           const [port, setPort] = useState('')
           const [connectionError, setConnectionError] = useState<string | undefined>(undefined)
@@ -480,14 +480,39 @@ wechatWorkbenchLoader.load({
             if (!origin || frame?.origin !== origin) return
             function receive(event: MessageEvent) {
               if (event.origin !== origin || event.source !== iframe.current?.contentWindow) return
-              const type = wechatWorkbenchRecord(event.data)?.type
+              const data = wechatWorkbenchRecord(event.data)
+              const type = data?.type
+              if (type === 'wechat-workbench:agent' && data) {
+                const { requestId, action } = data
+                const payload = wechatWorkbenchRecord(data.payload)
+                if (typeof requestId !== 'string' || requestId.length > 80 || !payload) return
+                const target = iframe.current!.contentWindow!
+                const signal = AbortSignal.timeout(9000)
+                let request: Promise<unknown>
+                if (action === 'start') {
+                  request = wechatWorkbenchRequest('/agent/runs', signal, { ...payload, sessionId: props?.sessionId })
+                } else {
+                  const { runId, after } = payload
+                  if (typeof runId !== 'string' || !/^[0-9a-f]{32}$/.test(runId)) return
+                  const path = '/agent/runs/' + runId
+                  if (action === 'cancel') request = wechatWorkbenchRequest(path + '/cancel', signal, {})
+                  else if (action === 'poll' && typeof after === 'number' && Number.isSafeInteger(after) && after >= 0) {
+                    request = wechatWorkbenchRequest(path + '?after=' + after, signal)
+                  } else return
+                }
+                const reply = { type: 'wechat-workbench:agent-result', requestId }
+                void request.then(
+                  result => target.postMessage({ ...reply, result }, event.origin),
+                  error => target.postMessage({ ...reply, error: wechatWorkbenchError(error) }, event.origin),
+                )
+              }
               if (type === 'wechat-workbench:status') sendFrameState()
               if (type === 'wechat-workbench:stop') void control('stop')
             }
             window.addEventListener('message', receive)
             sendFrameState()
             return () => window.removeEventListener('message', receive)
-          }, [frame, origin, status, state?.requestedPort, details])
+          }, [frame, origin, status, state?.requestedPort, details, props?.sessionId])
 
           if (origin && frame?.origin === origin) {
             return h('div', { className: 'wxwb-frame' },

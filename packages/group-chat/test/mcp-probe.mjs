@@ -4,7 +4,9 @@ import { HistoryClient } from '../dist/mcp.js'
 export async function probe(address) {
   const client = new HistoryClient(address)
   const tools = await client.tools()
-  assert.deepEqual(tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history'])
+  for (const name of ['query_group_history', 'query_group_member_history']) {
+    assert.ok(tools.some(tool => tool.name === name), `缺少历史工具 ${name}`)
+  }
   const groups = await client.groups('')
   const group = groups.find(item => item.id === 'fixture@chatroom')
   assert.ok(group, '请先启动合成群服务')

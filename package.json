@@ -37,7 +37,7 @@
   },
   "scripts": {
     "build": "pnpm --filter @wechat-bot/server... --filter @wechat-bot/web run build && pnpm build:host",
-    "build:host": "tsc -p tsconfig.json && node scripts/build-assets.mjs",
+    "build:host": "tsc -p apps/agent/tsconfig.json && tsc -p tsconfig.json && node scripts/build-assets.mjs",
     "test": "pnpm build && pnpm --filter @wechat-bot/builtin-plugins --filter @wechat-bot/web --filter dsh-wechat-group-chat run test && node --test \"apps/server/test/**/*.test.mjs\" \"test/*.test.mjs\"",
     "docs:dev": "pnpm --dir docs run dev",
     "docs:build": "pnpm --dir docs run build",

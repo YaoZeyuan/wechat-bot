@@ -104,7 +104,7 @@ function session(fetch, fileActions = {}) {
     return panels.get(name)(props)
   }
   return {
-    view: () => render('sidebar.right.pane.tab'),
+    view: props => render('sidebar.right.pane.tab', props),
     sidebar: (wide) => render('sidebar.footer.action', { wide }),
     tick() { for (const callback of timers) callback() },
     sendMessage(event) { for (const callback of messages) callback(event) },
@@ -213,6 +213,54 @@ test('the same tab opens the workbench on startup and restores its settings on s
   await turn()
   assert.equal(requests.at(-1).path, '/wechat-workbench/stop')
   assert.equal(button(renderer.view(), '启动服务').props.disabled, false)
+})
+
+test('Agent bridge accepts only the workbench frame, binds the tab session and correlates run requests', async t => {
+  const runId = 'a'.repeat(32)
+  const calls = []
+  const responses = []
+  const guest = { postMessage: (data, origin) => responses.push([JSON.parse(JSON.stringify(data)), origin]) }
+  const renderer = session(async (path, options) => {
+    if (path.endsWith('/status')) return Response.json(running)
+    calls.push([path, options.method ?? 'GET', options.body && JSON.parse(options.body)])
+    if (path.endsWith('?after=2')) return Response.json({ runId, status: 'running', events: [{ seq: 3 }] })
+    return Response.json({ runId })
+  })
+  t.after(renderer.dispose)
+  const render = sessionId => renderer.view({ sessionId })
+  render('old')
+  await turn()
+  render('old')
+  await turn()
+  const frame = find(render('old'), node => node?.type === 'iframe')
+  frame.props.ref.current = { contentWindow: guest }
+  render('current')
+  responses.length = 0
+  function send(action, payload, overrides) {
+    const data = { type: 'wechat-workbench:agent', requestId: action + '-request', action, payload }
+    renderer.sendMessage({ origin: running.url, source: guest, data, ...overrides })
+  }
+  const input = { groupId: 'room@chatroom', memberId: 'a', text: '你怎么看我？', sessionId: 'untrusted' }
+  send('start', input, { source: {} })
+  send('start', input, { origin: 'http://127.0.0.1:9000' })
+  send('poll', { runId: '../stop', after: 1 })
+  send('poll', { runId, after: -1 })
+  send('cancel', { runId: 'invalid' })
+  send('stop', {})
+  assert.equal(calls.length, 0)
+  send('start', input)
+  send('poll', { runId, after: 2 })
+  send('cancel', { runId })
+  await turn()
+  assert.deepEqual(calls, [
+    ['/wechat-workbench/agent/runs', 'POST', { ...input, sessionId: 'current' }],
+    ['/wechat-workbench/agent/runs/' + runId + '?after=2', 'GET', undefined],
+    ['/wechat-workbench/agent/runs/' + runId + '/cancel', 'POST', {}],
+  ])
+  assert.deepEqual(responses, ['start', 'poll', 'cancel'].map(action => [{
+    type: 'wechat-workbench:agent-result', requestId: action + '-request',
+    result: action === 'poll' ? { runId, status: 'running', events: [{ seq: 3 }] } : { runId },
+  }, running.url]))
 })
 
 test('the stopped and failed panels can open and refresh logs without launching a second service', async t => {

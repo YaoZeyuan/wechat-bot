@@ -1,4 +1,5 @@
 import { defineConfig } from 'vitepress'
+import { mcpReference } from './mcp-reference.mts'
 
 const origin = 'https://wechat-bot.yaozeyuan.online'
 const logo = '/wechat-bot.svg'
@@ -15,6 +16,13 @@ export default defineConfig({
     return [['link', { rel: 'canonical', href: origin + '/' + path }]]
   },
   srcDir: 'pages',
+  markdown: {
+    config(md) {
+      md.core.ruler.before('normalize', 'mcp-reference', state => {
+        state.src = state.src.replace(/<!-- mcp-reference: (\w+) -->/g, (_, name) => mcpReference(name))
+      })
+    },
+  },
   head: [['link', { rel: 'icon', type: 'image/svg+xml', href: logo }]],
   themeConfig: {
     siteTitle: '微信工作台',
@@ -34,6 +42,7 @@ export default defineConfig({
         { text: '项目架构与流程图', link: '/tech/architecture' },
         { text: '读取和导出的实现', link: '/tech/implementation' },
         { text: 'MCP 接口与示例', link: '/tech/mcp' },
+        { text: 'MCP 工具参考', link: '/tech/mcp-tools' },
         { text: '开发与发布', link: '/tech/development' },
       ] },
     ],

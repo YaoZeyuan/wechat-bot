@@ -16,8 +16,11 @@ import { ReaderState } from '../../dist/reader/reader-state.js'
 
 const syntheticKey = '41'.repeat(32)
 const group = 'test-room@chatroom'
+const longText = '第一条' + '中'.repeat(96) + '🙂尾'
 const owner = 'fixture-owner'
 const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
+const secondGroup = 'other-contacts@chatroom'
+const secondTable = `Msg_${createHash('md5').update(secondGroup).digest('hex')}`
 const serviceTable = `Msg_${createHash('md5').update('city-service').digest('hex')}`
 const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
 const pictureHash = createHash('md5').update(picture).digest('hex')
@@ -106,7 +109,11 @@ async function buildFixture(parent) {
         INSERT INTO Name2Id VALUES ('fixture-member'), ('${group}');
         CREATE TABLE ${msgTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
           local_type INTEGER, message_content TEXT, real_sender_id INTEGER);
-        INSERT INTO ${msgTable} VALUES (1, 1, 1, '第一条', 1);`)
+        INSERT INTO ${msgTable} VALUES (1, 1, 1, '${longText}', 1);`)
+      db.exec(`CREATE TABLE ${secondTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
+        local_type INTEGER, message_content TEXT, real_sender_id INTEGER)`)
+      const insert = db.prepare(`INSERT INTO ${secondTable} VALUES (?, ?, 1, ?, 1)`)
+      for (const size of [99, 100, 101]) insert.run(size - 98, size, '字'.repeat(size))
     }],
     ['sns/sns.db', db => {
       db.exec('CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content BLOB); CREATE TABLE SnsIgnoredDataItem (tid INTEGER)')
@@ -316,7 +323,14 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.equal(initialize.result.protocolVersion, protocolVersion)
   }
   const list = await (await rpc(base, 'tools/list')).json()
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history'])
+  assert.deepEqual(list.result.tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history', 'query_group_message'])
+  for (const tool of list.result.tools.slice(0, 2)) {
+    assert.equal(tool.inputSchema.properties.preview_chars.default, 100)
+    assert.equal(tool.inputSchema.properties.full_text.default, false)
+    assert.ok(tool.outputSchema.properties.items.items.required.includes('text_truncated'))
+  }
+  assert.deepEqual(list.result.tools[2].inputSchema.required, ['account_ref', 'group_id', 'message_id'])
+  assert.deepEqual(list.result.tools[2].outputSchema.required, ['account_ref', 'item'])
   const query = { account_ref: selected.account_ref, group_id: group, limit: 1 }
   const firstResponse = await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })
   const first = (await firstResponse.json()).result.structuredContent
@@ -330,7 +344,91 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   const member = (await (await rpc(base, 'tools/call', {
     name: 'query_group_member_history', arguments: { ...query, member_id: 'fixture-member', limit: 50 },
   })).json()).result.structuredContent
-  assert.deepEqual(member.items.map(row => row.text), ['第二条', '第一条'])
+  assert.deepEqual(member.items.map(row => row.text), ['第二条', longText.slice(0, -1)])
+  assert.deepEqual(member.items.map(row => row.text_truncated), [false, true])
+  await t.test('MCP previews count Unicode code points and keep cursors independent of preview length', async () => {
+    const call = async (name, args) => (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result
+    const history = async options => (await call('query_group_history', { ...query, ...options })).structuredContent
+    const short = await history({ preview_chars: 1 })
+    assert.equal(short.items[0].text, '第')
+    assert.equal(short.items[0].text_truncated, true)
+    assert.equal(short.next_cursor, first.next_cursor)
+    assert.deepEqual(await history({ full_text: true }), first)
+    const older = await history({ cursor: short.next_cursor, full_text: true })
+    assert.deepEqual(older, next)
+    const oldest = await history({ cursor: older.next_cursor })
+    assert.deepEqual(oldest.items[0], member.items[1])
+    assert.equal(oldest.has_more, false)
+    assert.equal(oldest.next_cursor, null)
+    const full = (await call('query_group_member_history', {
+      ...query, member_id: 'fixture-member', limit: 50, full_text: true,
+    })).structuredContent
+    assert.equal(full.items[1].text, longText)
+    assert.equal(full.items[1].text_truncated, false)
+    assert.deepEqual((await history({ cursor: older.next_cursor, preview_chars: 101 })).items[0], full.items[1])
+    const direct = await (await fetch(`${base}/api/reader/history/messages?${new URLSearchParams({
+      account_ref: selected.account_ref, session_id: group,
+    })}`)).json()
+    assert.equal(direct.items.at(-1).text, longText)
+    assert.equal('text_truncated' in direct.items.at(-1), false)
+  })
+  await t.test('both MCP history tools preview the 99/100/101 boundary in the same order', async () => {
+    for (const name of ['query_group_history', 'query_group_member_history']) {
+      const queryPage = async options => {
+        const args = { account_ref: selected.account_ref, group_id: secondGroup, ...options }
+        if (name === 'query_group_member_history') args.member_id = 'fixture-member'
+        return (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result.structuredContent
+      }
+      const original = await queryPage({})
+      assert.deepEqual(original.items.map(row => row.text.length), [100, 100, 99])
+      assert.deepEqual(original.items.map(row => row.text_truncated), [true, false, false])
+      for (const [options, sizes] of [[{ preview_chars: 40 }, [40, 40, 40]], [{ full_text: true }, [101, 100, 99]]]) {
+        const changed = await queryPage(options)
+        assert.deepEqual(changed.items.map(row => row.messageId), original.items.map(row => row.messageId))
+        assert.deepEqual(changed.items.map(row => row.text.length), sizes)
+        assert.deepEqual(changed.items.map(row => row.text_truncated), sizes.map(size => size === 40))
+        const one = await queryPage({ limit: 1, ...options })
+        assert.equal(one.next_cursor, (await queryPage({ limit: 1 })).next_cursor)
+      }
+    }
+  })
+  await t.test('MCP expands a single message only within the selected account, group and shard', async () => {
+    const scope = { account_ref: selected.account_ref, group_id: group }
+    const call = async args => (await (await rpc(base, 'tools/call', {
+      name: 'query_group_message', arguments: { ...scope, ...args },
+    })).json()).result
+    for (const item of [first.items[0], next.items[0], member.items[1]]) {
+      const result = await call({ message_id: item.messageId })
+      assert.deepEqual(result.structuredContent, {
+        account_ref: selected.account_ref,
+        item: { ...item, text: item.text_truncated ? longText : item.text, text_truncated: false },
+      })
+      assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent)
+    }
+    const message_id = first.items[0].messageId
+    const duplicate = await call({ group_id: secondGroup, message_id: member.items[1].messageId })
+    assert.equal(duplicate.structuredContent.item.text, '字'.repeat(99))
+    for (const args of [{ group_id: secondGroup, message_id }, { message_id: 'message_1:2' }]) {
+      assert.match((await call(args)).content[0].text, /^404 当前群未找到这条消息/)
+    }
+    assert.match((await call({ account_ref: 'f'.repeat(24), message_id })).content[0].text, /^409/)
+    for (const args of [{}, { message_id, limit: 1 }, { message_id, group_id: 'fixture-member' },
+      { message_id: '../message_0:1' }, { message_id: 'message_0:9223372036854775808' }]) {
+      assert.match((await call(args)).content[0].text, /^422/)
+    }
+  })
+  await t.test('both MCP history tools reject invalid preview options', async () => {
+    for (const name of ['query_group_history', 'query_group_member_history']) {
+      const args = name === 'query_group_history' ? query : { ...query, member_id: owner }
+      for (const options of [{ preview_chars: 0 }, { preview_chars: 1.5 }, { preview_chars: null },
+        { full_text: 'true' }, { full_text: true, preview_chars: 10 }]) {
+        const { result } = await (await rpc(base, 'tools/call', { name, arguments: { ...args, ...options } })).json()
+        assert.equal(result.isError, true)
+        assert.match(result.content[0].text, /^422/)
+        if (options.full_text === true) assert.match(result.content[0].text, /full_text.*preview_chars/)
+      }
+    }
+  })
   const wrongCursorResponse = await rpc(base, 'tools/call', {
     name: 'query_group_history', arguments: { ...query, cursor: first.next_cursor, start_ms: 1 },
   })

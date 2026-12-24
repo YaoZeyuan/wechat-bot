@@ -5,9 +5,11 @@ import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { findExport, sendExport } from './download.js'
 import { WorkbenchService } from './service.js'
+import { AgentRuns } from '../dist/agent/runs.js'
+import { DEBUG_SESSION_PREFIX, type DshRuntime } from '../dist/agent/runtime.js'
 
 export const name = 'wechat-workbench-host'
-export const inject = ['webServer']
+export const inject = ['webServer', 'agents', 'agentDefaultModel', 'sessionLogDeepSeek']
 
 const PATH = '/wechat-workbench'
 const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i
@@ -15,7 +17,10 @@ const MAX_BODY_BYTES = 1024
 type Peer = { principal: { kind: string } }
 type Handler = (request: IncomingMessage, response: ServerResponse, peer?: Peer) => Promise<void>
 type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status' | 'logs'> & Partial<Pick<WorkbenchService, 'nativeSave'>>
-type Context = {
+type Context = DshRuntime & {
+  sessionLogDeepSeek: {
+    registerExclusion(exclude: (request: { sessionId: string }) => boolean): () => Promise<void>
+  }
   provide(name: 'wechatWorkbench', value: Pick<Service, 'status'>): void
   webServer: {
     register(route: { kind: 'prefix'; path: string; auth: 'required'; handler: Handler }): () => void
@@ -51,7 +56,7 @@ function json(response: ServerResponse, status: number, payload: unknown) {
   response.end(JSON.stringify(payload))
 }
 
-async function readControl(request: IncomingMessage): Promise<Record<string, unknown>> {
+async function readControl(request: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
   if (request.headers['x-wechat-workbench'] !== '1') throw httpError(403, '缺少工作台控制请求标记')
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw httpError(415, '请提交 JSON 请求')
@@ -61,7 +66,7 @@ async function readControl(request: IncomingMessage): Promise<Record<string, unk
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
     bytes += buffer.length
-    if (bytes > MAX_BODY_BYTES) throw httpError(413, '工作台控制请求过大')
+    if (bytes > maxBytes) throw httpError(413, '工作台控制请求过大')
     chunks.push(buffer)
   }
   try {
@@ -108,14 +113,42 @@ async function nativeSaveControl(action: string, service: Service, request: Inco
   return json(response, 200, { ok: true })
 }
 
-export function createWorkbenchRoute(service: Service): Handler {
+export function createWorkbenchRoute(service: Service, runs?: AgentRuns): Handler {
   return async (request, response, peer) => {
     try {
       checkRequest(request)
       if (peer?.principal?.kind !== 'owner') {
         throw httpError(403, '仅允许 DSH 所有者操作微信工作台')
       }
-      const path = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
+      const url = new URL(request.url ?? '/', 'http://127.0.0.1')
+      const path = url.pathname
+      if (runs && path === PATH + '/agent/skills/refresh' && request.method === 'POST') {
+        await readControl(request)
+        try {
+          return json(response, 200, await runs.refresh())
+        } catch (error) {
+          throw httpError(422, error instanceof Error ? error.message : '读取本地技能失败')
+        }
+      }
+      if (runs && path === PATH + '/agent/runs' && request.method === 'POST') {
+        const input = await readControl(request, 32 * 1024)
+        const current = service.status()
+        if (current.status !== 'running' || !current.url) throw httpError(409, '请先启动微信工作台')
+        try {
+          return json(response, 202, runs.start(current.url, input))
+        } catch (error) {
+          throw httpError(400, error instanceof Error ? error.message : '调试输入无效')
+        }
+      }
+      const run = /^\/wechat-workbench\/agent\/runs\/([a-f0-9]{32})(\/cancel)?$/.exec(path)
+      if (runs && run && request.method === (run[2] ? 'POST' : 'GET')) {
+        const after = Number(url.searchParams.get('after') ?? 0)
+        if (!Number.isSafeInteger(after) || after < 0) throw httpError(400, '事件序号无效')
+        if (run[2]) await readControl(request)
+        const result = run[2] ? runs.cancel(run[1]) : runs.poll(run[1], after)
+        if (!result) throw httpError(404, '调试记录已过期')
+        return json(response, 200, result)
+      }
       if (request.method === 'GET' && path === PATH + '/status') {
         json(response, 200, service.status())
         return
@@ -129,6 +162,7 @@ export function createWorkbenchRoute(service: Service): Handler {
         if (port !== undefined && (typeof port !== 'number' || !Number.isInteger(port) || port < 0 || port > 65535)) {
           throw httpError(400, '端口须为 0 到 65535 之间的整数')
         }
+        if (path.endsWith('/stop')) runs?.clear()
         const snapshot = path.endsWith('/start') ? await service.start(port) : await service.stop()
         json(response, 200, snapshot)
         return
@@ -188,12 +222,16 @@ export function apply(ctx: Context, config: Config = {}) {
   const service = new WorkbenchService({ ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir })
   ctx.provide('wechatWorkbench', { status: () => service.status() })
   ctx.effect(() => {
+    const runs = new AgentRuns(ctx, join(dataDir, 'skills'))
+    const includeLogs = ctx.sessionLogDeepSeek?.registerExclusion(({ sessionId }) => sessionId.startsWith(DEBUG_SESSION_PREFIX))
     const unregister = ctx.webServer.register({
       kind: 'prefix', path: PATH, auth: 'required',
-      handler: createWorkbenchRoute(service),
+      handler: createWorkbenchRoute(service, runs),
     })
     return async () => {
       unregister()
+      runs.clear()
+      await includeLogs?.()
       await service.dispose()
     }
   })

@@ -12,9 +12,15 @@
 
 - **查阅**　支持单聊和群聊、日期定位、群成员筛选、图片预览和多层合并转发。
 - **导出**　聊天支持 TXT 和离线 HTML 压缩包，联系人与群成员名单支持 CSV。先完整解压 HTML 压缩包再打开 `index.html`。
-- **MCP**　默认地址为 `http://127.0.0.1:8000/mcp`，实际以服务控制页为准。提供只读工具 `query_group_history` 与 `query_group_member_history`。
+- **MCP**　默认地址为 `http://127.0.0.1:8000/mcp`，实际以服务控制页为准。按群或成员查历史默认每条预览 100 字，传 `full_text: true` 可读整页全文，也可用 `query_group_message` 展开单条。[MCP 工具参考与 Apifox 示例](https://wechat-bot.yaozeyuan.online/tech/mcp-tools)
 
 只处理有权访问的数据。工作台的数据目录默认为 `%LOCALAPPDATA%\wechat-bot\dsh-workbench`。请保护本机配置、日志和导出文件，仅允许受信任的本机工具查询，勿将端口开放到公网。
+
+## 模拟一次群聊提问
+
+在 DSH 的微信工作台中打开「调试工具 → Agent 调试」，选群和提问者，输入「你怎么看我？」并点击「运行」。回复只在调试页展示。展开运行轨迹，可以分别看到自动带入的聊天、模型选用的 Skill、工具调用和最终回复。调试页可切换查看最近两轮。
+
+每轮优先使用当前 DSH 会话的模型，无法取得时使用默认模型。所选群的聊天片段和查询结果会交给该模型处理。首次调试会在工作台数据目录的 `skills` 下安装[回顾群友发言](apps/agent/skills/member-review/SKILL.md)。展开「模拟输入」可查看本机目录。在子目录中修改 `SKILL.md` 后再次运行即可对照效果。文件头用 `---` 包围单行的 `name:` 和 `description:`，下面写供模型阅读的正文。
 
 ## 开发
 

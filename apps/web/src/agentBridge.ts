@@ -1,0 +1,80 @@
+import { requestDshService, watchDshService } from './dshService'
+
+export type AgentInput = { accountRef: string; groupId: string; memberId: string; memberName: string; text: string }
+export type AgentEvent = {
+  seq: number
+  phase: string
+  summary: string
+  details?: unknown
+  durationMs?: number
+  tool?: string
+}
+export type AgentSnapshot = {
+  runId: string
+  status: 'running' | 'completed' | 'cancelled' | 'failed'
+  events: AgentEvent[]
+  reply?: string
+  error?: string
+  queried: boolean
+}
+
+type Run = { runId: string }
+type AgentActions = {
+  start: [AgentInput, Run]
+  poll: [Run & { after: number }, AgentSnapshot]
+  cancel: [Run, Run]
+}
+
+// Only the service status probe goes to '*'. Pin the verified parent origin
+// before sending anything containing a member, message or run ID.
+let hostOrigin = ''
+export function requestAgent<A extends keyof AgentActions>(
+  action: A,
+  payload: AgentActions[A][0],
+): Promise<AgentActions[A][1]> {
+  return new Promise((resolve, reject) => {
+    const requestId = crypto.randomUUID()
+    const parent = window.parent
+    let stopWatching: (() => void) | undefined
+    const timeout = window.setTimeout(() => {
+      cleanup()
+      reject(new Error('DSH 工作台响应超时，请检查插件连接。'))
+    }, 10000)
+    function cleanup() {
+      window.clearTimeout(timeout)
+      stopWatching?.()
+      window.removeEventListener('message', receive)
+    }
+    function receive(event: MessageEvent) {
+      if (event.source !== parent || event.origin !== hostOrigin) return
+      const message = event.data
+      if (message?.type !== 'wechat-workbench:agent-result' || message.requestId !== requestId) return
+      cleanup()
+      if (message.error) return reject(new Error(String(message.error)))
+      const result = message.result
+      if (!result || typeof result.runId !== 'string' || !/^[a-f0-9]{32}$/.test(result.runId)
+          || ('runId' in payload && result.runId !== payload.runId)
+          || (action === 'poll' && (!Array.isArray(result.events)
+            || !['running', 'completed', 'cancelled', 'failed'].includes(result.status)))) {
+        return reject(new Error('DSH 返回的调试数据无效。'))
+      }
+      resolve(result)
+    }
+    function send() {
+      stopWatching?.()
+      window.addEventListener('message', receive)
+      try {
+        parent.postMessage({ type: 'wechat-workbench:agent', requestId, action, payload }, hostOrigin)
+      } catch (error) {
+        cleanup()
+        reject(error)
+      }
+    }
+    if (hostOrigin) return send()
+    stopWatching = watchDshService((_, origin) => {
+      hostOrigin = origin
+      send()
+    })
+    requestDshService('status')
+  })
+}

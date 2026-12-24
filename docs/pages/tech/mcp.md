@@ -4,14 +4,15 @@ description: 用 Node.js 从本机微信工作台查询群聊和成员发言，�
 
 # MCP 接入指南
 
-微信工作台向本机插件提供两项只读工具。先在 DSH 中[启动服务](../guide/getting-started)，确认「聊天记录」能打开目标群。接入方可以按群、成员和时间取回消息，无需直接访问微信数据库。
+先在 DSH 中[启动服务](../guide/getting-started)，确认「聊天记录」能打开目标群。要用 Apifox 手动查询，请到 [MCP 工具参考](./mcp-tools) 复制请求。要在插件里接入，可以直接运行下方的 Node.js 示例。
 
 | 工具 | 用途 |
 | --- | --- |
-| `query_group_history` | 查询一个群的发言 |
-| `query_group_member_history` | 只查询该群中指定成员的发言 |
+| [`query_group_history`](./mcp-tools#query_group_history) | 查询一个群的发言 |
+| [`query_group_member_history`](./mcp-tools#query_group_member_history) | 只查询该群中指定成员的发言 |
+| [`query_group_message`](./mcp-tools#query_group_message) | 按历史查询中的消息 ID 读取单条全文 |
 
-这两项工具不提供私聊查询、文件导出或消息发送。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
+三项工具只读群聊记录。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
 
 ## 确定服务地址
 
@@ -109,16 +110,9 @@ node history.mjs "test-room@chatroom" "fixture-member"
 
 MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RPC 2.0。发送 `initialize` 后，将协商的版本写入 `MCP-Protocol-Version` 请求头。服务支持 `2025-11-25`、`2025-06-18` 和 `2025-03-26`。初始化通知 `notifications/initialized` 省略 `id`，服务返回 HTTP `202` 和空响应体。其余请求使用整数或字符串 ID。
 
-`tools/list` 返回两项工具的 `inputSchema` 和 `outputSchema`。发送 `tools/call` 时，`params.name` 填工具名，`params.arguments` 按下表构造。服务会拒绝多余的字段。
+`tools/list` 返回三项工具的 `inputSchema` 和 `outputSchema`。发送 `tools/call` 时，`params.name` 填工具名，`params.arguments` 按[各工具的参数表](./mcp-tools)构造。服务会拒绝多余的字段。
 
-| 字段 | 约束 |
-| --- | --- |
-| `account_ref` | 必填。当前选中账号的引用，24 位小写十六进制字符串 |
-| `group_id` | 必填。群 ID，长 10–256 个字符，以 `@chatroom` 结尾 |
-| `member_id` | 仅成员工具必填，长 1–256 个字符。查询全群时省略此字段 |
-| `start_ms`、`end_ms` | 可选。Unix 毫秒整数，范围为 `0` 至 `253402300799999`，包含起点、排除终点。一起提供时终点必须更晚 |
-| `limit` | 可选。每页 1–100 条，默认 50 条，传 JSON 整数 |
-| `cursor` | 可选。下一页原样传回 `next_cursor`，长度上限 256 |
+**已有客户端升级时请检查正文长度。** 两个历史工具的 `text` 现在默认每条预览 100 字。需要完整正文的调用方请传 `full_text: true`，同时省略 `preview_chars`。只需展开一条时，保留同一账号和群，把列表的 `messageId` 传给 `query_group_message` 的 `message_id`。
 
 ### 群和成员 ID 从哪里来
 
@@ -134,7 +128,7 @@ MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RP
 
 ## 响应与分页
 
-成功时读取 `result.structuredContent`。只接收文本的客户端可解析 `result.content[0].text`，得到同一页数据。下例节选一页合成结果，保留输出协议要求的字段。
+成功时读取 `result.structuredContent`。只接收文本的客户端可解析 `result.content[0].text`，得到相同数据。历史工具返回 `items` 数组，单条查询返回 `item` 对象。下例节选一页合成结果，保留输出协议要求的字段。
 
 ```json
 {
@@ -147,7 +141,8 @@ MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RP
       "kind": "text",
       "type_code": 1,
       "message_label": null,
-      "text": "明天上午十点开会"
+      "text": "明天上午十点开会",
+      "text_truncated": false
     }
   ],
   "has_more": false,
@@ -173,11 +168,11 @@ if (page.has_more) {
 
 ## 错误处理 {#errors}
 
-即使 HTTP 返回 `200`，仍需检查响应顶层的 `error` 和 `result.isError`。排查具体请求时，可从响应头取 `X-Trace-ID`，在「运行日志」里查找 `mcp.query_group_history` 或 `mcp.query_group_member_history` 相关记录。
+即使 HTTP 返回 `200`，仍需检查响应顶层的 `error` 和 `result.isError`。排查具体请求时，可从响应头取 `X-Trace-ID`，在「运行日志」里查找对应的 `mcp.<工具名>` 记录。
 
 | 错误位置 | 处理方式 |
 | --- | --- |
 | HTTP `400`、`403` | 检查协议版本，以及客户端、Host 和 Origin 是否指向本机回环地址 |
 | HTTP `405`、`413`、`415` | 使用 POST 发送 JSON，请求体最多 64 KiB。直接在浏览器地址栏打开会发送 GET |
 | `error.code` | `-32601` 表示方法未知，`-32602` 请检查参数对象或工具名 |
-| `result.isError` | 从 `result.content[0].text` 读取原因。`409` 需核对账号和游标，`422` 检查输入与账号准备状态，`502` 回工作台验证本机读取情况 |
+| `result.isError` | 从 `result.content[0].text` 读取原因。`404` 核对群和消息 ID，`409` 需核对账号和游标，`422` 检查输入与账号准备状态，`502` 回工作台验证本机读取情况 |

@@ -30,6 +30,7 @@ if (window.location.pathname === '/history-check') {
       { path: '/wireless-debug', component: WirelessDebug },
       { path: '/setup', component: ReaderSetup },
       { path: '/service', component: () => import('./WorkspaceService.vue'), beforeEnter: () => isDshWorkbenchPanel || '/history' },
+      { path: '/agent-debug', component: () => import('./AgentDebug.vue'), beforeEnter: () => isDshWorkbenchPanel || '/history' },
       { path: '/history', component: ChatHistory },
       { path: '/moments', component: () => import('./MyMoments.vue') },
       { path: '/troubleshooting', component: () => import('./TroubleshootingGuide.vue') },

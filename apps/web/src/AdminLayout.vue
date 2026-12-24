@@ -33,7 +33,13 @@ const sections = [
     { path: '/plugins', label: '插件管理', icon: 'plugins' },
     ...(isDshWorkbenchPanel ? [{ path: '/service', label: '服务控制', icon: 'device' }] : []),
   ] },
-  { label: '调试工具', items: [{ path: '/sender', label: '发送调试', icon: 'send' }, { path: '/sender-history', label: '发送记录', icon: 'logs' }, { path: '/runtime-logs', label: '运行日志', icon: 'activity' }, { path: '/wireless-debug', label: '设备连接', icon: 'device' }] },
+  { label: '调试工具', items: [
+    ...(isDshWorkbenchPanel ? [{ path: '/agent-debug', label: 'Agent 调试', icon: 'robot' }] : []),
+    { path: '/sender', label: '发送调试', icon: 'send' },
+    { path: '/sender-history', label: '发送记录', icon: 'logs' },
+    { path: '/runtime-logs', label: '运行日志', icon: 'activity' },
+    { path: '/wireless-debug', label: '设备连接', icon: 'device' },
+  ] },
 ]
 const toolsOpen = ref(false)
 const menuOpen = ref(false)
