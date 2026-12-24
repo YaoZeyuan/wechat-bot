@@ -2,6 +2,7 @@ import type { Simulation } from './contracts.js'
 
 interface Quoted { sender: string; text: string }
 interface Forwarded {
+  url?: string
   sender: string
   time: string
   text: string
@@ -12,6 +13,8 @@ interface Forwarded {
 }
 
 export interface Message {
+  type_code?: number
+  articles?: Array<{ title: string; url: string }>
   messageId: string
   text: string
   text_truncated: boolean
@@ -45,6 +48,7 @@ function forwarded(rows?: Forwarded[]): unknown[] | undefined {
   if (!rows?.length) return
   return rows.map(row => ({
     sender: row.sender || undefined, time: row.time || undefined,
+    url: row.url || undefined, description: row.article?.description || undefined,
     text: row.text || row.article?.title || (row.kind === 'image' ? '[图片]' : '[转发]'),
     quotes: quoteLines(row.quotes), forwarded: forwarded(row.forwarded),
   }))
@@ -111,11 +115,14 @@ export class ModelMessages {
       this.ids.set(row.messageId, ref)
       this.byRef.set(ref, row.messageId)
     }
-    const { sender, kind, text, message_label, mentioned_user_ids } = row
+    const { sender, text, message_label, mentioned_user_ids } = row
+    const kind = row.type_code === 3 ? 'image' : row.kind
     const name = displayName(sender)
     const media = kind !== 'text' && kind !== 'quote' && !row.forwarded?.length
     return {
       ref, time: localTime(row.timestampMs, this.year),
+      url: row.link?.url || undefined,
+      articles: row.articles?.map(({ title, url }) => ({ title, url })),
       sender: row.is_system_notice ? '系统' : memberId && sender.username === memberId
         ? undefined : this.label(sender.username, name),
       text: text || row.file_name || row.link?.title || undefined,

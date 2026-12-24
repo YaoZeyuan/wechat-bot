@@ -49,18 +49,38 @@ const historyTools = [
   outputSchema, annotations,
 }))
 export const messageIdPattern = /^((?:biz_)?message_\d{1,10}):(0|-?[1-9]\d{0,18})$/
+const messageParameters = {
+  ...groupParameters,
+  message_id: { type: 'string', pattern: messageIdPattern.source, description: '原样填写历史列表中的 messageId。' },
+}
 export const tools = [...historyTools, {
   name: 'query_group_message', description: '按同一账号和群的历史查询结果中的 messageId 读取单条完整消息。',
   inputSchema: {
     type: 'object', additionalProperties: false, required: ['account_ref', 'group_id', 'message_id'],
-    properties: {
-      ...groupParameters,
-      message_id: { type: 'string', pattern: messageIdPattern.source, description: '原样填写历史列表中的 messageId。' },
-    },
+    properties: messageParameters,
   },
   outputSchema: {
     type: 'object', required: ['account_ref', 'item'],
     properties: { account_ref: { type: 'string' }, item: itemSchema },
+  },
+  annotations,
+}, {
+  name: 'query_group_context', description: '按本群原消息读取全文及其前后消息预览。前后各自从旧到新，合计最多 100 条，不含原消息。',
+  inputSchema: {
+    type: 'object', additionalProperties: false, required: ['account_ref', 'group_id', 'message_id', 'end_ms'],
+    properties: {
+      ...messageParameters,
+      before: { type: 'integer', minimum: 0, maximum: 100, default: 10, description: '原消息前的条数。' },
+      after: { type: 'integer', minimum: 0, maximum: 10, default: 10, description: '原消息后的条数。' },
+      end_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMESTAMP, description: '提问时刻，Unix 毫秒，不包含。' },
+    },
+  },
+  outputSchema: {
+    type: 'object', required: ['account_ref', 'item', 'before', 'after'],
+    properties: {
+      account_ref: { type: 'string' }, item: itemSchema,
+      before: { type: 'array', items: itemSchema }, after: { type: 'array', items: itemSchema },
+    },
   },
   annotations,
 }]

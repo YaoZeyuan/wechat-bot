@@ -41,6 +41,7 @@ function harness(turn) {
         tools.clear()
         const local = {
           on, tools: {
+            get: () => undefined,
             restrict: mask => assert.deepEqual(mask, { allow: [] }),
             register: tool => tools.set(tool.name, tool),
           },

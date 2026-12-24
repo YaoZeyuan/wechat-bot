@@ -116,7 +116,9 @@ export class McpController {
           const page = this.logs ? await this.logs.businessOperation({
             operation: `mcp.${tool.name}`, source: 'mcp',
             request: [{ label: '工具名称', text: tool.name }],
-            result: result => 'item' in result ? [{ label: '返回条数', text: '1' }] : [
+            result: result => 'item' in result ? [
+              { label: '返回条数', text: 'before' in result ? String(1 + result.before.length + result.after.length) : '1' },
+            ] : [
               { label: '返回条数', text: String(result.items.length) },
               { label: '还有下一页', text: result.has_more ? '是' : '否' },
             ],
@@ -148,15 +150,27 @@ export class McpController {
     if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
       throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
     }
-    if (tool.name === 'query_group_message') {
+    if (tool.name === 'query_group_message' || tool.name === 'query_group_context') {
       const match = typeof args.message_id === 'string' && messageIdPattern.exec(args.message_id)
       if (!match) throw new ReaderError(422, 'message_id 格式无效，请使用列表返回的 messageId')
       const localId = BigInt(match[2]!)
       if (BigInt.asIntN(64, localId) !== localId) throw new ReaderError(422, 'message_id 超出有效范围')
       const reader = this.state.selected(reference)
-      const [item] = reader.history(group, { message: { shard: match[1]!, localId }, limit: 1, offset: 0 }).items
-      if (!item) throw new ReaderError(404, '当前群未找到这条消息')
-      return { account_ref: reader.accountRef, item: preview(item) }
+      const endSeconds = tool.name === 'query_group_context'
+        ? Math.ceil(boundedInt(args.end_ms, '结束时间', 0, MAX_TIMESTAMP) / 1000) : undefined
+      const { items: [item], last } = reader.history(group, {
+        message: { shard: match[1]!, localId }, limit: 1, offset: 0, endSeconds,
+      })
+      if (!item || !last) throw new ReaderError(404, '当前群未找到这条消息')
+      const result = { account_ref: reader.accountRef, item: preview(item) }
+      if (tool.name === 'query_group_message') return result
+      const before = boundedInt(args.before === undefined ? 10 : args.before, '前文条数', 0, 100)
+      const after = boundedInt(args.after === undefined ? 10 : args.after, '后文条数', 0, 10)
+      if (before + after > 100) throw new ReaderError(422, '前后消息合计不能超过 100 条')
+      const adjacent = (limit: number, direction: 'before' | 'after') => limit
+        ? reader.history(group, { [direction]: last, limit, offset: 0, endSeconds }).items.map(row => preview(row, DEFAULT_PREVIEW))
+        : []
+      return { ...result, before: adjacent(before, 'before').reverse(), after: adjacent(after, 'after') }
     }
     const length = previewLength(args)
     const page = queryHistory(this.state.selected(reference), {

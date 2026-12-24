@@ -108,7 +108,7 @@ test('DSH starts the built workbench, serves its pages and loopback MCP, then re
   const tools = await mcp(running.url, 'tools/list', {}, protocol)
   assert.equal(tools.status, 200)
   assert.deepEqual((await tools.json()).result.tools.map(tool => tool.name), [
-    'query_group_history', 'query_group_member_history', 'query_group_message',
+    'query_group_history', 'query_group_member_history', 'query_group_message', 'query_group_context',
   ])
   const noAccount = await mcp(running.url, 'tools/call', {
     name: 'query_group_history',

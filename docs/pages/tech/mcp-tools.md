@@ -1,5 +1,5 @@
 ---
-description: 在 Apifox 里试调微信工作台的三个只读 MCP 工具。按群或成员查询发言、展开单条全文，附请求、响应、参数与排错示例。
+description: 在 Apifox 里试调微信工作台的四个只读 MCP 工具。按群或成员查询发言、展开单条全文，附请求、响应、参数与排错示例。
 ---
 
 # MCP 工具参考
@@ -9,6 +9,7 @@ description: 在 Apifox 里试调微信工作台的三个只读 MCP 工具。按
 | 聚餐时间是大家怎么商量出来的？ | [查群消息](#query_group_history) | 群内各人的发言，保留对话顺序 |
 | 一位群友昨天提过哪些具体安排？ | [查成员发言](#query_group_member_history) | 这个人在本群的发言 |
 | 预览末尾还有什么要求？ | [读单条全文](#query_group_message) | 一条消息的正文、发言人、时间和类型 |
+| 这句话前后在讨论什么？ | [查消息前后文](#query_group_context) | 原消息全文、前文和后文预览 |
 
 ## 在 Apifox 中试调 {#apifox}
 
@@ -169,6 +170,33 @@ description: 在 Apifox 里试调微信工作台的三个只读 MCP 工具。按
 ```
 
 **未找到消息**　若 `result.isError` 为 `true` 且 `result.content[0].text` 显示 `404 当前群未找到这条消息`，请回到原群的历史列表核对 `messageId`。收到 `422` 时，检查是否传了额外的分页字段、是否保留完整的分库名前缀和编号。图片、语音等沿用工作台已有的类型与文字说明。
+
+## 查消息前后文 {#query_group_context}
+
+<!-- mcp-reference: query_group_context -->
+
+把群历史返回的 `messageId` 填进 `message_id`，把提问时间填进 `end_ms`。以下示例查看原消息前后各 10 条，排除提问时刻及之后的消息。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 4,
+  "method": "tools/call",
+  "params": {
+    "name": "query_group_context",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "group_id": "test-room@chatroom",
+      "message_id": "message_0:2",
+      "end_ms": 1710001000000,
+      "before": 10,
+      "after": 10
+    }
+  }
+}
+```
+
+返回的 `item` 是原消息全文，`before` 和 `after` 分别按从旧到新的顺序排列，周边正文默认预览前 100 字。原消息单独计算，前后条数之和最多 100，后文最多 10 条。想再向前读时，可用 `before` 第一条的消息 ID 作为下一次的起点，将 `after` 设为 0，并沿用同一账号、群和截止时刻。
 
 ## 检查预览边界 {#preview}
 

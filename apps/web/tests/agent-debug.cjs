@@ -11,7 +11,8 @@ function load(source, imports, window, result = 'exports') {
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
   })
-  return new Function('require', 'exports', 'window', outputText + '\nreturn ' + result)(id => imports[id], {}, window)
+  return new Function('require', 'exports', 'window', 'defineProps', 'defineEmits', outputText + '\nreturn ' + result)(
+    id => imports[id], {}, window, imports.defineProps, imports.defineEmits)
 }
 const runId = 'a'.repeat(32)
 
@@ -71,6 +72,34 @@ test('trace summaries distinguish raw MCP data from model inputs and compare JSO
   assert.equal(comparisonLabel({ before: 0, after: 0 }), '0 字 → 模型 0 字')
 })
 
+test('quote picker pages within the selected account and emits only the ID and a local summary', async () => {
+  const pages = [
+    { account_ref: 'acct', items: [{ messageId: 'new' }, { messageId: 'middle' }], has_more: true, next_cursor: 'older' },
+    { account_ref: 'other', items: [{ messageId: 'wrong-room' }] },
+    { account_ref: 'acct', items: [{ messageId: 'old', sender: { display_name: '小林' }, link: { title: '新闻标题', url: 'https://example.org' } }] },
+  ]
+  const queries = []
+  const emitted = []
+  const imports = {
+    vue: { ...vue, onMounted() {}, onBeforeUnmount() {} },
+    './api': { api: { conversationMessages: async (...args) => { queries.push(args); return pages.shift() } } },
+    defineProps: () => ({ accountRef: 'acct', group: { id: 'group' } }),
+    defineEmits: () => (...args) => emitted.push(args),
+  }
+  const source = parse(read('AgentQuotePicker.vue')).descriptor.scriptSetup.content
+  const picker = load(source, imports, {}, '{load,messages,error,choose}')
+  await picker.load()
+  assert.deepEqual(picker.messages.value.map(item => item.messageId), ['middle', 'new'])
+  await picker.load()
+  assert.match(picker.error.value, /账号/)
+  await picker.load()
+  assert.deepEqual(queries[1], ['group', 0, { account_ref: 'acct', cursor: 'older' }, 30])
+  assert.deepEqual(queries[1], queries[2])
+  assert.deepEqual(picker.messages.value.map(item => item.messageId), ['old', 'middle', 'new'])
+  picker.choose(picker.messages.value[0])
+  assert.deepEqual(emitted, [['select', { messageId: 'old', summary: '小林：新闻标题' }]])
+})
+
 test('simulation shows partial events, keeps the last two rounds and ignores late results on account switch', async t => {
   const account = vue.ref({ account_ref: '0123456789abcdef01234567' })
   const calls = []
@@ -98,7 +127,7 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
   }
   const window = { setTimeout: fn => timers.push(fn), clearTimeout() {} }
   const vm = scope.run(() => load(parse(read('AgentDebug.vue')).descriptor.scriptSetup.content,
-    imports, window, '{selectGroup,memberId,start,shown,rounds,canStart,cancel,selected,copyLog,exportLog,logText,logBox,logNotice}'))
+    imports, window, '{selectGroup,memberId,start,shown,rounds,canStart,cancel,selected,copyLog,exportLog,logText,logBox,logNotice,quote,pickingQuote}'))
   const tick = () => new Promise(resolve => setImmediate(resolve))
   await tick()
   vm.selectGroup('test-room@chatroom')
@@ -106,8 +135,15 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
   vm.memberId.value = 'member'
   assert.equal(vm.canStart.value, true)
   for (let index = 0; index < 3; index++) {
+    if (index === 1) vm.quote.value = { messageId: 'message_0:12', summary: '小林：引用内容' }
     await vm.start()
+    vm.quote.value = undefined
     await tick()
+    const payload = calls.filter(call => call.action === 'start').at(-1).payload
+    if (index === 1) {
+      assert.equal(payload.quotedMessageId, 'message_0:12')
+      assert.equal(JSON.stringify(payload).includes('引用内容'), false)
+    } else assert.ok(!('quotedMessageId' in payload))
     assert.equal(vm.canStart.value, false)
     assert.equal(vm.shown.value.events.length, 1)
     timers.shift()()
@@ -117,6 +153,7 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
     assert.equal(vm.shown.value.events.length, 2)
   }
   assert.deepEqual(vm.rounds.value.map(r => r.reply), ['第2次', '第1次'])
+  assert.deepEqual(vm.rounds.value.map(r => r.quote), [undefined, '小林：引用内容'])
   vm.selected.value = 1
   const round = vm.shown.value
   round.events[1].comparison = { before: 1250, after: 250 }
@@ -143,7 +180,11 @@ test('simulation shows partial events, keeps the last two rounds and ignores lat
   timers.shift()()
   await vm.cancel()
   assert.equal(calls.at(-1).action, 'cancel')
+  vm.quote.value = { messageId: 'message_0:11', summary: '旧群' }
+  vm.pickingQuote.value = true
   account.value = null
+  assert.equal(vm.quote.value, undefined)
+  assert.equal(vm.pickingQuote.value, false)
   finish({ runId, status: 'completed', events: [], reply: '迟到的回复' })
   await tick()
   assert.equal(vm.rounds.value.length, 0)

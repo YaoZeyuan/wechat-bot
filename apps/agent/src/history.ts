@@ -1,9 +1,11 @@
 import type { AgentTool, Emit, Simulation } from './contracts.js'
 import { ModelMessages, type Message } from './model-messages.js'
+import { readImage, VerificationContext, type ContextPage } from './verification.js'
 
 const history = 'query_group_history'
 const memberHistory = 'query_group_member_history'
 const detail = 'query_group_message'
+const context = 'query_group_context'
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
 
 interface ToolDefinition {
@@ -80,7 +82,8 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
     const started = Date.now()
     const request = { ...args, ...binding }
     const phase = automatic ? 'context_query' : 'mcp'
-    emit({ phase, summary: automatic ? '自动读取近期聊天' : '提交给 MCP 的参数', tool: name, details: request })
+    const action = name === context ? '读取引用与周边消息' : '自动读取近期聊天'
+    emit({ phase, summary: automatic ? action : '提交给 MCP 的参数', tool: name, details: request })
     try {
       const data = await client.call(name, request, cancellation)
       if (data.account_ref !== input.accountRef) throw new Error('读取账号已变化，请重新选择')
@@ -88,7 +91,9 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
       const result = project(data)
       // Compare the same messages. Context selection may stop before the end of the MCP page.
       const before = automatic && Array.isArray(result) ? data.items.slice(0, result.length) : data
-      emit({ phase, summary: data.item ? '已取回单条全文' : `查到 ${data.items.length} 条`,
+      const summary = name === context ? `原消息前 ${data.before.length} 条、后 ${data.after.length} 条`
+        : data.item ? '已取回单条全文' : `查到 ${data.items.length} 条`
+      emit({ phase, summary,
         tool: name, durationMs, details: data, comparison: { before: jsonChars(before), after: jsonChars(result) } })
       return result
     } catch (error) {
@@ -99,20 +104,58 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
   }
 
   const definitions = await client.definitions()
-  let remaining = 3000
-  const recent = await query(history, { end_ms: now, limit: 100 }, signal, page => {
-    const rows = []
-    for (const item of page.items) {
-      if (!remaining || rows.length >= 100) break
-      const characters = Array.from(item.text)
-      const count = Math.min(remaining, 100, characters.length)
-      rows.push(messages.format({ ...item, text: characters.slice(0, count).join(''),
-        text_truncated: item.text_truncated || count < characters.length }))
-      remaining -= count
+  const verification = new VerificationContext(messages)
+  const around = (message_id: string, before: number, after: number) => ({ message_id, before, after, end_ms: now })
+  let loadEarlier: ((signal: AbortSignal) => Promise<unknown[]>) | undefined
+  let image: Awaited<ReturnType<typeof readImage>>
+  let quote
+  let recent
+  if (input.quotedMessageId) {
+    const anchor = input.quotedMessageId
+    const selected = await query(context, around(anchor, 10, 10), signal, (page: ContextPage) => {
+      if (page.item.messageId !== anchor) throw new Error('引用消息已变化，请重新选择')
+      const original = messages.format(page.item)
+      return {
+        quote: { ...original, type: page.item.forwarded?.length ? '合并转发'
+          : page.item.type_code === 3 ? 'image' : page.item.kind },
+        recent: verification.initial(page.before, page.after),
+      }
+    }, true)
+    recent = selected.recent
+    quote = selected.quote
+    if (quote.type === 'image') {
+      try {
+        image = await readImage(base, input, anchor, signal)
+      } catch {
+        signal.throwIfAborted()
+      }
+      emit({ phase: 'context', summary: image ? '已读取引用图片' : '未能读取本机图片，请补充文字或原图',
+        details: { ref: quote.ref, mediaType: image?.mediaType, bytes: image?.data.length } })
     }
-    return rows.reverse()
-  }, true)
-  emit({ phase: 'context', summary: `自动带入 ${recent.length} 条聊天，共 ${3000 - remaining} 字`, details: recent })
+  } else {
+    // The skill is not known until the model reads it. Start with the smallest window.
+    recent = await query(history, { end_ms: now, limit: 10 }, signal, page => {
+      const latest = page.items.slice(0, 10)
+      if (page.has_more && page.next_cursor) {
+        loadEarlier = async cancellation => query(history, {
+          end_ms: now, cursor: page.next_cursor, limit: 100 - latest.length,
+        }, cancellation, older => {
+          let remaining = 3000 - latest.reduce((n, item) => n + Array.from(item.text).length, 0)
+          const rows = []
+          for (const row of older.items) {
+            if (remaining <= 0) break
+            const chars = Array.from(row.text)
+            rows.push(messages.format({ ...row, text: chars.slice(0, remaining).join(''),
+              text_truncated: row.text_truncated || chars.length > remaining }))
+            remaining -= chars.length
+          }
+          return rows.reverse()
+        }, true)
+      }
+      return verification.initial(latest.reverse())
+    }, true)
+  }
+  emit({ phase: 'context', summary: `自动带入 ${recent.length} 条聊天`, details: { quote, recent } })
 
   // Keep the automatic context independent of the on-demand recall budget.
   const month = new Date(now)
@@ -171,5 +214,7 @@ export async function prepareHistory(base: string, input: Simulation, now: numbe
       },
     }
   })
-  return { recent, tools }
+  tools.push(verification.tool((anchor, count, cancellation) =>
+    query(context, around(anchor, count, 0), cancellation, (page: ContextPage) => page.before)))
+  return { recent, quote, image, loadEarlier, tools, canVerifyMessage: verification.canRead }
 }

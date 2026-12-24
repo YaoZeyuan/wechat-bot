@@ -4,11 +4,18 @@ import { Select as ASelect } from '@arco-design/web-vue'
 import { api, type Conversation } from './api'
 import { readerContextError, readerContextLoaded, selectedReaderAccount } from './readerContext'
 import { requestAgent, type AgentEvent, type AgentSnapshot } from './agentBridge'
+import AgentQuotePicker from './AgentQuotePicker.vue'
 
 const accountRef = computed(() => selectedReaderAccount.value?.account_ref)
 const groups = ref<Conversation[]>([])
 const group = ref<Conversation>()
 const groupId = computed(() => group.value?.id)
+const pickingQuote = ref(false)
+const quote = ref<{ messageId: string; summary: string }>()
+watch(groupId, () => {
+  pickingQuote.value = false
+  quote.value = undefined
+}, { flush: 'sync' })
 const groupError = ref('')
 const loadingGroups = ref(false)
 const hasMore = ref(false)
@@ -69,7 +76,7 @@ async function loadMembers() {
 }
 watch(groupId, loadMembers, { flush: 'sync' })
 
-type Round = AgentSnapshot & { group: string; speaker: string; question: string; ordinal: number }
+type Round = AgentSnapshot & { group: string; speaker: string; question: string; quote?: string; ordinal: number }
 const labels = { running: '运行中', completed: '已完成', failed: '失败', cancelled: '已取消' }
 const phases: Record<string, string> = {
   input: '模拟输入', context_query: '预读历史', context: '自动带入', mcp: '主动查询',
@@ -176,9 +183,11 @@ async function poll(round: Round) {
 
 async function start() {
   if (!canStart.value || !group.value || !member.value || !accountRef.value) return
+  const quoted = quote.value
   const input = {
     accountRef: accountRef.value, groupId: group.value.id, memberId: member.value.id,
     memberName: member.value.group_nickname || member.value.name || member.value.id, text: text.value.trim(),
+    ...(quoted && { quotedMessageId: quoted.messageId }),
   }
   const title = group.value.name || group.value.id
   starting.value = true
@@ -191,7 +200,7 @@ async function start() {
     }
     rounds.value.unshift({
       runId, status: 'running', events: [], queried: false, ordinal: ++ordinal,
-      group: title, speaker: input.memberName, question: input.text,
+      group: title, speaker: input.memberName, question: input.text, quote: quoted?.summary,
     })
     rounds.value.length = Math.min(2, rounds.value.length)
     selected.value = 0
@@ -263,7 +272,16 @@ onUnmounted(() => {
           :disabled="busy || !groupId || loadingMembers" :placeholder="groupId ? '搜索群成员昵称或 ID' : '请先选择群聊'" />
         <p v-if="memberError" class="error" role="alert">{{ memberError }} <button type="button" @click="loadMembers">重试</button></p>
         <p v-else-if="groupId && !loadingMembers && !members.length" class="hint">本群暂无可选成员。</p>
-        <label for="debug-text">模拟消息</label>
+        <div class="composer-header">
+          <label for="debug-text">模拟消息</label>
+          <button type="button" :disabled="busy || !groupId" aria-haspopup="dialog" @click="pickingQuote = true">
+            {{ quote ? '更换引用' : '引用群消息' }}
+          </button>
+        </div>
+        <div v-if="quote" class="quote">
+          <button type="button" :disabled="busy" @click="quote = undefined">取消引用</button>
+          {{ quote.summary }}
+        </div>
         <div class="composer">
           <span>@机器人</span>
           <textarea id="debug-text" v-model="text" rows="4" maxlength="4000" placeholder="输入群友的问题" :disabled="busy" />
@@ -287,6 +305,7 @@ onUnmounted(() => {
         <p v-if="!shown" class="sub">运行后可查看回复、模型请求和工具调用。此页保留最近两轮，离开时清空。</p>
         <article v-else :key="shown.runId">
           <p class="sub">{{ shown.group }} · {{ shown.speaker }} · 第 {{ shown.ordinal }} 轮</p>
+          <p v-if="shown.quote" class="quote">引用 · {{ shown.quote }}</p>
           <p class="question">@机器人 {{ shown.question }}</p>
           <div class="outcome" aria-live="polite">
             <strong>{{ labels[shown.status] }}</strong>
@@ -326,6 +345,8 @@ onUnmounted(() => {
         </article>
       </section>
     </div>
+    <AgentQuotePicker v-if="pickingQuote && group && accountRef" :account-ref="accountRef" :group="group"
+      @select="quote = $event" @close="pickingQuote = false" />
   </main>
 </template>
 
@@ -351,6 +372,12 @@ h2 { margin: 0; }
 .rounds button, .more, .error button { background: transparent; color: var(--console-accent); padding: 4px 8px; font-size: 13px; }
 .rounds button[aria-pressed=true], .composer span { background: var(--console-tint); color: var(--console-accent); }
 .more { justify-self: start; }
+.composer-header { display: flex; align-items: center; justify-content: space-between; margin-top: 8px; }
+.composer-header button, .quote button { background: transparent; color: var(--console-accent); font-size: 13px; padding: 3px; }
+.composer-header button:disabled, .quote button:disabled { color: var(--console-muted); cursor: not-allowed; }
+.quote { margin: 0; padding: 8px 10px; background: var(--console-hover); border-left: 3px solid var(--console-accent);
+  color: var(--console-muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.quote button { float: right; margin-left: 6px; }
 .composer { border: 1px solid var(--console-border); border-radius: 8px; padding: 10px; }
 .composer span { display: inline-block; font-size: 12px; padding: 2px 6px; border-radius: 4px; }
 .composer textarea { width: 100%; margin: 6px 0 0; padding: 0; border: 0; }

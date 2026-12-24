@@ -21,6 +21,8 @@ const owner = 'fixture-owner'
 const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
 const secondGroup = 'other-contacts@chatroom'
 const secondTable = `Msg_${createHash('md5').update(secondGroup).digest('hex')}`
+const contextGroup = 'context@chatroom'
+const contextTable = `Msg_${createHash('md5').update(contextGroup).digest('hex')}`
 const serviceTable = `Msg_${createHash('md5').update('city-service').digest('hex')}`
 const picture = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+p0GAAAAAASUVORK5CYII=', 'base64')
 const pictureHash = createHash('md5').update(picture).digest('hex')
@@ -103,6 +105,8 @@ async function buildFixture(parent) {
       const row = db.prepare(`INSERT INTO ${msgTable} VALUES (?, ?, ?, 1, ?, ?)`)
       row.run(9007199254740997n, 9007199254740998n, 1710000003, '第三条', 1)
       row.run(2, 3, 1710000002, 'fixture-member:\n第二条', 2)
+      db.exec(`CREATE TABLE ${contextTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER, local_type INTEGER, message_content TEXT);
+        INSERT INTO ${contextTable} VALUES (1, 100, 1, '甲'), (2, 100, 1, '${longText}'), (3, 100, 1, '丁'), (4, 101, 1, '提问之后');`)
     }],
     ['message/message_1.db', db => {
       db.exec(`CREATE TABLE Name2Id (user_name TEXT);
@@ -114,6 +118,8 @@ async function buildFixture(parent) {
         local_type INTEGER, message_content TEXT, real_sender_id INTEGER)`)
       const insert = db.prepare(`INSERT INTO ${secondTable} VALUES (?, ?, 1, ?, 1)`)
       for (const size of [99, 100, 101]) insert.run(size - 98, size, '字'.repeat(size))
+      db.exec(`CREATE TABLE ${contextTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER, local_type INTEGER, message_content TEXT);
+        INSERT INTO ${contextTable} VALUES (1, 100, 1, '乙'), (2, 100, 1, '丙'), (3, 100, 1, '戊');`)
     }],
     ['sns/sns.db', db => {
       db.exec('CREATE TABLE SnsTimeLine (tid INTEGER PRIMARY KEY, user_name TEXT, content BLOB); CREATE TABLE SnsIgnoredDataItem (tid INTEGER)')
@@ -323,7 +329,9 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.equal(initialize.result.protocolVersion, protocolVersion)
   }
   const list = await (await rpc(base, 'tools/list')).json()
-  assert.deepEqual(list.result.tools.map(tool => tool.name), ['query_group_history', 'query_group_member_history', 'query_group_message'])
+  assert.deepEqual(list.result.tools.map(tool => tool.name), [
+    'query_group_history', 'query_group_member_history', 'query_group_message', 'query_group_context',
+  ])
   for (const tool of list.result.tools.slice(0, 2)) {
     assert.equal(tool.inputSchema.properties.preview_chars.default, 100)
     assert.equal(tool.inputSchema.properties.full_text.default, false)
@@ -416,6 +424,32 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
       { message_id: '../message_0:1' }, { message_id: 'message_0:9223372036854775808' }]) {
       assert.match((await call(args)).content[0].text, /^422/)
     }
+  })
+  await t.test('MCP locates the quote by its group and orders same-second context across shards', async () => {
+    const scope = { account_ref: selected.account_ref, group_id: contextGroup, message_id: 'message_0:2', end_ms: 101000 }
+    const call = async options => (await (await rpc(base, 'tools/call', {
+      name: 'query_group_context', arguments: { ...scope, ...options },
+    })).json()).result
+    const result = await call({})
+    const { item, before, after } = result.structuredContent
+    assert.equal(item.text, longText)
+    assert.equal(item.text_truncated, false)
+    assert.deepEqual(before.map(row => row.text), ['甲', '乙'])
+    assert.deepEqual(after.map(row => row.text), ['丙', '丁', '戊'])
+    assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent)
+    const adjacent = (await call({ message_id: 'message_1:2', before: 1, after: 1 })).structuredContent
+    assert.equal(adjacent.before[0].messageId, scope.message_id)
+    assert.equal(adjacent.before[0].text_truncated, true)
+    assert.deepEqual(adjacent.after.map(row => row.text), ['丁'])
+    const oldest = (await call({ before: 100, after: 0 })).structuredContent
+    assert.deepEqual(oldest.after, [])
+    assert.deepEqual(oldest.before, before)
+    for (const args of [{ before: 91 }, { before: -1 }, { after: 11 }, { after: null }, { end_ms: null }]) {
+      assert.match((await call(args)).content[0].text, /^422/)
+    }
+    assert.match((await call({ account_ref: 'f'.repeat(24) })).content[0].text, /^409/)
+    assert.match((await call({ group_id: secondGroup, message_id: 'message_0:4' })).content[0].text, /^404/)
+    assert.match((await call({ end_ms: 100000 })).content[0].text, /^404/)
   })
   await t.test('both MCP history tools reject invalid preview options', async () => {
     for (const name of ['query_group_history', 'query_group_member_history']) {

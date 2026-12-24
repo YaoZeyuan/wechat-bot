@@ -1,6 +1,13 @@
 import { requestDshService, watchDshService } from './dshService'
 
-export type AgentInput = { accountRef: string; groupId: string; memberId: string; memberName: string; text: string }
+export type AgentInput = {
+  accountRef: string
+  groupId: string
+  memberId: string
+  memberName: string
+  text: string
+  quotedMessageId?: string
+}
 export type AgentEvent = {
   seq: number
   phase: string

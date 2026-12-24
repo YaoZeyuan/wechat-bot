@@ -513,7 +513,7 @@ export class SqlcipherReader {
   }
 
   history(sessionId: string, options: {
-    limit: number; offset: number; before?: CursorPosition
+    limit: number; offset: number; before?: CursorPosition; after?: CursorPosition
     message?: { shard: string; localId: bigint }
     memberId?: string; startSeconds?: number; endSeconds?: number
     mediaRows?: Map<string, { localId: bigint; type: number; stamp: bigint; content: unknown; alternate?: unknown; packed: unknown }>
@@ -521,6 +521,7 @@ export class SqlcipherReader {
   }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
     const target = options.offset + options.limit + 1
+    const order = options.after ? 'ASC' : 'DESC'
     const queryStarted = performance.now()
     const gathered: Array<{ row: Row; position: CursorPosition }> = []
     const quoteShards: Array<{ name: string; fields: string; join: string }> = []
@@ -543,9 +544,13 @@ export class SqlcipherReader {
           conditions.push('m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)')
           parameters.push(options.memberId)
         }
-        if (options.before) {
-          const [ordering, id, lastShard] = options.before
-          conditions.push(`(${seq}, m.local_id) ${stem < lastShard ? '<=' : '<'} (?, ?)`)
+        const cursor = options.after ?? options.before
+        if (cursor) {
+          const [ordering, id, lastShard] = cursor
+          // Equal sequences and local IDs in another shard are ordered by the shard name.
+          const comparison = options.after ? '>' : '<'
+          const includeTie = options.after ? stem > lastShard : stem < lastShard
+          conditions.push(`(${seq}, m.local_id) ${comparison}${includeTie ? '=' : ''} (?, ?)`)
           parameters.push(ordering, id)
         }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
@@ -554,7 +559,7 @@ export class SqlcipherReader {
         const sql = `
           SELECT ${fields}${mediaFields}
           FROM "${table}" m ${senderJoin} ${where}
-          ORDER BY ${seq} DESC, m.local_id DESC LIMIT ?
+          ORDER BY ${seq} ${order}, m.local_id ${order} LIMIT ?
         `
         const bindings = [...parameters, target]
         return readBusinessSql(sql, bindings, () => db.prepare<Value[], Row>(sql).safeIntegers(true).all(...bindings),
@@ -565,7 +570,7 @@ export class SqlcipherReader {
           }))
       })
       for (const row of rows) gathered.push({ row, position: [intField(row.sort_seq), intField(row.local_id), stem] })
-      gathered.sort((a, b) => comparePositions(b.position, a.position))
+      gathered.sort((a, b) => options.after ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
       if (gathered.length > target) gathered.length = target
     }
     const page = gathered.slice(options.offset, options.offset + options.limit)

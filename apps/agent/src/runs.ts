@@ -22,22 +22,28 @@ function text(value: unknown, label: string, max: number) {
 }
 
 function simulation(input: Record<string, unknown>): Simulation {
+  const quotedMessageId = input.quotedMessageId == null ? undefined : text(input.quotedMessageId, '引用消息 ID', 64)
+  if (quotedMessageId && !/^(?:biz_)?message_\d{1,10}:(?:0|-?[1-9]\d{0,18})$/.test(quotedMessageId)) {
+    throw new Error('请从当前群的消息预览里选择引用')
+  }
   const accountRef = text(input.accountRef, '账号', 24)
   const groupId = text(input.groupId, '群', 256)
   if (!/^[a-f0-9]{24}$/.test(accountRef) || !groupId.endsWith('@chatroom')) throw new Error('请选择当前账号和群聊')
   return {
-    accountRef, groupId, memberId: text(input.memberId, '提问者 ID', 256),
+    accountRef, groupId, quotedMessageId, memberId: text(input.memberId, '提问者 ID', 256),
     memberName: text(input.memberName, '群成员名', 256), text: text(input.text, '提问', 4000),
     sessionId: input.sessionId ? text(input.sessionId, 'DSH 会话', 256) : undefined,
   }
 }
 
 async function ensureSkills(directory: string) {
-  // Seed only a new directory. A user may intentionally remove all installed skills.
-  if (await mkdir(directory, { recursive: true })) {
-    const target = join(directory, 'member-review')
-    await mkdir(target, { recursive: true })
-    await copyFile(fileURLToPath(new URL('./skills/member-review/SKILL.md', import.meta.url)), join(target, 'SKILL.md'))
+  // Upgrade existing installations without replacing edited or removed SKILL.md files.
+  const fresh = await mkdir(directory, { recursive: true })
+  for (const name of fresh ? ['member-review', 'verification'] : ['verification']) {
+    const target = join(directory, name)
+    if (await mkdir(target, { recursive: true })) {
+      await copyFile(fileURLToPath(new URL('./skills/' + name + '/SKILL.md', import.meta.url)), join(target, 'SKILL.md'))
+    }
   }
 }
 

@@ -20,6 +20,7 @@ export interface Simulation {
   memberId: string
   memberName: string
   text: string
+  quotedMessageId?: string
   sessionId?: string
 }
 
@@ -28,5 +29,9 @@ export interface RunInput extends Simulation {
   skillDir: string
   now: number
   recent: unknown[]
+  loadEarlier?: (signal: AbortSignal) => Promise<unknown[]>
+  quote?: { type: string; [key: string]: unknown }
+  image?: { data: Buffer; mediaType: string }
+  canVerifyMessage?: (ref: unknown) => boolean
   tools: AgentTool[]
 }
