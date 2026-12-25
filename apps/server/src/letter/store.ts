@@ -11,6 +11,8 @@ export type Summary = {
   scopeCount: number; excludedCount: number; batches: number; read: number; months: number[]
   gaps: string[]; coverage: Record<string, number>; letter?: string; refs?: string[]
   scanned: number; indexed: number; totalBatches: number; scannedSessions: number
+  selectedCount?: number; elapsedMs?: number; budgetMs?: number; sampled?: boolean
+  currentSession?: number; localFallback?: boolean; recentRate?: number
 }
 export type Note = { kind: string; title: string; text: string; refs: string[]; next?: string }
 export type Page = { items: LetterMessage[]; next?: string }
@@ -20,6 +22,10 @@ export type Job = {
   followUp?: { searches?: { terms: string[]; month?: number }[]; expand?: string[]; openNotes?: string[] }
   plan?: string; handoff?: string; draft?: string
   review?: string; readingChars: number; unknown: number; placeholders: number
+  rotation?: Array<{ session: number; cursor: string }>
+  stopReading?: boolean; turnMs?: number; consecutiveTimeouts?: number
+  sessionPages?: number; rateStart?: number; rateCount?: number
+  maxVisited?: number
 }
 
 function monthOf(time: number) {
@@ -54,6 +60,7 @@ export class LetterStore {
       );
       CREATE INDEX IF NOT EXISTS letter_batch ON material(job,batch);
       CREATE INDEX IF NOT EXISTS letter_month ON material(job,month,session,stamp);
+      CREATE INDEX IF NOT EXISTS letter_selection ON material(job,month);
     `)
     const interrupted = this.db.prepare("SELECT id,account FROM letters WHERE json_extract(summary,'$.status')='running'").all()
     for (const row of interrupted) {
@@ -146,6 +153,12 @@ export class LetterStore {
     if (row) return { ...JSON.parse(String(row.data)), ref }
   }
 
+  drafts(job: Job): Note[] {
+    return this.db.prepare(`SELECT data FROM events WHERE job=? AND type='note'
+      AND json_extract(data,'$.kind') IN ('revise','draft') ORDER BY seq DESC LIMIT 2`)
+      .all(job.summary.id).map(row => JSON.parse(String(row.data)))
+  }
+
   directory(job: Job, filter?: string) {
     const condition = filter ? "AND instr(data, ?) > 0" : ''
     return this.db.prepare(`SELECT ref, label AS title, json_extract(data,'$.kind') AS kind,
@@ -182,7 +195,9 @@ export class LetterStore {
       if (!changes || batch === null || (Number(message.part) > 1)) continue
       summary.indexed++
       summary.coverage[month] = (summary.coverage[month] ?? 0) + 1
-      summary.months = Object.keys(summary.coverage).map(date => Number(date.slice(5))).sort((a, b) => a - b)
+      if (summary.coverage[month] === 1) {
+        summary.months = Object.keys(summary.coverage).map(date => Number(date.slice(5))).sort((a, b) => a - b)
+      }
     }
   }
 
@@ -191,9 +206,21 @@ export class LetterStore {
       .all(job.summary.id, batch).map(row => JSON.parse(String(row.data)))
   }
 
+  // Choose a complete first-person quote even if the first few rooms had only media.
+  quote(job: Job, first = 0, month?: string): LetterMessage | undefined {
+    const query = this.db.prepare(`SELECT data FROM material WHERE job=? AND batch>=?
+      ${month ? 'AND month=?' : ''}
+      AND length(trim(body)) BETWEEN 1 AND 180 AND json_extract(data,'$.mine')=1
+      AND json_extract(data,'$.source') IN ('原话','引用回复正文')
+      AND json_extract(data,'$.parts') IS NULL AND NOT coalesce(json_extract(data,'$.truncated'),0)
+      ORDER BY batch>0 DESC, length(trim(body))>=6 DESC, stamp LIMIT 1`)
+    const row = query.get(job.summary.id, first, ...month ? [month] : [])
+    if (row) return JSON.parse(String(row.data))
+  }
+
   // Spread samples over conversations before allowing a busy chat to take a second slot.
   sample(job: Job, month: string, count: number) {
-    return this.db.prepare(`SELECT ref FROM material WHERE job=? AND month=? AND batch IS NOT NULL
+    return this.db.prepare(`SELECT ref FROM material WHERE job=? AND month=? AND batch>0
       ORDER BY row_number() OVER (PARTITION BY session ORDER BY stamp,ref), stamp,ref LIMIT ?`)
       .all(job.summary.id, month, count).map(row => this.source(job, String(row.ref))!)
   }

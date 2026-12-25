@@ -8,10 +8,11 @@ import { boundedInt, boundedText, record, ReaderError } from '../shared/input.js
 import { LetterMaterial, type LetterMessage } from './material.js'
 import { LetterStore, type Job, type Scope } from './store.js'
 import { LetterWriter, present, type Ask } from './writer.js'
+import { HOUR } from './budget.js'
 
 type Reader = ReturnType<ReaderState['selected']>
 type View = { account: string; year: number; scope: Scope; model: string }
-type Active = { account: string; id: string; abort: AbortController; done: Promise<void> }
+type Active = { account: string; id: string; abort: AbortController; done: Promise<void>; elapsed: () => number }
 type Library = {
   sessions(reader: Reader): Scope['sessions']
   create(reader: Reader, scope: Scope): Pick<LetterMaterial, 'batch' | 'context'>
@@ -31,7 +32,8 @@ export class LetterTasks {
 
   constructor(private readonly store: LetterStore,
     private readonly readers: Pick<ReaderState, 'selected'> & Partial<Pick<ReaderState, 'onSelectionChanged'>>,
-    private readonly ask: Ask, private readonly books: Library = library) {
+    private readonly ask: Ask, private readonly books: Library = library,
+    private readonly now = () => performance.now()) {
     this.unsubscribe = readers.onSelectionChanged?.(() => {
       this.views.clear()
       this.active?.abort.abort()
@@ -48,6 +50,10 @@ export class LetterTasks {
     const name = await this.ask({ phase: 'model' }, AbortSignal.timeout(6000))
     if (!name.trim()) throw new ReaderError(409, '请先在 DSH 中选择默认模型')
     return name
+  }
+
+  private progress(task: Job['summary']) {
+    if (this.active?.id === task.id && task.status === 'running') task.elapsedMs = this.active.elapsed()
   }
 
   private async preview(account: string, year: number) {
@@ -104,6 +110,7 @@ export class LetterTasks {
     const { action } = input
     if (action === 'list') {
       const items = this.store.list(account)
+      for (const task of items) this.progress(task)
       for (const task of items) if (task.id === this.writeFailure) {
         task.status = 'failed'
         task.error = '未能保存本轮进度，请检查数据目录或磁盘空间后继续'
@@ -145,6 +152,7 @@ export class LetterTasks {
       const page = this.store.events(job, type, boundedInt(input.after ?? 0, '位置', 0, Number.MAX_SAFE_INTEGER),
         boundedInt(input.limit ?? 40, '页大小', 1, 100), input.ref == null ? undefined : boundedText(input.ref, '引用', 60),
         input.before == null ? undefined : boundedInt(input.before, '页尾', 1, Number.MAX_SAFE_INTEGER))
+      this.progress(job.summary)
       return { task: job.summary, ...page }
     }
     if (action === 'pause' && this.active?.id === id && this.active.account === account) {
@@ -173,18 +181,25 @@ export class LetterTasks {
   private launch(job: Job) {
     const abort = new AbortController()
     const id = job.summary.id
+    // Persist active time only. Pauses, machine restarts and time spent on an
+    // older build (which had no clock) must not consume this run's budget.
+    const carried = job.summary.elapsedMs ?? 0
+    const started = this.now()
+    const elapsed = () => carried + Math.round(this.now() - started)
+    job.summary.budgetMs = HOUR
+    job.summary.elapsedMs = carried
     this.writeFailure = undefined
-    const done = this.run(job, abort.signal).catch(() => {
+    const done = this.run(job, abort.signal, elapsed).catch(() => {
       // If even writing the failure status failed (for example a full disk),
       // leave the earlier SQLite checkpoint intact for recovery on restart.
       this.writeFailure = id
     }).finally(() => {
       if (this.active?.abort === abort) this.active = undefined
     })
-    this.active = { id, account: job.account, abort, done }
+    this.active = { id, account: job.account, abort, done, elapsed }
   }
 
-  private async run(job: Job, signal: AbortSignal) {
+  private async run(job: Job, signal: AbortSignal, elapsed: () => number) {
     const { account } = job
     try {
       const reader = this.reader(account)
@@ -192,16 +207,19 @@ export class LetterTasks {
         signal.throwIfAborted()
         if (this.reader(account) !== reader) throw new ReaderError(409, '账号资料已变化，请核对后继续')
       }
-      const writer = new LetterWriter(this.store, this.books.create(reader, job.scope), this.ask, check)
+      const writer = new LetterWriter(this.store, this.books.create(reader, job.scope), this.ask, check, elapsed)
       while (job.summary.status === 'running') {
         await yieldToServer()
         check()
+        job.summary.elapsedMs = elapsed()
         if (job.phase === 'scan') await writer.scan(job, signal)
         else await writer.write(job, signal)
       }
     } catch (error) {
       // A half-finished model turn must never move the persisted reading position.
       const saved = this.store.get(account, job.summary.id)!
+      saved.summary.elapsedMs = elapsed()
+      saved.summary.budgetMs = HOUR
       saved.summary.status = signal.aborted ? 'paused' : 'failed'
       saved.summary.error = signal.aborted ? undefined : reason(error)
       this.store.commit(saved, () => this.store.log(saved, signal.aborted ? '任务已暂停' : '本轮中断', {

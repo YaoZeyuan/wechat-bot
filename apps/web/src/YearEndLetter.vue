@@ -72,7 +72,7 @@ onUnmounted(stop)
           <select :value="creating ? '' : active" @change="active = ($event.target as HTMLSelectElement).value; creating = !active">
             <option v-if="creating" value="">新的一封</option>
             <option v-for="item in tasks" :key="item.id" :value="item.id">
-              {{ item.year }} 年 · {{ letterStatus[item.status] }} · {{ dateTime(item.startedAt) }}
+              {{ item.year }} 年 · {{ item.localFallback ? '本机短笺' : letterStatus[item.status] }} · {{ dateTime(item.startedAt) }}
             </option>
           </select>
         </label>

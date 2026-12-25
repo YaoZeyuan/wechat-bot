@@ -41,6 +41,7 @@ async function fetchPreview() {
   pending.value = 'preview'
   preview.value = undefined
   omitted.value.clear()
+  page.value = 0
   search.value = ''
   kind.value = 'all'
   clearSample()
@@ -109,7 +110,7 @@ async function begin() {
     if (!controller.signal.aborted) pending.value = ''
   }
 }
-watch(year, fetchPreview, { immediate: true })
+watch(year, fetchPreview, { immediate: true, flush: 'sync' })
 </script>
 
 <template>
@@ -170,16 +171,17 @@ watch(year, fetchPreview, { immediate: true })
         <dt>已排除</dt><dd>{{ omitted.size }} 个会话</dd>
         <dt>DSH 模型</dt><dd>{{ preview?.model || '等待确认' }}</dd>
       </dl>
-      <p>模型会分批读你发出的可读文字，结合昵称、备注、联系人描述和群资料，按需查看他人的回应与引用。使用远程模型时，这些内容将交给对应服务处理。</p>
+      <p>本机会从你的发言中挑选材料，降低活跃大群的权重，尽量保留少见但关键的对话。模型会结合昵称、备注、联系人描述和群资料，按需查看他人的回应与引用。使用远程模型时，这些内容将交给对应服务处理。</p>
       <button class="link" :disabled="!canSample" @click="showSample"><ConsoleIcon name="search" />{{ pending === 'sample' ? '正在读取…' : '预览本次输入样例' }}</button>
       <pre v-if="sample" tabindex="0">{{ sample }}</pre>
       <p v-if="sampleError" class="error" role="alert">{{ sampleError }}</p>
       <div class="confirm">
+        <p>累计运行上限为 1 小时，暂停期间停表。接近时限时会自动缩减阅读和改稿，必要时由本机用已保存的原话整理一封短笺。</p>
         <label class="consent"><input v-model="confirmed" type="checkbox" :disabled="!chosen || pending === 'start'">
           我已核对 {{ year }} 年的 {{ chosen }} 个会话，同意交给上述模型写信
         </label>
         <a-button type="primary" :loading="pending === 'start'" :disabled="!canStart" @click="begin">开始写信</a-button>
-        <p class="muted">{{ busy ? '已有任务正在写作，请稍后再开始。' : '写信可能需要较长时间和较多模型用量。开始后可离开页面，稍后回来私下阅读。' }}</p>
+        <p class="muted">{{ busy ? '已有任务正在写作，请稍后再开始。' : '可以先离开页面，稍后回来查看。意外中断时，从写信记录中继续。' }}</p>
       </div>
     </section>
   </div>

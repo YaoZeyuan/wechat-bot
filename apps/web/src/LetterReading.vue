@@ -14,10 +14,23 @@ const loading = ref(false)
 const completed = shallowRef<LetterTask>()
 const life = new AbortController()
 const amounts = computed(() => Object.entries(props.task.coverage ?? {}).sort(([a], [b]) => a.localeCompare(b)))
-const scanning = computed(() => props.task.scannedSessions < props.task.scopeCount)
+const scanning = computed(() => props.task.scannedSessions < props.task.scopeCount
+  && !props.task.selectedCount && !props.task.sampled && props.task.status !== 'completed')
+const selectedTotal = computed(() => props.task.selectedCount ?? props.task.indexed)
 const progress = computed(() => scanning.value
-  ? { done: props.task.scannedSessions, total: props.task.scopeCount, label: '已检查会话' }
-  : { done: props.task.batches, total: props.task.totalBatches, label: '已读批次' })
+  ? { done: props.task.scannedSessions, total: props.task.scopeCount, label: '本机已检查会话' }
+  : { done: props.task.read, total: selectedTotal.value, label: '模型已读本人发言' })
+const currentSession = computed(() => {
+  const { currentSession, scopeCount, scannedSessions, status } = props.task
+  if (!scanning.value || status !== 'running') return
+  return Math.min(scopeCount, currentSession ?? scannedSessions + 1)
+})
+const fallback = computed(() => props.task.localFallback || completed.value?.localFallback)
+function duration(ms: number) {
+  const seconds = Math.floor(ms / 1000)
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(value => String(value).padStart(2, '0')).join(':')
+}
 const count = (n: number) => n.toLocaleString('zh-CN')
 
 onUnmounted(() => life.abort())
@@ -55,7 +68,7 @@ watch(() => props.task.status, status => {
 <template>
   <section class="console-panel progress">
     <div class="state">
-      <h2>{{ task.year }} 年的信</h2>
+      <h2>{{ task.year }} 年的{{ fallback ? '本机短笺' : '信' }}</h2>
       <span class="badge" :class="task.status === 'failed' ? 'warn' : 'ok'">{{ letterStatus[task.status] }}</span>
       <span>{{ task.stage }}</span>
       <a-button v-if="task.status === 'running'" :loading="pending" @click="control('pause')">暂停</a-button>
@@ -63,16 +76,26 @@ watch(() => props.task.status, status => {
     </div>
     <p class="muted">{{ task.model }} · {{ dateTime(task.startedAt) }} 启动 · {{ dateTime(task.updatedAt) }} 更新</p>
     <p v-if="task.error" class="error" role="alert">{{ task.error }}</p>
+    <p v-if="task.status === 'paused' || task.status === 'failed'" class="muted">进度已保存在本机。继续后会接着处理，暂停期间不计入运行时间。</p>
     <p v-if="failure" class="error" role="alert">{{ failure }} <button v-if="task.status === 'completed'" class="link" @click="loadLetter">重读来信</button></p>
     <div class="stats">
+      <span v-if="task.elapsedMs != null && task.budgetMs">累计运行 <strong>{{ duration(task.elapsedMs) }} / {{ duration(task.budgetMs) }}</strong></span>
+      <span>本机已扫描候选 <strong>{{ count(task.scanned) }} 条</strong></span>
+      <span>已识别本人发言 <strong>{{ count(task.indexed) }} 条</strong></span>
+    </div>
+    <div class="stats material">
       <span>{{ progress.label }} <strong>{{ count(progress.done) }} / {{ count(progress.total) }}</strong></span>
-      <span>已读本人发言 <strong>{{ count(task.read) }} / {{ count(task.indexed) }}</strong></span>
-      <span>有记录的月份 <strong>{{ task.months.length }}</strong></span>
+      <span v-if="currentSession">正在检查第 {{ count(currentSession) }} 个会话</span>
+      <span v-if="!scanning && task.selectedCount != null">本机入选 <strong>{{ count(task.selectedCount) }} 条</strong></span>
+      <span v-if="!scanning && task.totalBatches">已读批次 <strong>{{ count(task.batches) }} / {{ count(task.totalBatches) }}</strong></span>
     </div>
     <progress v-if="progress.total" :max="progress.total" :value="progress.done" :aria-label="progress.label" />
+    <p v-if="fallback" class="fallback" role="status">本机短笺 · 模型未能按时成稿，本机用已保存的聊天原话整理了这份短笺。</p>
+    <p v-else-if="task.budgetMs && task.status === 'running'" class="muted">暂停期间不计时。接近时限时会自动缩减阅读和改稿，必要时由本机用已保存的材料整理短笺。</p>
     <details class="coverage">
-      <summary>资料覆盖和缺口 · 纳入 {{ task.scopeCount }} 个会话，排除 {{ task.excludedCount }} 个会话<span v-if="task.gaps.length">，{{ task.gaps.length }} 项提示</span></summary>
-      <p class="muted">本机已检查 {{ count(task.scanned) }} 条记录，以下按月列出已识别的本人发言。</p>
+      <summary>资料覆盖和缺口 · {{ task.months.length }} 个月有记录<span v-if="task.sampled"> · 精选阅读</span><span v-if="task.gaps.length"> · {{ task.gaps.length }} 项提示</span></summary>
+      <p class="muted">纳入 {{ count(task.scopeCount) }} 个会话，排除 {{ count(task.excludedCount) }} 个。已检查 {{ count(task.scannedSessions) }} 个会话。以下按月列出本机已识别的本人发言。</p>
+      <p v-if="task.sampled" class="muted">写信时精选了部分发言。活跃大群的权重降低，尽量保留只出现过几次的重要对话。月表包含未入选的记录。</p>
       <dl><div v-for="[month, n] in amounts" :key="month"><dt>{{ month }}</dt><dd>{{ count(n) }} 条</dd></div></dl>
       <ul v-if="task.gaps.length"><li v-for="(gap, i) in task.gaps" :key="i">{{ gap }}</li></ul>
       <p v-else class="muted">当前已处理范围内暂无缺口记录。</p>
@@ -107,6 +130,8 @@ h2 { margin: 0; }
 .state .arco-btn { margin-left: auto; }
 .stats { color: var(--console-muted); font-size: 13px; column-gap: 28px; margin-top: 16px; }
 .stats strong { color: var(--console-ink); font-weight: 600; margin-left: 4px; font-variant-numeric: tabular-nums; }
+.material { margin-top: 6px; }
+.fallback { background: var(--console-canvas); padding: 10px 12px; border-left: 3px solid var(--console-accent); font-size: 13px; }
 progress { display: block; width: 100%; height: 7px; border: none; accent-color: var(--console-accent); margin-top: 9px; }
 .coverage { margin-top: 14px; font-size: 13px; }
 .coverage ul { color: #854f0b; padding-inline-start: 22px; }

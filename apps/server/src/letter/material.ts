@@ -21,7 +21,12 @@ export interface LetterMessage {
 
 const BATCH_CHARS = 12_000
 const PART_CHARS = 2_000
-const ROWS = 100
+const ROWS = 1_000
+const MAX_PAGES = 8
+const PAGE_BYTES = 256 * 1024
+const PROFILE_MENTIONS = 8
+type Page = ReturnType<SqlcipherReader['history']>
+type BufferedPage = { page: Page; index: number; cursor: string; pending?: LetterMessage[] }
 const SERVICES = new Set(['filehelper', 'weixin', 'brandsessionholder', 'brandservicesessionholder',
   'fmessage', 'helper_entry', 'floatbottle', 'medianote', 'newsapp', 'notification_messages',
   'qmessage', 'qqmail', 'weixinreminder'])
@@ -48,6 +53,21 @@ function splitText(text: string) {
     start = end
   }
   return parts
+}
+
+function brief(value?: string) {
+  if (!value) return
+  // A profile may contain an unexpectedly long address or a multi-line note.
+  // Bound model metadata separately from the complete text of the speaker.
+  if (value.length <= 180 && !/[\x00-\x1f\uD800-\uDFFF]/u.test(value)) return value
+  const clean = value.replace(/[\x00-\x1f\uD800-\uDFFF]/gu, ' ')
+  if (clean.length <= 180) return clean
+  const end = /[\uD800-\uDBFF]/.test(clean[179]!) ? 179 : 180
+  return clean.slice(0, end) + '…'
+}
+
+function mentioned(row: Message) {
+  return [...new Set(row.mentioned_user_ids.filter(id => id && id !== 'notify@all'))]
 }
 
 function forwardedText(rows: Forwarded[]): string[] {
@@ -103,6 +123,10 @@ export class LetterMaterial {
   private readonly sessions: Map<string, Session>
   private readonly owner: string
   private readonly bounds: { startSeconds: number; endSeconds: number }
+  // Eviction affects throughput only. The persisted cursor is sufficient to
+  // resume the same account, session, time range and part after a restart.
+  private readonly pages = new Map<string, BufferedPage>()
+  private readonly pageLimits = new Map<string, number>()
 
   constructor(private readonly reader: SqlcipherReader, private readonly scope: Scope) {
     this.sessions = new Map(scope.sessions.map(row => [row.id, row]))
@@ -116,7 +140,9 @@ export class LetterMaterial {
     const owner = reader.ownerUsername()
     let offset = 0
     while (true) {
-      const page = reader.conversations('', 'all', offset, 500)
+      // conversations() starts at the head and resolves contacts up to offset.
+      // Request the whole local list once instead of repeatedly walking it.
+      const page = reader.conversations('', 'all', offset, Number.MAX_SAFE_INTEGER)
       for (const { id, name, kind } of page.items) {
         if (!id || id === owner || SERVICES.has(id) || id.startsWith('gh_') || id.startsWith('fake_') || id.startsWith('@')) continue
         if (kind !== 'private' && kind !== 'group') continue
@@ -155,12 +181,13 @@ export class LetterMaterial {
     const { text, source } = body(row)
     const pieces = splitText(text || '[正文缺失]')
     const sender = row.sender.username
-    const mentions = [...new Set(row.mentioned_user_ids.filter(id => id && id !== 'notify@all'))]
+    const mentions = mentioned(row)
     const base = {
       sessionId: session.id, messageId: row.messageId, mine: this.mine(row), time: row.timestampMs,
       localTime: localTime(row.timestampMs), kind: row.kind, source,
       author: row.is_system_notice ? '系统' : sender ? this.person(sender) : null,
-      ...(mentions.length ? { mentions: mentions.map(id => this.person(id)) } : {}),
+      ...(mentions.length ? { mentions: mentions.slice(0, PROFILE_MENTIONS).map(id => this.person(id)) } : {}),
+      ...(mentions.length > PROFILE_MENTIONS ? { mentionsOmitted: mentions.length - PROFILE_MENTIONS } : {}),
       ...(row.mentioned_user_ids.includes('notify@all') ? { mentionAll: true } : {}),
     }
     return pieces.map((part, index): LetterMessage => ({
@@ -175,7 +202,7 @@ export class LetterMaterial {
     const ids = new Set<string>([session.id])
     for (const { row } of selected) {
       if (row.sender.username && !row.is_system_notice) ids.add(row.sender.username)
-      for (const id of row.mentioned_user_ids) if (id && id !== 'notify@all') ids.add(id)
+      for (const id of mentioned(row).slice(0, PROFILE_MENTIONS)) ids.add(id)
     }
     let profiles: ReturnType<SqlcipherReader['contacts']> = new Map()
     try { profiles = this.reader.contacts([...ids], group ? session.id : undefined) }
@@ -184,11 +211,11 @@ export class LetterMaterial {
     const contact = profiles.get(session.id)
     const conversation = {
       ref: this.id('C', session.id), kind: session.kind,
-      ...(group ? { title: contact?.original_name || (session.name === session.id ? undefined : session.name),
-        currentRemark: contact?.remark || undefined } : { peer: this.person(session.id) }),
+      ...(group ? { title: brief(contact?.original_name || (session.name === session.id ? undefined : session.name)),
+        currentRemark: brief(contact?.remark) } : { peer: this.person(session.id) }),
     }
     return selected.map(({ row, item }) => {
-      const related = new Set(row.mentioned_user_ids)
+      const related = new Set(mentioned(row).slice(0, PROFILE_MENTIONS))
       if (!group) related.add(session.id)
       if (row.sender.username && !row.is_system_notice) related.add(row.sender.username)
       const people: Record<string, Profile> = {}
@@ -196,10 +223,10 @@ export class LetterMaterial {
         if (!id || id === 'notify@all') continue
         const p = profiles.get(id)
         people[this.person(id)] = {
-          nickname: p?.original_name || undefined,
-          currentRemark: p?.remark || undefined,
-          currentDescription: notes.get(id),
-          currentGroupNickname: group && p?.group_nickname || undefined,
+          nickname: brief(p?.original_name),
+          currentRemark: brief(p?.remark),
+          currentDescription: brief(notes.get(id)),
+          currentGroupNickname: group ? brief(p?.group_nickname) : undefined,
         }
       }
       return { ...item, conversation, people }
@@ -217,23 +244,46 @@ export class LetterMaterial {
       throw new ReaderError(422, '岁末来信阅读位置无效')
     }
     let after = !position || position === '0' ? undefined : decodeCursor(position, scope)
-    const page = this.reader.history(sessionId, { ...this.bounds, limit: ROWS, offset: 0, ascending: true, after })
-    let scanned = 0, chars = 0, unknown = 0, placeholders = 0
+    const scan = { byteLimit: PAGE_BYTES, countUnknown: !cursor, unknown: 0 }
+    const cached = this.pages.get(sessionId)
+    this.pages.delete(sessionId)
+    const buffered = cached?.cursor === cursor ? cached : undefined
+    const page = buffered?.page ?? this.reader.history(sessionId, {
+      ...this.bounds, memberId: this.owner, letterScan: scan, limit: this.pageLimits.get(sessionId) ?? ROWS,
+      offset: 0, ascending: true, after,
+    })
+    let scanned = scan.unknown, chars = 0, unknown = scan.unknown, placeholders = 0
     const selected: Array<{ row: Message; item: LetterMessage }> = []
     const finish = (more: boolean) => {
       const next = more ? (after ? encodeCursor(after, scope) : '0') + '.' + part : undefined
       const gaps = [unknown ? `${unknown} 条消息缺少发送者` : '', placeholders ? `${placeholders} 条本人消息仅有类型占位` : ''].filter(Boolean)
       return { items: this.describe(session, selected), scanned, next, ...(gaps.length ? { gaps } : {}) }
     }
-    for (const [index, row] of page.items.entries()) {
+    for (let index = buffered?.index ?? 0; index < page.items.length; index++) {
+      const row = page.items[index]!
       if (this.allowed(row)) {
         if (!row.sender.username && !row.is_system_notice) unknown++
         if (this.mine(row)) {
-          const pieces = this.parts(session, row)
+          const pieces = buffered?.index === index && buffered.pending ? buffered.pending : this.parts(session, row)
           if (part >= pieces.length) throw new ReaderError(409, '续读时原消息内容已变化')
           for (; part < pieces.length; part++) {
             const item = pieces[part]!
-            if (chars + item.text.length > BATCH_CHARS) return finish(true)
+            if (chars + item.text.length > BATCH_CHARS) {
+              const result = finish(true)
+              if (this.pages.size >= MAX_PAGES) {
+                const oldest = this.pages.keys().next().value!
+                // The scheduler gives a busy chat two slices per turn. If there
+                // are more active chats than cache slots, budget the next cold
+                // read for about two slices instead of repeatedly reading the tail.
+                const previous = this.pages.get(oldest)!
+                const chars = previous.page.items.reduce((sum, message) => sum + message.text.length, 0)
+                this.pageLimits.set(oldest, Math.min(ROWS, Math.max(1,
+                  Math.ceil(2 * BATCH_CHARS * previous.page.items.length / Math.max(1, chars)))))
+                this.pages.delete(oldest)
+              }
+              this.pages.set(sessionId, { page, index, pending: pieces, cursor: result.next! })
+              return result
+            }
             selected.push({ row, item })
             chars += item.text.length
             if (item.source === '占位') placeholders++

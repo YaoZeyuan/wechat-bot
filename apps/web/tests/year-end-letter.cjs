@@ -104,6 +104,74 @@ test('changing the scope clears the input sample, preview token and exclusions s
   ])
 })
 
+test('a rapid year change discards the previous sample, page and consent, then ignores stale previews', async t => {
+  const requests = []
+  const request = async (_, action, body, signal) => new Promise(resolve => {
+    requests.push({ action, year: body.year, signal, resolve })
+  })
+  const scope = component(t, 'LetterScope.vue', { accountRef: account, busy: false }, request,
+    '{year,page,confirmed,sample,showSample,canStart,preview,chosen}')
+  const current = scope.year.value
+  const fixture = (year, count) => ({
+    model: 'fixture', scopeToken: String(year),
+    sessions: Array.from({ length: count }, (_, n) => ({ kind: 'private', name: '测试' + n, id: String(n) })),
+  })
+  requests[0].resolve(fixture(current, 90))
+  await tick()
+  scope.page.value = 2
+  scope.confirmed.value = true
+  assert.equal(scope.canStart.value, true)
+  const staleSample = scope.showSample()
+  scope.year.value = current - 1
+  assert.equal(requests[1].signal.aborted, true)
+  assert.equal(scope.page.value, 0)
+  assert.equal(scope.confirmed.value, false)
+  assert.equal(scope.canStart.value, false)
+  scope.year.value = current - 2
+  assert.equal(requests[2].signal.aborted, true)
+  assert.equal(requests[3].year, current - 2)
+  requests[3].resolve(fixture(current - 2, 8))
+  await tick()
+  requests[1].resolve({ sample: '过期记录' })
+  requests[2].resolve(fixture(current - 1, 19))
+  await staleSample
+  await tick()
+  assert.equal(scope.preview.value.scopeToken, String(current - 2))
+  assert.equal(scope.chosen.value, 8)
+  assert.equal(scope.sample.value, '')
+  assert.equal(scope.canStart.value, false)
+})
+
+test('letter progress separates local candidates, selected material and model reading across sessions and pauses', async t => {
+  const task = vue.reactive({
+    id, status: 'running', scopeCount: 44, scannedSessions: 7, currentSession: 8, scanned: 12578,
+    indexed: 702, read: 0, elapsedMs: 754000, budgetMs: 3600000,
+  })
+  const page = component(t, 'LetterReading.vue', { accountRef: account, task }, async () => ({ task }),
+    '{duration,scanning,currentSession,progress,fallback}')
+  assert.equal(page.duration(task.elapsedMs), '00:12:34')
+  assert.equal(page.duration(task.budgetMs), '01:00:00')
+  assert.equal(page.currentSession.value, 8)
+  assert.equal(page.progress.value.done, 7)
+  assert.equal(page.progress.value.total, 44)
+  task.status = 'paused'
+  assert.equal(page.currentSession.value, undefined)
+  Object.assign(task, { selectedCount: 161, sampled: true, status: 'running', read: 26 })
+  assert.equal(page.scanning.value, false)
+  assert.equal(page.progress.value.done, 26)
+  assert.equal(page.progress.value.total, 161)
+  assert.equal(page.currentSession.value, undefined)
+  task.status = 'completed'
+  task.localFallback = true
+  assert.equal(page.fallback.value, true)
+  await tick()
+  const older = { ...task, selectedCount: undefined, sampled: undefined, localFallback: undefined }
+  const previous = component(t, 'LetterReading.vue', { accountRef: account, task: older }, async () => ({ task: older }),
+    '{progress,fallback}')
+  assert.equal(previous.progress.value.total, 702)
+  assert.equal(!!previous.fallback.value, false)
+})
+
 test('select all and clear act across filtered pages and both invalidate the sample and consent', async t => {
   const sessions = Array.from({ length: 3000 }, (_, i) => ({
     name: '示例 ' + i, id: 'chat-' + i, kind: i % 2 ? 'group' : 'private',

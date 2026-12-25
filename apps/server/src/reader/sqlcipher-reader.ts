@@ -516,6 +516,9 @@ export class SqlcipherReader {
     limit: number; offset: number; before?: CursorPosition; after?: CursorPosition; ascending?: boolean
     message?: { shard: string; localId: bigint }
     memberId?: string; startSeconds?: number; endSeconds?: number; primaryTypes?: number[]
+    // Private year-end scan only. Resolve profiles later for the selected
+    // speakers and defer original quote lookup until a context is requested.
+    letterScan?: { byteLimit: number; countUnknown: boolean; unknown: number }
     mediaRows?: Map<string, { localId: bigint; type: number; stamp: bigint; content: unknown; alternate?: unknown; packed: unknown }>
     measure?: (step: string, started: number) => void
   }) {
@@ -525,18 +528,30 @@ export class SqlcipherReader {
     const order = ascending ? 'ASC' : 'DESC'
     const queryStarted = performance.now()
     const gathered: Array<{ row: Row; position: CursorPosition }> = []
+    const scan = options.memberId === undefined ? undefined : options.letterScan
+    let boundary: CursorPosition | undefined
     const quoteShards: Array<{ name: string; fields: string; join: string }> = []
     for (const shard of this.#messageShards(sessionId)) {
       const stem = shard.slice(0, -3)
       const rows = this.open(`message/${shard}`, db => {
         if (!tableExists(db, table)) return []
         const columns = selectedColumns(db, table)
-        const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, !!tableExists(db, 'Name2Id'))
-        if (columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
+        const names = !!tableExists(db, 'Name2Id') && (!scan || selectedColumns(db, 'Name2Id').has('user_name'))
+        const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, names)
+        if (!scan && columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
         // Other shards may still supply the original text of a quoted message.
         if (options.message && options.message.shard !== stem) return []
-        if (options.memberId !== undefined && !hasSenders) return []
         const { conditions, parameters } = messageDates(options)
+        if (scan?.countUnknown) {
+          // Filtering by sender skips both incomplete name mappings and old
+          // shards with no sender column. Count the gap once without reading
+          // the bodies of unknown or incoming messages.
+          const filters = [...conditions, '(m.local_type & 4294967295) NOT IN (10000,10002,570425393)']
+          if (hasSenders) filters.push("(n.user_name IS NULL OR n.user_name='')")
+          const sql = `SELECT count(*) AS count FROM "${table}" m ${senderJoin} WHERE ${filters.join(' AND ')}`
+          scan.unknown += db.prepare<Value[], { count: number }>(sql).get(...parameters)!.count
+        }
+        if (options.memberId !== undefined && !hasSenders) return []
         if (options.message) {
           conditions.push('m.local_id=?')
           parameters.push(options.message.localId)
@@ -567,7 +582,27 @@ export class SqlcipherReader {
           ORDER BY ${seq} ${order}, m.local_id ${order} LIMIT ?
         `
         const bindings = [...parameters, target]
-        return readBusinessSql(sql, bindings, () => db.prepare<Value[], Row>(sql).safeIntegers(true).all(...bindings),
+        return readBusinessSql(sql, bindings, () => {
+          const statement = db.prepare<Value[], Row>(sql).safeIntegers(true)
+          if (!scan) return statement.all(...bindings)
+          const result: Row[] = []
+          let bytes = 0
+          for (const row of statement.iterate(...bindings)) {
+            result.push(row)
+            for (const field of [row.message_content, row.message_source]) {
+              bytes += typeof field === 'string' ? Buffer.byteLength(field) : Buffer.isBuffer(field) ? field.byteLength : 0
+            }
+            if (bytes < scan.byteLimit || result.length >= target) continue
+            // Retain one lookahead so a page ending exactly at the byte budget
+            // can finish a small session without requesting a second page.
+            if (result.length > 1) {
+              const edge: CursorPosition = [intField(row.sort_seq), intField(row.local_id), stem]
+              if (!boundary || comparePositions(edge, boundary) < 0) boundary = edge
+              break
+            }
+          }
+          return result
+        },
           result => ({
             count: result.length, rows: result.slice(0, 100).map(row => ({
               local_id: row.local_id, create_time: row.create_time, local_type: row.local_type, sort_seq: row.sort_seq,
@@ -578,14 +613,17 @@ export class SqlcipherReader {
       gathered.sort((a, b) => ascending ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
       if (gathered.length > target) gathered.length = target
     }
-    const page = gathered.slice(options.offset, options.offset + options.limit)
+    // A byte-limited shard cannot release messages newer than its lookahead,
+    // even when another shard returned a full page.
+    const cutoff = boundary && gathered.findIndex(item => comparePositions(item.position, boundary!) >= 0)
+    const pageEnd = Math.min(options.offset + options.limit, cutoff !== undefined && cutoff >= 0 ? cutoff : target)
+    const page = gathered.slice(options.offset, pageEnd)
     const usernames = page.map(item => stringField(item.row.user_name)).filter(Boolean)
     const profilesStarted = performance.now()
-    let profiles: Map<string, Contact>
-    try {
-      profiles = this.contacts(usernames, sessionId.endsWith('@chatroom') ? sessionId : undefined)
-    } catch {
-      profiles = new Map()
+    let profiles = new Map<string, Contact>()
+    if (!scan && usernames.length) {
+      try { profiles = this.contacts(usernames, sessionId.endsWith('@chatroom') ? sessionId : undefined) }
+      catch { /* Message text still works without the contact profile. */ }
     }
     options.measure?.('sender_profiles', profilesStarted)
     const decodeStarted = performance.now()
@@ -622,12 +660,12 @@ export class SqlcipherReader {
           ? { username, display_name: profile.name, avatar_url: profile.avatar_url, original_name: profile.original_name,
               remark: profile.remark, wechat_id: profile.wechat_id, group_nickname: profile.group_nickname }
           : { username, display_name: username },
-        ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, lookupQuote, position[2].startsWith('biz_')),
+        ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, scan ? undefined : lookupQuote, position[2].startsWith('biz_')),
       }
     })
-    this.#nameForwardedSources(items)
+    if (!scan) this.#nameForwardedSources(items)
     options.measure?.('shard_query_decode', queryStarted + decodeStarted - profilesStarted)
-    return { items, has_more: gathered.length > options.offset + options.limit,
+    return { items, has_more: gathered.length > pageEnd,
       last: page.at(-1)?.position, positions: page.map(row => row.position) }
   }
 

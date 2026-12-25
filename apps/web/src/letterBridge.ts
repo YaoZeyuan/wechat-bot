@@ -22,6 +22,12 @@ export type LetterTask = {
   indexed: number
   totalBatches: number
   scannedSessions: number
+  currentSession?: number
+  selectedCount?: number
+  elapsedMs?: number
+  budgetMs?: number
+  sampled?: boolean
+  localFallback?: boolean
   months: number[]
   gaps: string[]
   error?: string

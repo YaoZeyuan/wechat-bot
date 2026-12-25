@@ -2,6 +2,8 @@ import { setImmediate as yieldToServer } from 'node:timers/promises'
 import { ReaderError } from '../shared/input.js'
 import type { LetterMaterial, LetterMessage } from './material.js'
 import { LetterStore, type Job, type Phase, type Note } from './store.js'
+import { selectReading } from './selection.js'
+import { FINISH_BY, SCAN_MS, maxBatches, nextPhase, remaining, timeoutOf } from './budget.js'
 
 export type Ask = (input: Record<string, unknown>, cancellation: AbortSignal) => Promise<string>
 interface Output {
@@ -66,12 +68,19 @@ export class LetterWriter {
     private readonly reader: Pick<LetterMaterial, 'batch' | 'context'>,
     private readonly ask: Ask,
     private readonly check: () => void,
+    private readonly elapsed: () => number,
   ) {}
 
   async scan(job: Job, signal: AbortSignal) {
     const { summary, scope } = job
+    if (this.elapsed() >= SCAN_MS) {
+      this.store.commit(job, () => this.endScan(job, true))
+      return
+    }
     const session = scope.sessions[job.session]
+    summary.currentSession = job.session + 1
     this.check()
+    const start = performance.now()
     const page = await this.reader.batch(session.id, job.cursor)
     signal.throwIfAborted()
     this.check()
@@ -98,31 +107,67 @@ export class LetterWriter {
         else if (gap.includes('发送者')) job.unknown += parseInt(gap) || 0
         else if (!summary.gaps.includes(gap)) summary.gaps.push(gap)
       }
+      summary.elapsedMs = this.elapsed()
+      const interval = summary.elapsedMs - (job.rateStart ?? 0)
+      if (interval >= 5000) {
+        summary.recentRate = Math.round((summary.scanned - (job.rateCount ?? 0)) * 1000 / interval)
+        job.rateStart = summary.elapsedMs
+        job.rateCount = summary.scanned
+      }
       if (page.items.length || page.gaps?.length) this.store.log(job, '读取本人发言', {
         tool: 'read_my_message_batch', session: session.name, position: job.session + 1,
-        scanned: page.scanned, items: page.items.length, gaps: page.gaps,
+        scanned: page.scanned, items: page.items.length, gaps: page.gaps, tookMs: Math.round(performance.now() - start),
       })
       job.cursor = page.next
-      if (page.next) return
-      summary.scannedSessions = ++job.session
-      if (job.session < scope.sessions.length) return
-      if (job.unknown) summary.gaps.push(job.unknown + ' 条缺少发送人')
-      if (job.placeholders) summary.gaps.push(job.placeholders + ' 条仅有媒体占位')
-      const missing = []
-      for (let m = 1; m <= new Date(scope.end - 1).getMonth() + 1; m++) {
-        if (!summary.months.includes(m)) missing.push(m)
-      }
-      if (missing.length) summary.gaps.push(missing.join('、') + ' 月没有可确认的本人发言')
-      this.store.log(job, '核对本地记录覆盖', { tool: 'query_my_conversations', coverage: summary.coverage, gaps: summary.gaps })
-      if (!summary.indexed) {
-        summary.status = 'failed'
-        summary.error = '该范围内没有可确认的本人发言，请重新选择年份或会话。'
-        summary.stage = '缺少材料'
+      // One very busy group must not monopolise the scan. Its continuation
+      // travels in the same transaction as this page's messages.
+      if (page.next) {
+        job.sessionPages = (job.sessionPages ?? 0) + 1
+        if (job.sessionPages < 2 || (job.session === scope.sessions.length - 1 && !job.rotation?.length)) return
+        job.rotation ??= []
+        job.rotation.push({ session: job.session, cursor: page.next })
+      } else summary.scannedSessions++
+      job.sessionPages = 0
+      job.maxVisited = Math.max(job.maxVisited ?? job.session, job.session)
+      if (job.maxVisited + 1 < scope.sessions.length) {
+        job.maxVisited++
+        job.session = job.maxVisited
+        delete job.cursor
+      } else if (job.rotation?.length) {
+        const continuation = job.rotation.shift()!
+        job.session = continuation.session
+        job.cursor = continuation.cursor
       } else {
-        job.phase = 'plan'
-        summary.stage = stages.plan
+        job.session = scope.sessions.length
+        this.endScan(job, false)
       }
     })
+  }
+
+  private endScan(job: Job, partial: boolean) {
+    const { summary, scope } = job
+    delete summary.currentSession
+    if (partial) {
+      summary.sampled = true
+      summary.gaps.push('本机整理达到时间预算，' + (scope.sessions.length - summary.scannedSessions) + ' 个会话还有未查记录')
+    }
+    if (job.unknown) summary.gaps.push(job.unknown + ' 条缺少发送人')
+    if (job.placeholders) summary.gaps.push(job.placeholders + ' 条仅有媒体占位')
+    const missing = []
+    for (let m = 1; m <= new Date(scope.end - 1).getMonth() + 1; m++) {
+      if (!summary.months.includes(m)) missing.push(m)
+    }
+    if (missing.length) summary.gaps.push(missing.join('、') + ' 月在已查范围内没有可确认的本人发言')
+    this.store.log(job, '核对本地记录覆盖', { tool: 'query_my_conversations', coverage: summary.coverage, gaps: summary.gaps })
+    if (!summary.indexed) {
+      summary.status = 'failed'
+      summary.error = partial ? '整理预算内未找到可确认的本人发言，请缩小范围再试。' : '该范围内没有可确认的本人发言，请重新选择年份或会话。'
+      job.session = scope.sessions.length
+      summary.stage = '缺少材料'
+    } else {
+      job.phase = 'plan'
+      summary.stage = '按月份和会话选择关键对话'
+    }
   }
 
   private samples(job: Job) {
@@ -139,7 +184,9 @@ export class LetterWriter {
     const store = this.store
     const rows = phase === 'read' ? store.batch(job, job.nextBatch) : []
     if (phase === 'read' && !rows.length) throw new ReaderError(409, '已保存的阅读批次缺失')
-    const samples = phase === 'plan' ? this.samples(job) : undefined
+    const needsSamples = phase === 'plan' || (!job.handoff && !rows.length)
+      || (!summary.batches && !job.draft && phase === 'final')
+    const samples = needsSamples ? this.samples(job) : undefined
     const batch = rows.length ? present(rows) : undefined
     const results = []
     for (const search of followUp?.searches ?? []) {
@@ -179,6 +226,8 @@ export class LetterWriter {
     })
     const material = {
       coverage: summary.coverage, gaps: summary.gaps, samples, batch, searchResults: results,
+      readingScope: { available: summary.indexed, selected: summary.selectedCount, alreadyRead: summary.read,
+        sampled: summary.sampled, checkedSessions: summary.scannedSessions, totalSessions: summary.scopeCount },
       context: [] as ReturnType<typeof present>[], batchNumber: job.nextBatch, totalBatches: summary.totalBatches,
     }
     if (samples) store.log(job, '按月份抽读全年', { tool: 'sample_my_exchanges', samples })
@@ -201,11 +250,16 @@ export class LetterWriter {
       signal.throwIfAborted()
       this.check()
       const source = fromRef(store, job, ref)
+      if (this.elapsed() > FINISH_BY - 5000) {
+        material.context.push(present([source], 500))
+        break
+      }
       const context = await this.reader.context(source.sessionId, source.messageId, ref)
       signal.throwIfAborted()
       this.check()
       const slice = present(context.length ? context : [source])
       if (size(input) + size(slice) > 79_000) {
+        if (!material.context.length) material.context.push(present([source], 500))
         store.log(job, '本轮补读达到输入上限', { ref, remaining: wanted.slice(wanted.indexOf(ref)) })
         break
       }
@@ -221,8 +275,96 @@ export class LetterWriter {
     return { input, rows }
   }
 
+  private finishFromEvidence(job: Job, reason = '达到写信时间预算') {
+    const { summary } = job
+    const draft = this.store.drafts(job).find(note =>
+      note.refs.some(ref => this.store.source(job, ref)?.mine))
+    const keepDraft = !!draft
+    const quotes: LetterMessage[] = []
+    if (!draft) {
+      for (const month of Object.keys(summary.coverage).sort()) {
+        const message = this.store.quote(job, 0, month)
+        if (message) quotes.push(message)
+      }
+    }
+    const refs = draft?.refs ?? quotes.map(m => m.ref)
+    const lines = quotes.map(message => {
+      const day = new Date(message.time)
+      return day.getMonth() + 1 + ' 月 ' + day.getDate() + ' 日，你说过「' + message.text.trim() + '」'
+    })
+    const text = draft?.text ?? [
+      '亲爱的你，', '在 ' + summary.year + ' 年的聊天里，我替你留下了这几句原话。',
+      ...lines, '希望再读到这些话的时候，你还记得那天和你说话的人，也记得当时的自己。',
+    ].join('\n\n')
+    this.check()
+    this.store.commit(job, () => {
+      summary.elapsedMs = this.elapsed()
+      if (!refs.length) {
+        summary.status = 'failed'
+        summary.stage = '缺少可核对的原话'
+        summary.error = '本次限时内没有可用于写信的本人文字，请调整会话范围后重试。'
+        return
+      }
+      summary.status = 'completed'
+      summary.sampled ||= summary.read < summary.indexed
+      summary.letter = text
+      summary.refs = refs
+      summary.localFallback = !keepDraft
+      summary.stage = keepDraft ? '限时保留有出处的草稿' : '本机短笺'
+      summary.gaps.push(reason + '，' + (keepDraft ? '保留已有草稿，完整复核未结束' : '模型未能完成成信，改由本机摘录本人原话'))
+      const note = this.store.saveNote(job, { kind: 'final', title: summary.stage, text, refs })
+      this.store.log(job, summary.stage, { note, refs, elapsedMs: summary.elapsedMs })
+    })
+  }
+
   async write(job: Job, signal: AbortSignal) {
+    const { summary } = job
+    if (summary.selectedCount == null) {
+      await selectReading(this.store, job, maxBatches(job), row => size(present([row])), limit, this.check)
+      summary.elapsedMs = this.elapsed()
+      summary.stage = stages[job.phase]
+      this.store.commit(job, () => this.store.log(job, '核对本轮阅读预算', {
+        indexed: summary.indexed, selected: summary.selectedCount, batches: summary.totalBatches, elapsedMs: summary.elapsedMs,
+      }))
+    }
+    const next = nextPhase(job)
+    if (next === 'finish') return this.finishFromEvidence(job)
+    if (next !== job.phase) {
+      const before = job.phase
+      job.phase = next
+      job.stopReading = true
+      summary.sampled = true
+      summary.stage = stages[next]
+      this.store.commit(job, () => this.store.log(job, '为写稿与核对保留时间', {
+        before, next, remainingMs: remaining(job), read: summary.read, selected: summary.selectedCount,
+      }))
+    }
+    const timeout = AbortSignal.timeout(Math.ceil(timeoutOf(job)))
+    const turn = AbortSignal.any([signal, timeout])
+    try {
+      await this.writeTurn(job, turn)
+    } catch (error) {
+      this.check()
+      if (!timeout.aborted && !(error instanceof Error && error.name === 'TimeoutError')) throw error
+      summary.elapsedMs = this.elapsed()
+      const phase = job.phase
+      job.consecutiveTimeouts = (job.consecutiveTimeouts ?? 0) + 1
+      job.turnMs = 170_000
+      this.store.log(job, '模型本轮等待超时', { phase, elapsedMs: summary.elapsedMs, count: job.consecutiveTimeouts })
+      if (job.consecutiveTimeouts >= 3 || remaining(job) < 3000) return this.finishFromEvidence(job, '模型等待超时')
+      if (job.consecutiveTimeouts === 2 || job.draft || phase === 'final' || phase === 'draft') {
+        job.phase = 'final'
+        delete job.followUp
+      } else if (phase !== 'plan' && summary.batches) job.phase = 'draft'
+      summary.sampled ||= summary.read < summary.indexed
+      summary.stage = stages[job.phase]
+      this.store.commit(job, () => this.store.log(job, '缩减后续阅读，优先成信', { next: job.phase }))
+    }
+  }
+
+  private async writeTurn(job: Job, signal: AbortSignal) {
     const { summary, phase } = job
+    const started = this.elapsed()
     const { input, rows } = await this.prepare(job, signal)
     signal.throwIfAborted()
     this.check()
@@ -239,7 +381,11 @@ export class LetterWriter {
     for (const ref of unique([...result.refs, ...result.notes?.flatMap(n => n.refs) ?? [], ...result.expand ?? []])) {
       fromRef(this.store, job, ref)
     }
+    const spentMs = this.elapsed() - started
     this.store.commit(job, () => {
+      summary.elapsedMs = this.elapsed()
+      job.turnMs = job.turnMs ? Math.round(job.turnMs * 0.65 + spentMs * 0.35) : spentMs
+      job.consecutiveTimeouts = 0
       const current = this.store.saveNote(job, { kind: phase, title: stages[phase] +
         (phase === 'read' ? ' · 第 ' + job.nextBatch + ' 批' : ''), text: result.text, refs: result.refs, next: result.next })
       for (const note of result.notes ?? []) {
@@ -259,7 +405,7 @@ export class LetterWriter {
         if (job.nextBatch > summary.totalBatches || summary.batches % 12 === 0) job.phase = 'review'
       } else if (phase === 'review') {
         job.review = current
-        job.phase = job.nextBatch <= summary.totalBatches ? 'read' : 'draft'
+        job.phase = !job.stopReading && job.nextBatch <= summary.totalBatches ? 'read' : 'draft'
       } else if (phase === 'draft' || phase === 'revise') {
         job.draft = current
         job.phase = phase === 'draft' ? 'revise' : 'final'
