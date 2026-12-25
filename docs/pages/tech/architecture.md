@@ -26,6 +26,7 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 | --- | --- | --- |
 | DSH 侧栏、服务控制面板 | DSH 宿主的 Web 服务 | `/wechat-workbench/status`、`/wechat-workbench/logs` |
 | Agent 调试页 | DSH 宿主的 Web 服务 | `POST /wechat-workbench/agent/runs` |
+| 岁末来信个人页面 | 验证所有者身份的 DSH 宿主 | `POST /wechat-workbench/letter` |
 | 工作台里的 Vue 页面 | 工作台子进程 | `/api/reader/history/messages`、`/api/reader/exports/chat` |
 | 其他本机插件 | 同一个工作台子进程 | `POST /mcp` |
 
@@ -49,6 +50,17 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 微信消息方向以**电脑读取账号**为准。此账号直接 @ 另一个机器人时方向为 `out`。只有包含真实机器人 @ 标记的文字或引用可以从这条路径进入自由对话。详见[触发规则](../guide/group-bot#mention)。
 
 [Agent 调试](../guide/agent)从 DSH 面板直接启动一轮运行，保留模型与工具交互轨迹，止于预览。群内自动回复可在[运行日志](../guide/group-bot#diagnosis)查看请求和入队阶段，再按任务 ID 对照[发送记录](../guide/sender#diagnosis)。
+
+## 岁末来信怎样续写 {#year-end-letter}
+
+[岁末来信](../guide/year-end-letter)从 DSH 面板发起。宿主校验面板消息来源、请求来源和所有者身份，随后通过 IPC 将控制命令发给自己启动的工作台子进程。子进程每次按当前读取账号取任务，并检查本轮允许的会话和时间范围。公开 MCP 工具仍限定单群，群内 Agent 只加载群内技能。
+
+1. 工作台固定预览过的账号、模型、会话集合和发起时刻。消息依据会话和原记录位置定位。人物、会话、消息的编号只在本任务内有效。检索和补查也遵循这份范围。
+2. 子进程分批整理本人发言，按月统计可读材料。阅读计划、逐批阅读、复查、草稿、改稿、成信各自使用独立的 DSH 模型会话。私有 Skill 位于 `apps/agent/skills/.private/year-end-letter/`。
+3. 宿主将本次请求、模型输出和可核查的笔记交还工作台。工作台按返回的查询词和编号，在范围内检索、补读、展开旧笔记，再备好下一轮材料。
+4. 每轮落盘时，在同一事务中保存笔记、版本、下一次阅读的位置和待查问题。暂停或重启后按最近一次提交的位置接续。运行轨迹单独记录，因此也能看到失败轮次。
+
+任务数据存放在工作台数据目录的 `year-end-letter.sqlite`，包含阅读材料、资料出处、草稿和模型请求。实现位于 `apps/server/src/letter/`、`src/letter-bridge.ts` 和 `apps/agent/src/letter.ts`。
 
 ## 失败与退出
 

@@ -102,10 +102,12 @@ try {
   await Promise.all([
     verifyPackagedWxgfDecoder(server, payload),
     access(join(payload, manifest.main), constants.R_OK),
+    access(join(payload, 'dist', 'agent', 'skills', '.private', 'year-end-letter', 'SKILL.md'), constants.R_OK),
     access(join(payload, 'dist', 'desktop', 'client.js'), constants.R_OK),
     access(join(payload, 'dist', 'desktop', 'index.js'), constants.R_OK),
     access(join(nativePrebuilds, 'win32-x64.node'), constants.R_OK),
     access(join(server, 'dist', 'main.js'), constants.R_OK),
+    access(join(server, 'dist', 'letter', 'tasks.js'), constants.R_OK),
     access(join(runtime, 'web', 'index.html'), constants.R_OK),
     ...['virtual-list.js', 'forwarded.js', 'forwarded.css', 'image-preview.js', 'image-preview.css']
       .map(name => access(join(server, 'assets', 'archive', name), constants.R_OK)),

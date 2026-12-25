@@ -5,6 +5,7 @@ import { AutomationMonitoringController } from './automation/automation-monitor.
 import { ChatExportController, ChatExportService } from './exports/chat-exports.js'
 import { RosterExportController } from './exports/roster-export.js'
 import { McpController } from './mcp/mcp-controller.js'
+import { LetterService } from './letter/tasks.js'
 import { MessageImageController } from './messages/message-image.js'
 import { StickerImageController } from './messages/sticker-image.js'
 import { TextEmojisController } from './messages/text-emojis.js'
@@ -39,7 +40,7 @@ export class AppModule {
       module: AppModule,
       imports: [RuntimeLogsModule.withService(logs)],
       providers: verificationOnly ? providers : [
-        ...providers, ChatExportService,
+        ...providers, ChatExportService, LetterService,
         DeviceBridge, { provide: adbRunner, useValue: executeAdb }, { provide: adbLocator, useValue: locateAdb },
         AndroidSender, SenderJobsService,
       ],

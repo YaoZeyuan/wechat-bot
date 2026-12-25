@@ -229,9 +229,17 @@ export class ReaderState {
   }
 
   #save(state: AccountState) {
+    const changed = this.#state.selected !== state.selected
     writeAtomic(this.#profileFile, JSON.stringify(state))
     this.#state = state
     this.#problem = ''
+    if (changed) for (const notify of this.#selectionListeners) notify()
+  }
+
+  readonly #selectionListeners = new Set<() => void>()
+  onSelectionChanged(notify: () => void) {
+    this.#selectionListeners.add(notify)
+    return () => { this.#selectionListeners.delete(notify) }
   }
 
   #selectedAccount(expectedRef?: string) {

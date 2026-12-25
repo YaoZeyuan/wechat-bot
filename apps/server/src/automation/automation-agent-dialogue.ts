@@ -21,7 +21,8 @@ export interface AgentInput {
 }
 
 export type RequestAgent = (input: AgentInput, signal: AbortSignal) => Promise<string>
-type AgentMessage = { type: 'wechat-bot:agent-request'; id: string; input: AgentInput }
+type AgentRequest = AgentInput | { kind: 'year-end-letter'; [key: string]: unknown }
+type AgentMessage = { type: 'wechat-bot:agent-request'; id: string; input: AgentRequest }
   | { type: 'wechat-bot:agent-cancel'; id: string }
 
 interface Transport {
@@ -50,7 +51,7 @@ export class AgentIpcClient {
     for (const complete of this.#pending.values()) complete(null)
   }
 
-  readonly request: RequestAgent = async (input, cancellation) => {
+  readonly request = async (input: AgentRequest, cancellation: AbortSignal) => {
     cancellation.throwIfAborted()
     if (!this.transport.connected || !this.transport.send) throw brokerError()
     const id = randomBytes(16).toString('hex')
@@ -78,7 +79,10 @@ export class AgentIpcClient {
       const complete = (reply: unknown) => {
         if (!this.#pending.has(id)) return
         cleanup()
-        if (typeof reply !== 'string' || reply.length > 256 * 1024 || !normalizeSenderText(reply).trim()) reject(brokerError())
+        if ('kind' in input && input.kind === 'year-end-letter') {
+          if (typeof reply === 'string' && reply.length <= 2 * 1024 * 1024) resolve(reply)
+          else reject(new ReaderError(502, '来信模型调用中断，请核对 DSH 默认模型和服务状态后继续'))
+        } else if (typeof reply !== 'string' || reply.length > 256 * 1024 || !normalizeSenderText(reply).trim()) reject(brokerError())
         else resolve(normalizeSenderText(reply).trim())
       }
       this.#pending.set(id, complete)
@@ -95,6 +99,10 @@ export class AgentIpcClient {
 }
 
 const client = new AgentIpcClient(process)
+export async function requestLetterStep(input: Record<string, unknown>, signal: AbortSignal) {
+  if (!process.env.WECHAT_BOT_DSH_PARENT_PID) throw brokerError()
+  return client.request({ ...input, kind: 'year-end-letter' }, signal)
+}
 export const requestDesktopAgent: RequestAgent = async (input, signal) => {
   if (!process.env.WECHAT_BOT_DSH_PARENT_PID) throw brokerError()
   return client.request(input, signal)

@@ -19,7 +19,7 @@ import type { ServerSettings } from './shared/server-settings.js'
 const LOOPBACK = '127.0.0.1'
 const LOOPBACK_AUTHORITY = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i
 const SPA_ROUTES = new Set([
-  '/', '/setup', '/service', '/agent-debug', '/history', '/history-check', '/moments', '/troubleshooting', '/rules', '/group', '/plugins',
+  '/', '/setup', '/service', '/agent-debug', '/year-end-letter', '/history', '/history-check', '/moments', '/troubleshooting', '/rules', '/group', '/plugins',
   '/sender', '/sender-history', '/runtime-logs', '/wireless-debug',
 ])
 

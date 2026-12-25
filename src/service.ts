@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { NativeSaveBridge } from './native-save.js'
 import { readServerLogs } from './server-logs.js'
 import { AgentIpcBridge } from './agent-ipc.js'
+import { LetterBridge } from './letter-bridge.js'
 
 type Status = 'stopped' | 'starting' | 'running' | 'stopping' | 'failed'
 type PluginLog = { timestamp: string; level: 'info' | 'error'; message: string }
@@ -27,12 +28,14 @@ interface WorkbenchOptions {
   startupMs?: number
   shutdownMs?: number
   agentReply?: (base: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
+  letterReply?: (input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
 }
 
 interface OwnedChild {
   process: ChildProcess
   nativeSave: NativeSaveBridge
   agent: AgentIpcBridge
+  letters: LetterBridge
   closed: Promise<void>
   exited: boolean
 }
@@ -196,6 +199,13 @@ export class WorkbenchService {
     return this.#snapshot.status === 'running' ? this.#child?.nativeSave : undefined
   }
 
+  async letter(input: Record<string, unknown>) {
+    if (this.#snapshot.status !== 'running' || !this.#child) {
+      throw Object.assign(new Error('请先启动微信工作台'), { status: 409 })
+    }
+    return this.#child.letters.request(input)
+  }
+
   start(port?: number): Promise<WorkbenchSnapshot> {
     if (this.#disposed) return Promise.reject(new Error('微信工作台插件已卸载。'))
     if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
@@ -244,6 +254,9 @@ export class WorkbenchService {
     const nativeSave = new NativeSaveBridge()
     const agent = new AgentIpcBridge(async (input, signal) => {
       const base = this.#snapshot.status === 'running' && this.#child === child ? this.#snapshot.url : undefined
+      if (input.kind === 'year-end-letter' && base && this.#options.letterReply) {
+        return this.#options.letterReply(input, signal)
+      }
       if (!base || !this.#options.agentReply) throw new Error('DSH 工作台 Agent 尚未就绪')
       return this.#options.agentReply(base, input, signal)
     })
@@ -266,6 +279,7 @@ export class WorkbenchService {
     })
     const child: OwnedChild = {
       process,
+      letters: new LetterBridge(process),
       nativeSave,
       agent,
       exited: false,

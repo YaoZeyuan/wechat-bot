@@ -38,6 +38,7 @@ export default defineConfig({
         { text: '查看聊天记录', link: '/guide/history' },
         { text: '导出聊天与名单', link: '/guide/exports' },
         { text: '查看和导出我的朋友圈', link: '/guide/moments' },
+        { text: '给自己写一封岁末来信', link: '/guide/year-end-letter' },
         { text: '让其他插件查询群聊', link: '/guide/mcp' },
       ] },
       { text: '群机器人与调试', items: [

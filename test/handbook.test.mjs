@@ -9,6 +9,17 @@ import { loadSkills } from '../dist/agent/skills.js'
 
 const handbook = page => readFileSync(join(import.meta.dirname, '../docs/pages', page + '.md'), 'utf8')
 
+test('private writing has its own guide and stays outside the group skill list', async () => {
+  const root = join(import.meta.dirname, '../dist/agent/skills')
+  const signal = new AbortController().signal
+  const personal = await loadSkills(join(root, '.private'), signal)
+  const group = await loadSkills(root, signal)
+  assert.ok(personal.some(item => item.name === '岁末来信'))
+  assert.ok(group.every(item => item.name !== '岁末来信'))
+  assert.ok(handbook('guide/features').includes('(./year-end-letter)'))
+  assert.ok(handbook('guide/year-end-letter').includes('岁末来信'))
+})
+
 test('the feature index lists each built-in plugin by its current name and ID', t => {
   const folder = mkdtempDisposableSync(join(tmpdir(), 'workbench-handbook-'))
   t.after(() => folder.remove())

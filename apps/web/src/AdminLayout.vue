@@ -26,7 +26,13 @@ async function openProjectDocs(event: MouseEvent) {
   }
 }
 const sections = [
-  { label: '工作区', items: [{ path: '/history', label: '聊天记录', icon: 'chat' }, { path: '/moments', label: '我的朋友圈', icon: 'moments' }, { path: '/group', label: '群机器人', icon: 'groups' }, { path: '/troubleshooting', label: '排障指南', icon: 'help' }] },
+  { label: '工作区', items: [
+    { path: '/history', label: '聊天记录', icon: 'chat' },
+    { path: '/moments', label: '我的朋友圈', icon: 'moments' },
+    ...(isDshWorkbenchPanel ? [{ path: '/year-end-letter', label: '岁末来信', icon: 'letter' }] : []),
+    { path: '/group', label: '群机器人', icon: 'groups' },
+    { path: '/troubleshooting', label: '排障指南', icon: 'help' },
+  ] },
   { label: '设置', items: [
     { path: '/setup', label: '账号与读取', icon: 'account' },
     { path: '/rules', label: '全局配置', icon: 'settings' },

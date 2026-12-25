@@ -33,6 +33,7 @@ if (window.location.pathname === '/history-check') {
       { path: '/agent-debug', component: () => import('./AgentDebug.vue'), beforeEnter: () => isDshWorkbenchPanel || '/history' },
       { path: '/history', component: ChatHistory },
       { path: '/moments', component: () => import('./MyMoments.vue') },
+      { path: '/year-end-letter', component: () => import('./YearEndLetter.vue'), beforeEnter: () => isDshWorkbenchPanel || '/history' },
       { path: '/troubleshooting', component: () => import('./TroubleshootingGuide.vue') },
       { path: '/rules', component: ReaderRules, beforeEnter: to =>
         typeof to.query.group === 'string' ? { path: '/group', query: { group: to.query.group } } : true },

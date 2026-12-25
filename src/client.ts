@@ -482,6 +482,31 @@ wechatWorkbenchLoader.load({
               if (event.origin !== origin || event.source !== iframe.current?.contentWindow) return
               const data = wechatWorkbenchRecord(event.data)
               const type = data?.type
+              if (type === 'wechat-workbench:letter' && data) {
+                const { requestId } = data
+                const payload = wechatWorkbenchRecord(data.payload)
+                if (typeof requestId !== 'string' || requestId.length > 80 || !payload) return
+                const target = iframe.current!.contentWindow!
+                const reply = { type: 'wechat-workbench:letter-result', requestId }
+                const request = async () => {
+                  if (payload.action !== 'export') {
+                    return wechatWorkbenchRequest('/letter', AbortSignal.timeout(60000), payload)
+                  }
+                  const { id, file } = payload
+                  if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)
+                      || !(file instanceof Blob) || file.type !== 'application/x-ndjson') {
+                    throw new Error('来信日志格式无效')
+                  }
+                  return context.fileActions.save({
+                    url: wechatWorkbenchPath + '/letter', name: 'year-end-letter-' + id + '.jsonl',
+                    read: async () => file,
+                  }, context.fileActions.canSaveAs ? 'saveAs' : 'download')
+                }
+                void request().then(
+                  result => target.postMessage({ ...reply, result }, event.origin),
+                  error => target.postMessage({ ...reply, error: wechatWorkbenchError(error) }, event.origin),
+                )
+              }
               if (type === 'wechat-workbench:agent' && data) {
                 const { requestId, action } = data
                 const payload = wechatWorkbenchRecord(data.payload)

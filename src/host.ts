@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { findExport, sendExport } from './download.js'
 import { WorkbenchService } from './service.js'
 import { AgentRuns } from '../dist/agent/runs.js'
+import { letterModel, letterModelName } from '../dist/agent/letter.js'
 import { DEBUG_SESSION_PREFIX, type DshRuntime } from '../dist/agent/runtime.js'
 
 export const name = 'wechat-workbench-host'
@@ -16,7 +17,7 @@ const LOOPBACK = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i
 const MAX_BODY_BYTES = 1024
 type Peer = { principal: { kind: string } }
 type Handler = (request: IncomingMessage, response: ServerResponse, peer?: Peer) => Promise<void>
-type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status' | 'logs'> & Partial<Pick<WorkbenchService, 'nativeSave'>>
+type Service = Pick<WorkbenchService, 'start' | 'stop' | 'status' | 'logs'> & Partial<Pick<WorkbenchService, 'nativeSave' | 'letter'>>
 type Context = DshRuntime & {
   sessionLogDeepSeek: {
     registerExclusion(exclude: (request: { sessionId: string }) => boolean): () => Promise<void>
@@ -122,6 +123,10 @@ export function createWorkbenchRoute(service: Service, runs?: AgentRuns): Handle
       }
       const url = new URL(request.url ?? '/', 'http://127.0.0.1')
       const path = url.pathname
+      if (path === PATH + '/letter' && request.method === 'POST' && service.letter) {
+        const input = await readControl(request, 1024 * 1024)
+        return json(response, 200, await service.letter(input))
+      }
       if (runs && path === PATH + '/agent/skills/refresh' && request.method === 'POST') {
         await readControl(request)
         try {
@@ -222,6 +227,8 @@ export function apply(ctx: Context, config: Config = {}) {
   const runs = new AgentRuns(ctx, join(dataDir, 'skills'))
   const service = new WorkbenchService({
     ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir,
+    letterReply: async (input, signal) => input.phase === 'model'
+      ? letterModelName(ctx) : letterModel(ctx, input, signal),
     agentReply: (base, input, signal) => runs.reply(base, input, signal),
   })
   ctx.provide('wechatWorkbench', { status: () => service.status() })

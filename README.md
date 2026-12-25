@@ -13,6 +13,7 @@
 - **查阅**　支持单聊和群聊、日期定位、群成员筛选、图片预览和多层合并转发。
 - **导出**　聊天支持 TXT 和离线 HTML 压缩包，联系人与群成员名单支持 CSV。先完整解压 HTML 压缩包再打开 `index.html`。
 - **[我的朋友圈](docs/pages/guide/moments.md)**　按日期浏览自己发布的动态，导出 Markdown 或带图片的离线网页。
+- **[岁末来信](docs/pages/guide/year-end-letter.md)**　在 DSH 中选年份、排除会话。工作台分批阅读本人的发言，按需补查回应和反例，保存笔记与草稿，写成一封私人来信。
 - **[群机器人](docs/pages/guide/group-bot.md)**　核对读取账号、机器人身份和手机微信，按群启用插件并启动监听。接入[手机发送](docs/pages/guide/sender.md)后先做演练。
 - **MCP**　默认地址为 `http://127.0.0.1:8000/mcp`，实际以服务控制页为准。按群或成员查历史默认每条预览 100 字，传 `full_text: true` 可读整页全文，也可用 `query_group_message` 展开单条。[MCP 工具参考与 Apifox 示例](https://wechat-bot.yaozeyuan.online/tech/mcp-tools)
 
