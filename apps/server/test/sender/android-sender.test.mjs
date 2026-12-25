@@ -53,6 +53,7 @@ async function fixture(t, response, extraCommands = async () => undefined) {
     if (args[0] === 'forward') return args[1] === 'tcp:0' ? ok(String(port)) : ok()
     if (args[0] === 'exec-out' && args[1] === 'screencap') return {...ok(),bytes:png}
     if (args[0] === 'shell' && args[1] === "'dumpsys' 'power'") return ok('mWakefulness=Awake')
+    if (args[0] === 'shell' && args[1] === "'dumpsys' 'accessibility'") return ok('Service[label=TalkBack, id=fixture]')
     if (args[0] === 'shell' && args[1] === "'dumpsys' 'window'") return ok(focused('.ui.LauncherUI'))
     assert.fail('unexpected ADB command')
   }
@@ -135,6 +136,18 @@ test('reads Android dependency status without waking the phone or enabling servi
   assert.equal(commands.some(([args]) => /'input'|'settings'|'am'/.test(args[1] || '')), false)
 })
 
+test('requires TalkBack before accessing the Sender for a send job', async t => {
+  const { sender, actions, commands } = await fixture(t, () => ({ ok: true, nodes: 4 }), async args => {
+    if (args[1] === "'dumpsys' 'accessibility'") return ok('')
+  })
+  const result = await sender.send({ target, mode: 'send', messages: [{ type: 'text', text: '样例' }] })
+  assert.deepEqual(result, {
+    ok: false, uncertain: false, sent: 0, error: '请先在手机开启 TalkBack，或在「发送记录 → 发送环境诊断」点击「唤醒手机并启用 TalkBack」',
+  })
+  assert.deepEqual(actions, [])
+  assert.equal(commands.some(([args]) => /'settings'|'am'/.test(args[1] || '')), false)
+})
+
 test('prepares an authorized phone only on explicit action and preserves its other accessibility services', async t => {
   const otherService = 'local.wechatsender/.Bridge:local.fixture/.Accessibility'
   const talkback = 'com.google.android.marvin.talkback/.TalkBackService'
@@ -192,6 +205,143 @@ test('uses plain-text sharing after a safe prepare failure only', async t => {
   })
   assert.equal(mentioned.ok, false)
   assert.deepEqual(actions.map(request => request.action), ['status', 'prepare', 'restore_chat_home'])
+})
+
+test('rechecks a folded chat with a visible input before touching the message, then submits once', async t => {
+  let prepared = false
+  const { sender, actions } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 202 }
+    if (request.action === 'prepare' && !prepared) {
+      prepared = true
+      return { ok: false, error: '会话校验失败，标题匹配数 0，可编辑控件数 1，页面控件：折叠的聊天' }
+    }
+    return { ok: true }
+  })
+  const result = await sender.send({ target, mode: 'send', messages: [{ type: 'text', text: '测试' }] })
+  assert.equal(result.ok, true)
+  assert.deepEqual(actions.map(r => r.action), ['status', 'prepare', 'prepare', 'text'])
+  assert.deepEqual(actions[1], actions[2])
+  assert.equal(actions[3].dry_run, false)
+})
+
+test('only reopens a stale group picker once and only with an explicit pre-send failure', async t => {
+  for (const [failure, expected, completed] of [
+    [{ error: '控件无法点击', uncertain: false }, 2, true],
+    [{ error: '分享搜索结果会话无法点击', uncertain: false }, 2, true],
+    [{ error: '分享会话匹配数为 0，请确认手机备注唯一且可搜索', uncertain: false }, 2, false],
+    [{ error: '控件无法点击', uncertain: true }, 1, false],
+    [{ error: '控件无法点击' }, 1, false],
+    [{ error: '分享发送按钮无法点击', uncertain: false }, 1, false],
+    [{ error: '分享演练取消按钮无法点击', uncertain: false }, 1, false],
+    [{ error: '分享会话匹配数为 2，请确认手机备注唯一且可搜索', uncertain: false }, 1, false],
+    [{ error: '分享确认页未核对到唯一收件人', uncertain: false }, 1, false],
+  ]) {
+    let attempts = 0
+    const { sender, actions } = await fixture(t, request => {
+      if (request.action === 'status') return { ok: true, nodes: 202 }
+      if (request.action === 'prepare') return { ok: false, error: '会话定位失败' }
+      if (request.action === 'share_status') return { ok: true, ready: true }
+      if (request.action === 'share') {
+        attempts++
+        return attempts === 2 && completed ? { ok: true } : { ok: false, ...failure }
+      }
+      return { ok: true }
+    }, async args => {
+      if (args[1].startsWith("'am' 'start'")) return ok()
+    })
+    const result = await sender.send({ target, mode: 'send', messages: [{ type: 'text', text: '测试' }] })
+    assert.equal(result.ok, completed)
+    assert.equal(attempts, expected)
+    if (expected === 2) assert.deepEqual(...actions.filter(r => r.action === 'share'))
+    assert.equal(result.uncertain, failure.uncertain !== false)
+  }
+})
+
+test('never reopens a stale picker when the foreground WeChat profile changes', async t => {
+  let switched = false
+  const { sender, actions } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 200 }
+    if (request.action === 'prepare') return { ok: false, error: '会话定位失败' }
+    if (request.action === 'share_status') return { ok: true, ready: true }
+    if (request.action === 'share') {
+      switched = true
+      return { ok: false, error: '控件无法点击', uncertain: false }
+    }
+    return { ok: true }
+  }, async args => {
+    if (args[1].startsWith("'am' 'start'")) return ok()
+    if (switched && args[1] === "'dumpsys' 'window'") return ok(focused('.ui.LauncherUI').replace('u0 ', 'u999 '))
+  })
+  const result = await sender.send({ target, mode: 'dry_run', messages: [{ type: 'text', text: '测试' }] })
+  assert.equal(result.ok, false)
+  const requests = actions.filter(item => item.action === 'share')
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].dry_run, true)
+})
+
+test('captures the chat and share failures before either screen is dismissed, omitting private labels', async t => {
+  const trace = []
+  let sharing = false
+  const { sender, actions } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 4 }
+    if (request.action === 'prepare') return {
+      ok: false, error: '会话校验失败，标题匹配数 0，可编辑控件数 1，页面控件：顶部候选节点：私人信息',
+    }
+    if (request.action === 'restore_chat_home') trace.push('restore')
+    if (request.action === 'share_status') return { ok: true, ready: true }
+    if (request.action === 'share') return { ok: false, error: '分享搜索结果无法点击' }
+    return { ok: true }
+  }, async args => {
+    if (args[1] === 'screencap') trace.push(sharing ? 'share screenshot' : 'chat screenshot')
+    if (args[1].startsWith("'am' 'start'")) {
+      sharing = true
+      return ok()
+    }
+    if (args[1] === "'dumpsys' 'window'" && sharing) return ok(focused('.ui.transmit.SelectConversationUI'))
+    if (args[1] === "'input' 'keyevent' 'KEYCODE_BACK'") {
+      trace.push('back')
+      sharing = false
+      return ok()
+    }
+  })
+  const steps = []
+  const delivered = await sender.send({
+    target, mode: 'dry_run', captureScreens: true, messages: [{ type: 'text', text: '测试' }],
+  }, (message, detail) => steps.push([message, detail.image]))
+  assert.deepEqual(trace, ['chat screenshot', 'chat screenshot', 'restore', 'share screenshot', 'back'])
+  assert.deepEqual(steps, [
+    ['群聊输入框已出现，等待微信更新群标题后重新核对', png],
+    ['会话校验失败，标题匹配数 0，可编辑控件数 1，将改用微信分享', png],
+    ['微信分享未获得成功回执，正在退出分享页', png],
+  ])
+  assert.deepEqual(delivered, { ok: false, uncertain: false, sent: 0, error: '分享搜索结果无法点击' })
+  assert.equal(actions.filter(request => request.action === 'share').length, 1)
+})
+
+test('diagnostic failures never replace an uncertain share result or trigger a second attempt', async t => {
+  const { sender, actions, commands } = await fixture(t, request => {
+    if (request.action === 'status') return { ok: true, nodes: 4 }
+    if (request.action === 'prepare') return { ok: false, error: '私人信息' }
+    if (request.action === 'share_status') return { ok: true, ready: true }
+    if (request.action === 'share') return { ok: false, uncertain: true, error: '已点击分享发送，但未核对到消息' }
+    return { ok: true }
+  }, async args => {
+    if (args[1].startsWith("'am' 'start'")) return ok()
+  })
+  const steps = []
+  const delivered = await sender.send({
+    target, mode: 'send', messages: [{ type: 'text', text: '测试' }, { type: 'text', text: '停止' }],
+  }, async message => {
+    steps.push(message)
+    throw new Error('诊断记录失败')
+  })
+  assert.deepEqual(steps, ['会话定位失败，将改用微信分享', '微信分享未获得成功回执，正在退出分享页'])
+  assert.deepEqual(delivered, { ok: false, uncertain: true, sent: 0, error: '已点击分享发送，但未核对到消息' })
+  assert.deepEqual(actions.map(request => request.action), [
+    'status', 'prepare', 'restore_chat_home', 'status', 'share_status', 'share',
+  ])
+  assert.equal(actions.at(-1).dry_run, false)
+  assert.equal(commands.some(([args]) => args[1] === 'screencap'), false)
 })
 
 test('verifies the exact attachment bytes before asking the APK to share and cleans up', async t => {

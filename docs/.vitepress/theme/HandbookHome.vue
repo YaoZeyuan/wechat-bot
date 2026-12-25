@@ -5,7 +5,10 @@ import HomeWorkspacePreview from './HomeWorkspacePreview.vue'
 const guides = [
   { kind: 'trace', title: '查看聊天记录', description: '按日期查找单聊和群聊，选择群成员，查看这个人在群里的发言。', page: '/guide/history' },
   { kind: 'archive', title: '导出聊天与名单', description: '用 TXT 保存文字，用离线网页保留图文，或把联系人和群成员导出为 CSV。', page: '/guide/exports' },
-  { kind: 'agent', title: '用 MCP 查询群聊', description: '让其他插件按时间或成员查询一段群聊，找到回答问题所需的原话。', page: '/guide/mcp' },
+  { kind: 'moments', title: '我的朋友圈', description: '按日期回看自己发布的动态，保存 Markdown 文本或带图片的离线网页。', page: '/guide/moments' },
+  { kind: 'group', title: '配置群机器人', description: '指定机器人账号，按群启用自由对话，调整读取间隔，排查 @ 后没有回复的原因。', page: '/guide/group-bot' },
+  { kind: 'agent', title: '调试 Agent 与 Skill', description: '模拟一次群友提问，对照模型输入与查询原文，导出本轮 JSONL 日志。', page: '/guide/agent' },
+  { kind: 'sender', title: '手机发送与演练', description: '连接 Android 手机，检查 TalkBack，先做演练，再核对实际发送结果。', page: '/guide/sender' },
 ]
 </script>
 
@@ -15,10 +18,10 @@ const guides = [
       <div class="cover-copy">
         <p class="edition"><span class="book-spine" aria-hidden="true"></span>DeepSeek Harness 插件</p>
         <h1 id="handbook-title">微信<span>工作台</span></h1>
-        <p class="cover-summary">在 DSH 中查阅本机微信聊天记录，<br class="wide-break">导出离线副本，或让其他插件通过 MCP 查询群聊。</p>
+        <p class="cover-summary">在 DSH 中查阅聊天和朋友圈，保存离线副本，<br class="wide-break">让群机器人根据聊天记录回答问题。</p>
         <div class="cover-actions">
           <a class="primary" :href="withBase('/guide/getting-started')">开始使用 <span aria-hidden="true">→</span></a>
-          <a class="secondary" :href="withBase('/tech/architecture')">技术文档 <span aria-hidden="true">›</span></a>
+          <a class="secondary" :href="withBase('/guide/features')">功能索引 <span aria-hidden="true">›</span></a>
         </div>
       </div>
       <div class="cover-visual">
@@ -27,14 +30,32 @@ const guides = [
     </section>
 
     <section class="guide-section" aria-labelledby="guides-title">
-      <h2 id="guides-title">功能介绍</h2>
+      <div class="guide-heading">
+        <h2 id="guides-title">操作指南</h2>
+        <a :href="withBase('/guide/mcp')">通过 MCP 查询群聊 <span aria-hidden="true">→</span></a>
+      </div>
       <div class="guide-grid">
         <a v-for="guide in guides" :key="guide.kind" :class="['guide', guide.kind]" :href="withBase(guide.page)">
           <div class="guide-top" aria-hidden="true">
             <span class="guide-icon">
               <i v-if="guide.kind === 'archive'" class="folder"></i>
               <i v-else-if="guide.kind === 'agent'" class="terminal">›_</i>
-              <i v-else class="trace-line"><b></b><b></b><b></b></i>
+              <i v-else-if="guide.kind === 'trace'" class="trace-line"><b></b><b></b><b></b></i>
+              <svg v-else width="34" height="34" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+                <g v-if="guide.kind === 'moments'">
+                  <rect x="3" y="4" width="26" height="24" rx="4" />
+                  <circle cx="11" cy="12" r="3" />
+                  <path d="m4 23 6-5 5 4 7-9 7 8" />
+                </g>
+                <g v-else-if="guide.kind === 'group'">
+                  <path d="M7 5h18a4 4 0 0 1 4 4v10a4 4 0 0 1-4 4H14l-7 5v-5a4 4 0 0 1-4-4V9a4 4 0 0 1 4-4Z" />
+                  <path d="M10 13v3m6-3v3m6-3v3" />
+                </g>
+                <g v-else>
+                  <rect x="7" y="2" width="18" height="28" rx="4" />
+                  <path d="m12 15 3 3 5-6m-6 13h4" />
+                </g>
+              </svg>
             </span>
             <span class="guide-arrow">↗</span>
           </div>
@@ -107,6 +128,9 @@ const guides = [
   transform: rotate(-3.25deg);
 }
 .guide-section { margin-top: clamp(40px, 4.7vw, 68px); }
+.guide-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.guide-heading a { font-size: 14px; color: var(--vp-c-brand-1); font-weight: 600; }
+.guide-heading a:hover { text-decoration: underline; text-underline-offset: 4px; }
 .handbook h2 { font-size: clamp(24px, 2.1vw, 34px); font-weight: 730; line-height: 1.32; letter-spacing: -.04em; }
 .guide-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-top: 20px; }
 .guide {
@@ -115,8 +139,8 @@ const guides = [
   padding: 20px 23px 23px; background: var(--tint); color: var(--page-ink);
   transition: transform .18s ease, box-shadow .18s ease;
 }
-.agent { --accent: #554d91; --tint: #efedf8; --edge: #dbd7eb; }
-.trace { --accent: #88582c; --tint: #f8efe2; --edge: #e9dac5; }
+.agent, .moments { --accent: #554d91; --tint: #efedf8; --edge: #dbd7eb; }
+.trace, .sender { --accent: #88582c; --tint: #f8efe2; --edge: #e9dac5; }
 .guide-top { display: flex; align-items: flex-start; justify-content: space-between; color: var(--accent); }
 .guide-icon { display: grid; place-items: center; width: 39px; height: 36px; }
 .guide-arrow { font-size: 23px; line-height: 1.25; }
@@ -135,8 +159,8 @@ const guides = [
 .cover a:focus-visible { outline-color: #ecffdc; }
 .dark .handbook { --page-ink: #e6eee7; --page-muted: #bdcdc3; }
 .dark .guide { --accent: #9dd6b6; --tint: #20342d; --edge: #344d42; }
-.dark .agent { --accent: #c5b8ee; --tint: #302d40; --edge: #484156; }
-.dark .trace { --accent: #e9bd8f; --tint: #392f27; --edge: #534437; }
+.dark .agent, .dark .moments { --accent: #c5b8ee; --tint: #302d40; --edge: #484156; }
+.dark .trace, .dark .sender { --accent: #e9bd8f; --tint: #392f27; --edge: #534437; }
 @media (hover: hover) {
   .guide:hover { transform: translateY(-3px); box-shadow: 0 6px 16px #182e250d; }
 }

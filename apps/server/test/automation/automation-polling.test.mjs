@@ -40,6 +40,34 @@ test('polling reads new messages from older to newer, preserving quotes and filt
   assert.deepEqual(events, [[`${account}:older`, undefined], [`${account}:newest`, [{ sender: '示例', text: '引用' }]]])
 })
 
+test('only an enabled bot mention handler receives the reader’s own direct mentions', async () => {
+  const botId = 'fixture-bot'
+  const mention = { mentioned_user_ids: ['other-member', botId] }
+  const outgoing = { ...mention, direction: 'out' }
+  const history = [
+    row('outgoing-quote', { ...outgoing, kind: 'quote' }),
+    row('bot-self', { ...outgoing, sender: { username: botId } }),
+    row('other', { ...outgoing, mentioned_user_ids: [botId + '-other'] }),
+    row('image', { ...outgoing, kind: 'image' }),
+    row('unknown', { ...mention, direction: 'unknown' }),
+    row('typed', { direction: 'out', text: '@机器人' }),
+    row('outgoing', outgoing), row('incoming', mention), row('ordinary'), row('start'),
+  ]
+  for (const enabled of [true, false]) {
+    const { state, source } = fixture('start', history)
+    const poller = new GroupPoller(state)
+    const events = []
+    const record = channel => async event => events.push(channel + ':' + event.message_id.split(':').at(-1))
+    const options = { active: () => true, botId, onBotMention: enabled ? record('dialogue') : undefined }
+    await poller.poll(source, group, record('general'), options)
+    assert.equal(state.cursor(cursor), 'outgoing-quote')
+    assert.equal(await poller.poll(source, group, record('general'), options), 0)
+    assert.deepEqual(events, enabled
+      ? ['general:ordinary', 'dialogue:incoming', 'dialogue:outgoing', 'dialogue:outgoing-quote']
+      : ['general:ordinary', 'general:incoming'])
+  }
+})
+
 test('missing polling boundary retains the stored cursor until the tenth retry', async () => {
   const { state, source } = fixture('missing', [row('latest')])
   const poller = new GroupPoller(state)

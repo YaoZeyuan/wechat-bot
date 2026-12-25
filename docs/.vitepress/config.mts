@@ -7,7 +7,7 @@ const logo = '/wechat-bot.svg'
 export default defineConfig({
   lang: 'zh-CN',
   title: '微信工作台',
-  description: '在 DSH 里查阅和导出本机微信聊天记录，为其他插件提供群聊历史 MCP 接口。',
+  description: '在 DSH 里查看和导出聊天与朋友圈，配置群机器人、调试 Agent、连接发送手机，或通过 MCP 查询群聊。',
   cleanUrls: true,
   sitemap: { hostname: origin },
   transformHead({ pageData }) {
@@ -28,15 +28,22 @@ export default defineConfig({
     siteTitle: '微信工作台',
     logo: { src: logo, alt: '' },
     nav: [
-      { text: '功能介绍', link: '/guide/getting-started', activeMatch: '^/guide/' },
+      { text: '功能索引', link: '/guide/features', activeMatch: '^/guide/' },
       { text: '技术文档', link: '/tech/architecture', activeMatch: '^/tech/' },
     ],
     sidebar: [
-      { text: '功能介绍', items: [
+      { text: '使用指南', items: [
+        { text: '功能索引与插件清单', link: '/guide/features' },
         { text: '在 DSH 中开始使用', link: '/guide/getting-started' },
         { text: '查看聊天记录', link: '/guide/history' },
         { text: '导出聊天与名单', link: '/guide/exports' },
+        { text: '查看和导出我的朋友圈', link: '/guide/moments' },
         { text: '让其他插件查询群聊', link: '/guide/mcp' },
+      ] },
+      { text: '群机器人与调试', items: [
+        { text: '配置群机器人', link: '/guide/group-bot' },
+        { text: 'Agent 调试与 Skill', link: '/guide/agent' },
+        { text: '手机发送与演练', link: '/guide/sender' },
       ] },
       { text: '技术文档', items: [
         { text: '项目架构与流程图', link: '/tech/architecture' },

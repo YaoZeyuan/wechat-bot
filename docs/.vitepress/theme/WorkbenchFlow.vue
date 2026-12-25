@@ -17,18 +17,22 @@
     <div class="branches">
       <div class="leaf">
         <strong>工作台</strong>
-        <small>Vue 聊天时间线</small>
+        <small>聊天与朋友圈</small>
       </div>
       <div class="leaf">
         <strong>导出任务</strong>
-        <small>TXT 或离线网页</small>
+        <small>文字、网页与名单</small>
       </div>
       <div class="leaf">
         <strong>其他插件</strong>
-        <small>MCP 群聊消息页</small>
+        <small>MCP 只读查询</small>
+      </div>
+      <div class="leaf">
+        <strong>群机器人</strong>
+        <small>按群分发新消息</small>
       </div>
     </div>
-    <figcaption>下方三条路径按需执行，各自读取所需的消息。</figcaption>
+    <figcaption>四条路径按需执行，只有群机器人需要启动监听。</figcaption>
   </figure>
 </template>
 
@@ -99,7 +103,7 @@
 .branches {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   padding-top: 44px;
   gap: 12px;
 }
@@ -108,14 +112,14 @@
   content: '';
   position: absolute;
   top: 22px;
-  left: calc((100% - 24px) / 6);
-  right: calc((100% - 24px) / 6);
+  left: calc((100% - 36px) / 8);
+  right: calc((100% - 36px) / 8);
   border-top: 1px solid var(--line);
 }
 .leaf { position: relative; padding: 12px 4px; text-align: center; }
 .leaf::before { top: -23px; height: 22px; }
 .leaf::after { bottom: calc(100% + 1px); }
-@container (max-width: 410px) {
+@container (max-width: 500px) {
   .step { gap: 10px; padding: 10px; }
   .branches { display: flex; flex-direction: column; padding: 14px 0 0 22px; }
   .branches::before { left: 6px; height: calc(100% - 24px); }

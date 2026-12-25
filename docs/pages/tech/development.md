@@ -15,7 +15,8 @@ pnpm build
 | --- | --- |
 | `src/`、`test/` | DSH 宿主、面板入口、服务启停和宿主集成测试 |
 | `apps/web/` | Vue 工作台和交互测试 |
-| `apps/server/` | NestJS 服务、数据读取、MCP、离线导出资源和测试 |
+| `apps/server/` | NestJS 服务、数据读取、MCP、离线导出、群监听和发送队列 |
+| `apps/agent/` | DSH 内的 Agent 运行时、内置 Skill、工具权限与模型输入处理 |
 | `packages/builtin-plugins/` | 服务复用的内置插件 |
 | `packages/group-chat/` | 独立的群聊插件，演示如何使用工作台的 MCP |
 | `examples/example_receipt/` | 用户插件示例 |
@@ -23,6 +24,16 @@ pnpm build
 | `scripts/` | 桌面扩展资源构建、打包和发布 |
 
 DSH 默认将本机工作台数据写到 `%LOCALAPPDATA%\wechat-bot\dsh-workbench`，包括账号设置、运行日志和导出任务。不要把数据目录或真实导出文件放进版本库。测试使用隔离的临时目录。
+
+## 构建 Android 发送端 {#android-sender}
+
+需要发送微信时，使用 Android Studio 打开 `apps/android-sender`，安装项目所需的 Android SDK 34，完成 Gradle 同步后构建调试 APK。也可在已有兼容 Gradle 和 Android SDK 的环境中，从仓库根目录执行下列命令。
+
+```powershell
+gradle -p apps/android-sender assembleDebug
+```
+
+在 `apps/android-sender/build/outputs/apk/debug/` 查找生成的 APK，安装到专用测试手机。已有同包名应用时先核对签名，签名不同会影响覆盖安装。安装后按[发送环境诊断](../guide/sender#prepare)启用 WeChat Sender 无障碍服务和 TalkBack，先做演练。构建工作台网页或重启服务不会替换手机上的 APK。
 
 ## 验证与发布 npm 包
 
@@ -42,7 +53,16 @@ pnpm publish:dsh
 
 两条命令都会重新测试和打包，只有第二条会上传到 npm 并设置 `latest`。直接在源码目录执行 `npm publish` 会遗漏内嵌服务，项目已为此添加检查。
 
-## 维护文档站
+## 维护文档站 {#handbook}
+
+以[功能索引](../guide/features)作为工作台功能清单。新增、调整或下线功能时，按以下顺序同步文档。
+
+1. 核对 `apps/web/src/AdminLayout.vue` 中的入口和 `apps/server/src/automation/automation-config.ts` 中的插件目录。在 `docs/pages/guide/features.md` 更新名称、入口、插件 ID、触发条件和验证方法。
+2. 在 `docs/pages/guide/` 对应指南中写明适用账号、开关范围、默认行为、操作步骤和失败时能看到的提示。涉及调用模型或对外发送时，标明数据范围、预览和实发的区别。
+3. 新页面加入 `docs/.vitepress/config.mts` 侧栏。主要功能入口在 `docs/.vitepress/theme/HandbookHome.vue`。涉及服务边界或调用方式时同步 `docs/pages/tech/`。MCP 参数表从工具定义生成，操作示例须同步核对。
+4. 使用虚构群和成员名。检查页面搜索、索引链接和实际界面是否一致，再构建并预览。不要把真实群聊、设备地址或调试日志提交到公开文档站。
+
+仓库的 `pnpm test` 会核对功能索引中的内置插件名称和 ID、Agent 指南中的内置技能，以及 MCP 工具参考中的参数表。已构建工作台时，也可以单独运行 `node --test test/handbook.test.mjs`。预览和构建文档站使用以下命令。
 
 ```powershell
 pnpm docs:dev

@@ -47,6 +47,16 @@ class DeliveryError extends Error {
   }
 }
 
+// The bridge sets uncertain=true before pressing Send. Only an explicit false
+// with a known picker failure permits a second selection, never a second send.
+class ShareSelectionError extends DeliveryError {}
+const SHARE_SELECTION_ERRORS = new Set([
+  '控件无法点击', // Legacy APKs didn't include the name of the control.
+  '分享会话匹配数为 0，请确认手机备注唯一且可搜索',
+  '分享折叠入口无法点击', '分享搜索入口无法点击',
+  '分享最近聊天会话无法点击', '分享折叠列表会话无法点击', '分享搜索结果会话无法点击',
+])
+
 function shellArguments(args: readonly string[]) {
   return args.map(value => "'" + value.replaceAll("'", "'\"'\"'") + "'").join(' ')
 }
@@ -77,7 +87,7 @@ function talkToBridge(port: number, payload: Record<string, unknown>, canSend: b
     socket.setTimeout(3000)
     socket.once('connect', () => {
       dispatched = true
-      socket.setTimeout(payload.action === 'status' ? 3000 : 25_000)
+      socket.setTimeout(payload.action === 'status' ? 3000 : payload.action === 'share' ? 40_000 : 25_000)
       socket.write(JSON.stringify(payload) + '\n')
     })
     const consume = async () => {
@@ -108,7 +118,7 @@ function talkToBridge(port: number, payload: Record<string, unknown>, canSend: b
             fail()
             return
           }
-          complete({ ...result, ok: result.ok, uncertain: result.uncertain === true })
+          complete({ ...result, ok: result.ok, uncertain: typeof result.uncertain === 'boolean' ? result.uncertain : undefined })
           return
         } catch {
           fail()
@@ -146,7 +156,10 @@ async function bridgeCall(device: AdbDeviceSession, action: string, fields: Reco
     const result = await talkToBridge(port, { action, ...fields }, canSend, progress)
     if (!result.ok) {
       const note = typeof result.error === 'string' ? result.error : '手机 Sender 拒绝了操作'
-      throw new DeliveryError(note, canSend && result.uncertain === true)
+      if (action === 'share' && fields.group === true && result.uncertain === false && SHARE_SELECTION_ERRORS.has(note)) {
+        throw new ShareSelectionError(note)
+      }
+      throw new DeliveryError(note, canSend && result.uncertain !== false)
     }
     return result
   } catch (error) {
@@ -175,6 +188,9 @@ async function prepareDevice(device: AdbDeviceSession, progress: Progress) {
     await progress('手机已息屏，正在唤醒')
     await shell(device, ['input', 'keyevent', 'KEYCODE_WAKEUP'])
   }
+  if (!await talkBackRunning(device)) {
+    throw new DeliveryError('请先在手机开启 TalkBack，或在「发送记录 → 发送环境诊断」点击「唤醒手机并启用 TalkBack」')
+  }
   const active = await currentWindow(device)
   if (active?.package !== WECHAT_PACKAGE) {
     await progress('正在打开手机微信')
@@ -189,15 +205,42 @@ async function prepareDevice(device: AdbDeviceSession, progress: Progress) {
   throw new DeliveryError('请解锁手机，开启 WeChat Sender 无障碍服务，确认微信已打开')
 }
 
+// Older APKs append the visible conversation header and accessibility labels to errors.
+// Only copy known reasons and numeric counts into the task history.
+function prepareFailure(error: unknown) {
+  const message = error instanceof DeliveryError ? error.message : ''
+  return /^会话校验失败，标题匹配数 \d+，可编辑控件数 \d+/.exec(message)?.[0]
+    ?? /^(?:搜索页本地群聊|目标会话|首页搜索入口|搜索输入框)匹配数为 \d+/.exec(message)?.[0]
+    ?? /^(?:首页会话|折叠会话|首页折叠入口|首页搜索入口|搜索结果|控件)(?:控件)?(?:无法点击|已失效)/.exec(message)?.[0]
+    ?? /^(?:无障碍未读到前台微信控件|无法返回聊天首页|无法确认聊天首页|无法退出折叠列表|首页有多个同名会话|折叠列表有多个同名会话|输入框文本未通过校验|无法写入文本)/.exec(message)?.[0]
+    ?? /^(?:手机 Sender 无障碍通道未返回可确认的响应|无法建立本机到手机 Sender 的通道|无法访问手机 Sender|手机无障碍服务尚未连接)/.exec(message)?.[0]
+    ?? '会话定位失败'
+}
+
+async function diagnostic(progress: Progress, message: string) {
+  try { await progress(message) }
+  catch { /* A diagnostic failure must not mask the delivery result or prevent cleanup. */ }
+}
+
 async function sendText(device: AdbDeviceSession, target: Target, task: TextDelivery, dryRun: boolean, progress: Progress) {
+  const prepare = () => bridgeCall(device, 'prepare', {
+    target: target.name, group: target.kind === 'group', original_name: target.originalName ?? '',
+  }, progress)
   try {
-    await bridgeCall(device, 'prepare', {
-      target: target.name, group: target.kind === 'group', original_name: target.originalName ?? '',
-    }, progress)
+    await prepare().catch(async error => {
+      // Older APKs can see the folded list and the chat input in the same animation frame.
+      if (target.kind !== 'group' || !(error instanceof DeliveryError)
+          || !/^会话校验失败，标题匹配数 [01]，可编辑控件数 1(?:，|$)/.test(error.message)) throw error
+      await diagnostic(progress, '群聊输入框已出现，等待微信更新群标题后重新核对')
+      await delay(650)
+      await prepare()
+    })
   } catch (error) {
+    const fallback = !task.mentions?.length && error instanceof DeliveryError
+    const reason = prepareFailure(error)
+    await diagnostic(progress, reason + (fallback ? '，将改用微信分享' : '，正在返回微信首页'))
     await bridgeCall(device, 'restore_chat_home', {}, progress).catch(() => undefined)
-    if (task.mentions?.length || !(error instanceof DeliveryError)) throw error
-    await progress('会话内定位未通过，重新打开微信后尝试分享')
+    if (!fallback) throw new DeliveryError(reason, error instanceof DeliveryError && error.uncertain)
     await prepareDevice(device, progress)
     return shareText(device, target, task.text, dryRun, progress)
   }
@@ -248,20 +291,40 @@ async function waitForShare(device: AdbDeviceSession, user: string, progress: Pr
   throw new DeliveryError('等待微信分享页面超时，未发送消息')
 }
 
+async function completeShare(device: AdbDeviceSession, user: string, target: Target, dryRun: boolean, progress: Progress,
+  content: { kind: 'text'; text: string } | { kind: 'image' | 'file'; filename: string }) {
+  try {
+    await waitForShare(device, user, progress)
+    await bridgeCall(device, 'share', {
+      target: target.name, group: target.kind === 'group', ...content, dry_run: dryRun,
+    }, progress, !dryRun).catch(async error => {
+      await diagnostic(progress, '微信分享未获得成功回执，正在退出分享页')
+      throw error
+    })
+  } finally {
+    await returnFromShare(device, user).catch(() => diagnostic(progress, '微信分享页面未能自动退出，请在手机上返回'))
+  }
+}
+
 async function shareText(device: AdbDeviceSession, target: Target, text: string, dryRun: boolean, progress: Progress) {
   const window = await currentWindow(device)
   if (window?.package !== WECHAT_PACKAGE) throw new DeliveryError('请先将目标微信打开到前台')
   const user = window.user
-  const intent = await shell(device, ['am', 'start', '-W', '--user', user, '-n', SHARE_PAGE,
-    '-a', 'android.intent.action.SEND', '-t', 'text/plain', '--es', 'android.intent.extra.TEXT', text], 10_000)
-  if (intent.code !== 0 || /Error:|Exception/.test(intent.stdout)) throw new DeliveryError('Android 无法打开微信分享页面')
+  const openPicker = async () => {
+    const intent = await shell(device, ['am', 'start', '-W', '--user', user, '-n', SHARE_PAGE,
+      '-a', 'android.intent.action.SEND', '-t', 'text/plain', '--es', 'android.intent.extra.TEXT', text], 10_000)
+    if (intent.code !== 0 || /Error:|Exception/.test(intent.stdout)) throw new DeliveryError('Android 无法打开微信分享页面')
+    await completeShare(device, user, target, dryRun, progress, { kind: 'text', text })
+  }
   try {
-    await waitForShare(device, user, progress)
-    await bridgeCall(device, 'share', {
-      target: target.name, group: target.kind === 'group', kind: 'text', text, dry_run: dryRun,
-    }, progress, !dryRun)
-  } finally {
-    await returnFromShare(device, user).catch(() => progress('微信分享页面未能自动退出，请在手机上返回'))
+    await openPicker()
+  } catch (error) {
+    if (!(error instanceof ShareSelectionError)) throw error
+    await delay(650)
+    const active = await currentWindow(device)
+    if (active?.package !== WECHAT_PACKAGE || active.user !== user || SHARE_WINDOWS.has(active.activity.split('.').at(-1)!)) throw error
+    await diagnostic(progress, '分享选群失败，手机确认未点击发送，重新打开分享页核对一次')
+    await openPicker()
   }
 }
 
@@ -277,7 +340,6 @@ async function shareAsset(device: AdbDeviceSession, target: Target, task: AssetD
   const local = await readFile(task.path)
   let uri: string | undefined
   let remote: string | undefined
-  let shareStarted = false
 
   try {
     const inserted = await shell(device, content('insert', collection, '--bind', `_display_name:s:${task.filename}`,
@@ -306,21 +368,14 @@ async function shareAsset(device: AdbDeviceSession, target: Target, task: AssetD
       '-a', 'android.intent.action.SEND', '-t', mime, '--grant-read-uri-permission', '-d', uri,
       '--eu', 'android.intent.extra.STREAM', uri], 10_000)
     if (intent.code !== 0 || /Error:|Exception/.test(intent.stdout)) throw new DeliveryError('Android 无法打开微信分享页面')
-    shareStarted = true
-    await waitForShare(device, user, progress)
-    await bridgeCall(device, 'share', {
-      target: target.name, group: target.kind === 'group', kind: task.type, filename: task.filename, dry_run: dryRun,
-    }, progress, !dryRun)
+    await completeShare(device, user, target, dryRun, progress, { kind: task.type, filename: task.filename })
   } finally {
-    if (shareStarted) {
-      await returnFromShare(device, user).catch(() => progress('微信分享页面未能自动退出，请在手机上返回'))
-    }
     try {
       const cleaned = await shell(device, uri ? content('delete', uri) : content('delete', collection, ...condition))
       if (cleaned.code !== 0) throw new Error()
       if (remote) await shell(device, ['rmdir', remote.slice(0, remote.lastIndexOf('/'))])
     } catch {
-      await progress('手机上的临时分享附件未能清理')
+      await diagnostic(progress, '手机上的临时分享附件未能清理')
     }
   }
 }

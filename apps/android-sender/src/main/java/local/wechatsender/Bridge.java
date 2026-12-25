@@ -104,10 +104,14 @@ public final class Bridge extends AccessibilityService {
                 if (request.optBoolean("group")) preparedOriginalName = request.optString("original_name");
             }
             preparedTarget = target;
-            require(chatReady(target), "会话校验失败，标题匹配数 " + titles(target).size()
-                + "，可编辑控件数 " + matching(AccessibilityNodeInfo::isEditable).size()
-                + "，页面控件：" + pageShape(target));
-            return new JSONObject();
+            // The folded list can remain in the accessibility tree while the chat slides in.
+            for (int attempt = 0; attempt < 7; attempt++) {
+                if (attempt > 0) Thread.sleep(250);
+                if (chatReady(target)) return new JSONObject();
+            }
+            List<AccessibilityNodeInfo> page = nodes();
+            throw new IOException("会话校验失败，标题匹配数 " + titles(page, target)
+                + "，可编辑控件数 " + page.stream().filter(AccessibilityNodeInfo::isEditable).count());
         }
         boolean mentioning = action.equals("mention_text");
         require(action.equals("text") || mentioning, "未知操作");
@@ -262,12 +266,15 @@ public final class Bridge extends AccessibilityService {
         Rect recent = new Rect();
         unique(named("最近聊天"), "最近聊天分区").getBoundsInScreen(recent);
         List<AccessibilityNodeInfo> rows = shareRows(target, recent.bottom);
+        String source = "最近聊天";
+        if (!rows.isEmpty()) rows = stableShareRows(target, recent.bottom, rows);
         if (rows.isEmpty() && request.optBoolean("group")) {
             List<AccessibilityNodeInfo> folded = shareRows("折叠的聊天", recent.bottom);
             if (folded.size() == 1) {
-                click(folded.get(0));
+                click(folded.get(0), "分享折叠入口");
                 pause();
-                rows = shareRows(target, 0);
+                source = "折叠列表";
+                rows = stableShareRows(target, 0, shareRows(target, 0));
                 if (rows.isEmpty()) {
                     require(performGlobalAction(GLOBAL_ACTION_BACK), "无法退出折叠列表");
                     pause();
@@ -277,17 +284,18 @@ public final class Bridge extends AccessibilityService {
         if (rows.isEmpty()) {
             List<AccessibilityNodeInfo> inputs = matching(AccessibilityNodeInfo::isEditable);
             if (inputs.isEmpty()) {
-                click(unique(named("搜索"), "微信分享搜索入口"));
+                click(unique(named("搜索"), "微信分享搜索入口"), "分享搜索入口");
                 pause();
             }
             AccessibilityNodeInfo query = unique(AccessibilityNodeInfo::isEditable, "微信分享搜索框");
             setText(query, target);
             Rect bounds = new Rect();
             query.getBoundsInScreen(bounds);
-            rows = shareRows(target, bounds.bottom);
+            source = "搜索结果";
+            rows = stableShareRows(target, bounds.bottom, shareRows(target, bounds.bottom));
         }
         require(rows.size() == 1, "分享会话匹配数为 " + rows.size() + "，请确认手机备注唯一且可搜索");
-        click(rows.get(0));
+        click(rows.get(0), "分享" + source + "会话");
         pause();
         AccessibilityNodeInfo send;
         try {
@@ -309,7 +317,7 @@ public final class Bridge extends AccessibilityService {
                     || groupLabel.matcher(value(n.getContentDescription())).matches())))).size() == 1,
                 "分享确认页未核对到唯一收件人");
             if (request.getBoolean("dry_run")) {
-                click(unique(named("取消"), "取消分享按钮"));
+                click(unique(named("取消"), "取消分享按钮"), "分享演练取消按钮");
                 return new JSONObject();
             }
         } catch (Exception error) {
@@ -320,7 +328,7 @@ public final class Bridge extends AccessibilityService {
             throw error;
         }
         clicked[0] = true;
-        click(send);
+        click(send, "分享发送按钮");
         for (int attempt = 0; attempt < 8; attempt++) {
         pause();
             AccessibilityNodeInfo stay = sentConfirmation();
@@ -348,6 +356,29 @@ public final class Bridge extends AccessibilityService {
             && filename.length() > parts[0].length() + parts[1].length()
             && filename.startsWith(parts[0]) && filename.endsWith(parts[1]);
     }
+    // Re-read the exact recipient. A recycled search row may still advertise ACTION_CLICK.
+    // Stop on ambiguity, and never retry the actual Send action.
+    private List<AccessibilityNodeInfo> stableShareRows(String target, int minTop,
+            List<AccessibilityNodeInfo> rows) throws Exception {
+        Rect previous = new Rect();
+        for (int attempt = 0; attempt < 8; attempt++) {
+            if (rows.size() > 1) return rows;
+            if (rows.size() == 1) rows.get(0).getBoundsInScreen(previous);
+            Thread.sleep(225);
+            List<AccessibilityNodeInfo> next = shareRows(target, minTop);
+            if (next.size() > 1) return next;
+            if (rows.size() == 1 && next.size() == 1 && rows.get(0).equals(next.get(0))) {
+                AccessibilityNodeInfo fresh = next.get(0);
+                Rect bounds = new Rect();
+                fresh.getBoundsInScreen(bounds);
+                if (fresh.isEnabled() && bounds.equals(previous) && !bounds.isEmpty()) return next;
+            }
+            rows = next;
+        }
+        require(rows.isEmpty(), "分享会话列表仍在刷新，未选择收件人");
+        return rows;
+    }
+
     private List<AccessibilityNodeInfo> shareRows(String target, int minTop) {
         List<AccessibilityNodeInfo> rows = new ArrayList<>();
         for (AccessibilityNodeInfo node : matching(n -> !n.isEditable() && target.contentEquals(value(n.getText())))) {
@@ -355,7 +386,7 @@ public final class Bridge extends AccessibilityService {
             node.getBoundsInScreen(label);
             if (label.top < minTop) continue;
             AccessibilityNodeInfo row = clickable(node);
-            if (row == null) continue;
+            if (row == null || row.isEditable()) continue;
             Rect bounds = new Rect();
             row.getBoundsInScreen(bounds);
             boolean duplicate = false;
@@ -401,26 +432,30 @@ public final class Bridge extends AccessibilityService {
         List<AccessibilityNodeInfo> direct = conversationRows(target);
         require(direct.size() <= 1, "首页有多个同名会话");
         if (direct.size() == 1) {
-            click(direct.get(0));
-        pause();
+            click(direct.get(0), "首页会话");
+            pause();
             return;
         }
         List<AccessibilityNodeInfo> folded = matching(named("折叠的聊天"));
         if (folded.size() == 1) {
-            click(folded.get(0));
-        pause();
+            click(folded.get(0), "首页折叠入口");
+            pause();
             List<AccessibilityNodeInfo> groups = conversationRows(target);
+            for (int attempt = 0; attempt < 5 && groups.isEmpty(); attempt++) {
+                Thread.sleep(250);
+                groups = conversationRows(target);
+            }
             require(groups.size() <= 1, "折叠列表有多个同名会话");
             if (groups.size() == 1) {
-                click(groups.get(0));
+                click(groups.get(0), "折叠会话");
                 pause();
                 return;
             }
             require(performGlobalAction(GLOBAL_ACTION_BACK), "无法退出折叠列表");
-        pause();
+            pause();
             require(home(), "无法返回聊天首页");
         }
-        click(unique(named("搜索"), "首页搜索入口"));
+        click(unique(named("搜索"), "首页搜索入口"), "首页搜索入口");
         pause();
         setText(unique(n -> n.isEditable(), "搜索输入框"), target);
         pause();
@@ -431,8 +466,8 @@ public final class Bridge extends AccessibilityService {
         }
         if (group) require(results.size() == 1, "搜索页本地群聊匹配数为 " + results.size());
         require(results.size() == 1, "目标会话匹配数为 " + results.size());
-        click(results.get(0));
-        for (int attempt = 0; attempt < 4 && !inChat(target); attempt++) pause();
+        click(results.get(0), "搜索结果");
+        pause();
     }
 
     private List<AccessibilityNodeInfo> groupSearchRows(String target) throws Exception {
@@ -487,33 +522,38 @@ public final class Bridge extends AccessibilityService {
         return false;
     }
 
-    private List<AccessibilityNodeInfo> titles(String name) {
+    private long titles(List<AccessibilityNodeInfo> page, String name) {
         int screenHeight = getResources().getDisplayMetrics().heightPixels;
         java.util.regex.Pattern groupTitle = java.util.regex.Pattern.compile(
             java.util.regex.Pattern.quote(name) + "(?:\\s*[（(]\\d+[）)])?[\\s\\p{Cf}\\uFFFC]*");
-        return matching(n -> {
+        return page.stream().filter(n -> {
+            // In a folded chat these are rows from the list underneath the chat, not its title.
+            String id = n.getViewIdResourceName();
+            if ("com.tencent.mm:id/cj0".equals(id) || "com.tencent.mm:id/kbq".equals(id)) return false;
             Rect bounds = new Rect();
             n.getBoundsInScreen(bounds);
-            return !n.isEditable() && bounds.top < screenHeight * .15
+            return !n.isEditable() && bounds.top >= 0 && bounds.top < screenHeight * .15
                 && (named(name).test(n) || groupTitle.matcher(value(n.getText())).matches()
                     || groupTitle.matcher(value(n.getContentDescription())).matches());
-        });
+        }).count();
     }
 
     private boolean chatReady(String target) {
-        if (inChat(target)) return true;
+        List<AccessibilityNodeInfo> page = nodes();
+        if (page.stream().filter(AccessibilityNodeInfo::isEditable).count() != 1) return false;
+        long matched = titles(page, target);
+        if (matched > 0) return matched == 1;
+        if (page.stream().filter(n -> n.isEditable() && "com.tencent.mm:id/bkk".equals(n.getViewIdResourceName())).count() != 1
+                || page.stream().filter(n -> "com.tencent.mm:id/fq".equals(n.getViewIdResourceName())
+                    && named("聊天信息").test(n)).count() != 1) return false;
         if (target.equals(preparedTarget) && !preparedOriginalName.isEmpty()
-                && matching(n -> "com.tencent.mm:id/nqs".equals(n.getViewIdResourceName())
-                    && named(preparedOriginalName).test(n)).size() == 1
-                && matching(n -> n.isEditable() && "com.tencent.mm:id/bkk".equals(n.getViewIdResourceName())).size() == 1
-                && matching(n -> "com.tencent.mm:id/fq".equals(n.getViewIdResourceName())
-                    && named("聊天信息").test(n)).size() == 1) return true;
-        return "文件传输助手".equals(target) && target.equals(preparedTarget)
-            && matching(n -> n.isEditable() && "com.tencent.mm:id/bkk".equals(n.getViewIdResourceName())).size() == 1
-            && matching(n -> "com.tencent.mm:id/fq".equals(n.getViewIdResourceName()) && named("聊天信息").test(n)).size() == 1;
+                && page.stream().filter(n -> "com.tencent.mm:id/nqs".equals(n.getViewIdResourceName())
+                    && named(preparedOriginalName).test(n)).count() == 1) return true;
+        return "文件传输助手".equals(target) && target.equals(preparedTarget);
     }
     private boolean inChat(String name) {
-        return !titles(name).isEmpty() && matching(AccessibilityNodeInfo::isEditable).size() == 1;
+        List<AccessibilityNodeInfo> page = nodes();
+        return titles(page, name) == 1 && page.stream().filter(AccessibilityNodeInfo::isEditable).count() == 1;
     }
 
     private String pageShape(String target) {
@@ -599,8 +639,12 @@ public final class Bridge extends AccessibilityService {
     }
 
     private static void click(AccessibilityNodeInfo node) throws IOException {
+        click(node, "控件");
+    }
+
+    private static void click(AccessibilityNodeInfo node, String label) throws IOException {
         node = clickable(node);
-        require(node != null && node.performAction(AccessibilityNodeInfo.ACTION_CLICK), "控件无法点击");
+        require(node != null && node.performAction(AccessibilityNodeInfo.ACTION_CLICK), label + "无法点击");
     }
 
     private static void clearDraft(AccessibilityNodeInfo input) throws Exception {

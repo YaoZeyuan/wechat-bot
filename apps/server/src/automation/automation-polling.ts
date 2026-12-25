@@ -40,8 +40,8 @@ function messageIdentity(row: PollMessage) {
   return row.messageId
 }
 
-function incoming(groupId: string, identity: string, row: PollMessage): UserPluginEvent | null {
-  if (row.direction !== 'in' || (row.kind !== 'text' && row.kind !== 'quote')) return null
+function messageEvent(groupId: string, identity: string, row: PollMessage): UserPluginEvent | null {
+  if (row.kind !== 'text' && row.kind !== 'quote') return null
   const sender = row.sender?.username
   if (!sender || !row.timestampMs) throw new ReaderError(502, '文本消息缺少发送者或时间戳')
   return {
@@ -63,6 +63,7 @@ export class GroupPoller {
     source: PollSource, group: string, dispatch: DispatchIncoming,
     options: {
       botId?: string; active: () => boolean; onRead?: (startedAt: number, count: number) => void
+      onBotMention?: DispatchIncoming
       onReset?: (previous: string, newest: string) => void
     },
   ): Promise<number> {
@@ -110,14 +111,24 @@ export class GroupPoller {
     if (!rows.size) return 0
     options.onRead?.(startedAt, rows.size)
 
-    const events = [...rows].reverse().map(([id, row]) => ({
-      event: incoming(group, `${source.accountRef}:${id}`, row),
-      quotes: row.kind === 'quote' ? row.quotes ?? [] : undefined,
-      quoteServerId: row.kind === 'quote' ? row[quotedMessageServerId] : undefined,
-    }))
-    for (const { event, quotes, quoteServerId } of events) {
+    const events = [...rows].reverse().flatMap(([id, row]) => {
+      if (row.direction !== 'in' && row.direction !== 'out') return []
+      // Direction is relative to the reader, which can be a different account from the bot.
+      // Only the dedicated mention handler may receive a reader's own messages.
+      const mention = options.botId && row.mentioned_user_ids?.includes(options.botId) ? options.onBotMention : undefined
+      const handle = mention ?? (row.direction === 'in' ? dispatch : undefined)
+      if (!handle) return []
+      const event = messageEvent(group, `${source.accountRef}:${id}`, row)
+      if (!event || event.sender_id === options.botId) return []
+      return [{
+        handle, event,
+        quotes: row.kind === 'quote' ? row.quotes ?? [] : undefined,
+        quoteServerId: row.kind === 'quote' ? row[quotedMessageServerId] : undefined,
+      }]
+    })
+    for (const { handle, event, quotes, quoteServerId } of events) {
       if (!options.active()) return 0
-      if (event && event.sender_id !== options.botId) await dispatch(event, quotes, quoteServerId)
+      await handle(event, quotes, quoteServerId)
     }
     if (!options.active()) return 0
     this.store.saveCursor(key, newest)

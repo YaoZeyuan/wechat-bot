@@ -12,14 +12,45 @@ description: 在 Apifox 里试调微信工作台的只读 MCP 工具。查找成
 | 这句话前后在讨论什么？ | [查消息前后文](#query_group_context) | 原消息全文、前文和后文预览 |
 | 群里叫小林的是哪位？ | [查找群成员](#find_group_members) | 匹配的本群成员候选 |
 | 本群的系统通知有哪些？ | [搜消息](#search_group_messages) | 类型和关键词匹配的消息片段 |
-| 半年里谁发的网页最多？ | [统计消息](#summarize_group_messages) | 命中总数、分组计数和扫描范围 |
+| 上个月谁发的网页最多？ | [统计消息](#summarize_group_messages) | 命中总数、分组计数和扫描范围 |
 
 ## 在 Apifox 中试调 {#apifox}
 
 1. [启动微信工作台服务](../guide/getting-started)，确认目标群有聊天记录。按[账号、群和成员 ID 的获取方法](./mcp#arguments)准备实际值。
 2. 在 Apifox 中新建 HTTP 请求，选择 `POST`，地址填 `http://127.0.0.1:8000/mcp`。端口以工作台「服务控制」显示的值为准。请求体选择 JSON，设置 `Content-Type: application/json`。
-3. 首次连接按[接入指南](./mcp#example)发送 `initialize` 和 `notifications/initialized`，把协商的版本填入请求头 `MCP-Protocol-Version`。下列示例使用 `2025-11-25`。
+3. 首次连接按下方示例分别发送 `initialize` 和 `notifications/initialized`。从初始化响应读取 `result.protocolVersion`，在后续请求头 `MCP-Protocol-Version` 中填入该值。下列示例使用 `2025-11-25`。
 4. 复制对应工具的完整请求体，替换虚构的 ID 和时间范围。也可以在已连接的 MCP 客户端中选中工具，只粘贴 `params.arguments` 内的对象。示例返回均节选自合成的 `result.structuredContent`，仅展示与查询有关的字段。
+
+::: details 展开初始化和工具发现的请求体
+第一步，发送初始化请求。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "init",
+  "method": "initialize",
+  "params": {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {},
+    "clientInfo": { "name": "apifox-demo", "version": "1.0" }
+  }
+}
+```
+
+第二步，带上协商好的版本，发送不带 `id` 的通知。收到 HTTP `202` 和空响应体即可继续。
+
+```json
+{ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }
+```
+
+第三步，确认 `result.tools` 中包含准备调用的工具。
+
+```json
+{ "jsonrpc": "2.0", "id": "list", "method": "tools/list", "params": {} }
+```
+:::
+
+每项工具都要传当前读取账号的 `account_ref` 和一个群的 `group_id`。时间使用 Unix 毫秒，包含起点、排除终点。各节的参数表与可展开的输入、返回结构来自服务端的工具定义。若用 Agent 日志对照，请先区分[公开参数与模型内部编号](./mcp#scope)。
 
 ::: tip 已有接入方如何继续读取完整正文
 两个历史工具现在默认每条预览 **100 个 Unicode 码点**。若原客户端假定每条都是全文，请显式传 `"full_text": true` 并省略 `preview_chars`。只需核对某一句时，先看 `text_truncated`，为 `true` 时按该条的 `messageId` 取全文。预览仅截取 `text`，工作台的聊天记录页仍按原规则显示正文。
@@ -199,73 +230,180 @@ description: 在 Apifox 里试调微信工作台的只读 MCP 工具。查找成
 }
 ```
 
-返回的 `item` 是原消息全文，`before` 和 `after` 分别按从旧到新的顺序排列，周边正文默认预览前 100 字。原消息单独计算，前后条数之和最多 100，后文最多 10 条。想再向前读时，可用 `before` 第一条的消息 ID 作为下一次的起点，将 `after` 设为 0，并沿用同一账号、群和截止时刻。
+按 `before` → `item` → `after` 拼接即可还原讨论顺序。下例省略部分字段。群里在截止时间前没有后续发言，因此 `after` 为空。
+
+```json
+{
+  "before": [{ "messageId": "message_0:1", "text": "聚餐几点？" }],
+  "item": { "messageId": "message_0:2", "text": "明天上午十点集合，聚餐定在中午十二点。" },
+  "after": []
+}
+```
+
+- `item` 返回原消息全文。若原消息时间等于或晚于必填的 `end_ms`，会返回 `404`，请先核对截止时间。
+- `before` 和 `after` 各自从旧到新，默认各取 10 条，周边正文固定预览前 100 字。前后合计最多 100 条，后文最多 10 条，原消息单独计算。要读前 100 条，请同时指定 `"before": 100, "after": 0`。
+- 此工具不接受 `cursor`、`start_ms` 或预览选项。要继续向前读，可把 `before` 第一条的 `messageId` 作为新的 `message_id`，将 `after` 设为 0，并沿用同一账号、群和截止时间。
 
 ## 查找群成员 {#find_group_members}
 
 <!-- mcp-reference: find_group_members -->
 
-以下 JSON 是 `tools/call` 的 `params`。换成本机已选账号和目标群。结果保留同名候选，优先返回全名匹配项。若 `complete: false`，群成员名单在本机不完整，不能根据空结果判断其是否在群。
+只知道昵称时，先查本机的当前群成员名单。查询会在群昵称、原昵称和显示名称里查找包含这段文字的候选，忽略大小写，完整匹配排在前面。
 
 ```json
 {
-  "name": "find_group_members",
-  "arguments": {
-    "account_ref": "0123456789abcdef01234567",
-    "group_id": "test-room@chatroom",
-    "query": "小林"
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "tools/call",
+  "params": {
+    "name": "find_group_members",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "group_id": "test-room@chatroom",
+      "query": "小林"
+    }
   }
 }
 ```
+
+同名成员会分别返回。下例中应先核对具体是哪一位，再把相应的 `id` 传给[成员历史](#query_group_member_history)的 `member_id`。
+
+```json
+{
+  "items": [
+    { "id": "fixture-member", "name": "小林", "group_nickname": "小林" },
+    { "id": "fixture-other", "name": "小林", "group_nickname": "" }
+  ],
+  "has_more": false,
+  "complete": true
+}
+```
+
+`complete: false` 表示本机缺少完整的当前名单，不能据此判断某人是否在群。`has_more: true` 表示候选数超过 `limit`，可缩小名称范围或将 `limit` 从默认 10 调高到最多 100。此工具不支持游标。查询已退群成员的历史发言时，可从过去的群消息核对 `sender.username`。
+
+## 搜索和统计的筛选条件 {#filters}
+
+[`search_group_messages`](#search_group_messages) 和 [`summarize_group_messages`](#summarize_group_messages) 使用相同的筛选规则。不同条件同时生效，未指定的条件不限制结果。要查全部类型或不限定关键词，请省略对应字段，空数组会返回 `422`。
+
+| 条件 | 用法 |
+| --- | --- |
+| `start_ms`、`end_ms` | 都可省略。两者都传时，结束时间必须晚于开始时间 |
+| `sender`、`mentioned` | 前者是发言人的内部 ID，后者是被微信实际 @ 的成员 ID。查文字中出现的名字请用 `keywords` |
+| `keywords`、`match` | 1–8 个非空关键词，每个最多 100 个字符，忽略大小写做子串匹配。`all` 要求同一条消息中全部命中，`any` 只需命中一个 |
+| `kinds` | 传 1–19 个下列类型值，匹配任意一个即可 |
+
+| 消息类别 | `kinds` 可用值 |
+| --- | --- |
+| 文字、引用、合并转发、系统通知 | `text`、`quote`、`forwarded`、`system` |
+| 图片、语音、视频、表情、文件 | `image`、`voice`、`video`、`emoji`、`file` |
+| 网页、名片、小程序、视频号 | `link`、`contact_card`、`mini_program`、`channel_post` |
+| 位置、共享位置、通话、红包、转账、其他 | `location`、`location_share`、`call`、`red_packet`、`transfer`、`other` |
+
+关键词查找解码后的正文、文件名、链接和文章信息、引用及合并转发文字。同一条消息里的不同字段可以分别命中多个关键词，统计时仍只算一条。工具只检查本机已解析出的文字，不会打开外部网页或识别图片中的文字。
 
 ## 搜消息 {#search_group_messages}
 
 <!-- mcp-reference: search_group_messages -->
 
-将 `kinds` 设为 `["system"]` 可以查本地留存的系统通知。下面示例从新到旧查看提到「小林」的通知。省略关键词可按类型浏览。几种类型之间任一匹配即可，时间、发言人、被 @ 的人等不同条件同时生效。正文、网页卡片和转发文字在解码后匹配。
+以下示例从新到旧查看提到「小林」的系统通知。若要找最早的记录，可加 `"order": "oldest"`。省略关键词可按类型浏览。更多组合见[筛选条件](#filters)。
 
 ```json
 {
-  "name": "search_group_messages",
-  "arguments": {
-    "account_ref": "0123456789abcdef01234567",
-    "group_id": "test-room@chatroom",
-    "kinds": ["system"],
-    "keywords": ["小林"],
-    "end_ms": 1710001000000,
-    "limit": 10
+  "jsonrpc": "2.0",
+  "id": 6,
+  "method": "tools/call",
+  "params": {
+    "name": "search_group_messages",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "group_id": "test-room@chatroom",
+      "kinds": ["system"],
+      "keywords": ["小林"],
+      "end_ms": 1710001000000,
+      "limit": 10
+    }
   }
 }
 ```
 
-- 每条返回命中处附近的片段，最长 200 个 Unicode 码点。按 `messageId` 可以继续查原文。
-- `coverage.complete` 表示已扫到当前查询末尾。每次最多处理 4,000 个候选，也有约 8 秒的扫描时间限制。即使本页没有命中，只要还有 `next_cursor`，就可以沿用同一组条件继续查。
-- `coverage.start_ms`、`end_ms` 表示请求范围，`first_scanned_ms`、`last_scanned_ms` 表示本次考察候选的时间跨度。省略请求起点可以查到本机最早的数据。为保持翻页截止时间一致，建议显式传 `end_ms`。
+下例检查了三条候选，其中一条命中。系统通知的 `sender.username` 为空，邀请关系需要根据通知原文核对。
+
+```json
+{
+  "items": [{
+    "messageId": "message_0:0",
+    "timestampMs": 1709999999000,
+    "kind": "system",
+    "text": "小齐邀请小林加入了群聊",
+    "text_truncated": false,
+    "missing_body": false
+  }],
+  "has_more": false,
+  "next_cursor": null,
+  "coverage": {
+    "start_ms": null, "end_ms": 1710001000000,
+    "first_scanned_ms": 1709999980000, "last_scanned_ms": 1709999999000,
+    "scanned_count": 3, "complete": true
+  }
+}
+```
+
+- **核对原文**　片段最多 200 个 Unicode 码点，可能来自引用或转发内容。`text_truncated` 为真时请按 `messageId` [展开单条](#query_group_message)或[查前后文](#query_group_context)。若系统通知显示 `missing_body: true`，本机缺少正文。
+- **继续搜索**　默认按 `newest` 从新到旧，每页默认 10 条，最多 100 条。只要 `next_cursor` 有值，即使本页 `items` 为空也可以继续。将它原样传入 `cursor`，保持账号、群、排序和[筛选条件](#filters)不变。建议首轮就固定 `end_ms`。
+- **判断进度**　`coverage.complete` 为真表示从本页起点已查到末尾。`start_ms`、`end_ms` 是请求范围，`first_scanned_ms`、`last_scanned_ms` 是本次扫描候选中的最早和最晚时间。`scanned_count` 记录检查的候选条数，命中数看 `items.length`。
+- **判断停止原因**　`coverage.stop_reason` 为 `page_limit` 表示已达到本页返回条数，`scan_limit` 表示已检查 4,000 条候选，`time_limit` 表示达到约 8 秒的扫描时限。后两种情况下，剩余范围可能还有命中。
 
 ## 统计消息 {#summarize_group_messages}
 
 <!-- mcp-reference: summarize_group_messages -->
 
-统计支持相同的筛选条件。省略 `group_by` 时返回匹配消息总数。指定 `group_by` 时，`groups` 可按发言人、消息类型或北京时间日期分组。以下示例统计指定时间内每名成员发布的网页消息，返回前五组。
+沿用[搜索的筛选条件](#filters)，省略 `group_by` 就能查总数。以下示例按发言人统计北京时间 2024 年 3 月的网页消息，最多列出五组。
 
 ```json
 {
-  "name": "summarize_group_messages",
-  "arguments": {
-    "account_ref": "0123456789abcdef01234567",
-    "group_id": "test-room@chatroom",
-    "kinds": ["link"],
-    "start_ms": 1709251200000,
-    "end_ms": 1711929600000,
-    "group_by": "sender",
-    "limit": 5
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "tools/call",
+  "params": {
+    "name": "summarize_group_messages",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "group_id": "test-room@chatroom",
+      "kinds": ["link"],
+      "start_ms": 1709222400000,
+      "end_ms": 1711900800000,
+      "group_by": "sender",
+      "limit": 5
+    }
   }
 }
 ```
 
-- 一条消息计一次。分组列表受 `limit` 限制，`total_matches` 仍计入本次扫描全部命中。统计中的 `has_more` 表示还有未显示的分组，`coverage.complete` 表示扫描完整性。
-- 仅按时间查总数时，直接在本群消息分片计数，无需扫描原文。其他统计每次最多扫描 50,000 条候选，也有约 8 秒的扫描时间限制。若 `coverage.complete: false`，总数和各组计数仅包含本次已查部分。可以缩小时间或筛选范围再查。
-- 传 `estimate_chars: true` 可附带正文长度估计。`estimate_sample_count` 记录参与估算的命中条数。工具不会为估算向模型传正文。
+下例共命中七条网页消息，两位成员分别发布五条和两条。
+
+```json
+{
+  "total_matches": 7,
+  "distinct_senders": 2,
+  "groups": [
+    { "key": "fixture-member", "label": "小林", "count": 5 },
+    { "key": "fixture-host", "label": "小齐", "count": 2 }
+  ],
+  "has_more": false,
+  "coverage": { "scanned_count": 12, "complete": true }
+}
+```
+
+| 想核对的内容 | 如何读返回值 |
+| --- | --- |
+| 匹配消息有几条 | 读取 `total_matches`。仅限定群和时间查总数时，服务直接计数，`scanned_count` 为 0，省略 `distinct_senders` |
+| 谁发得最多 | `group_by: "sender"` 按条数降序排列，`key` 为成员 ID。系统和未知发言人分别分组，`key` 均为 `null`，不计入可识别的发言人数 `distinct_senders` |
+| 哪类消息多、哪天发了多少 | `group_by: "kind"` 按条数降序，`group_by: "day"` 按北京时间日期升序 |
+| 分组是否列完 | `has_more: true` 表示尚有分组未显示。`limit` 默认 10，最多 100，只影响显示的组数。统计不接受 `cursor` 或 `order` |
+| 全部范围是否查完 | 先看 `coverage.complete`。除直接计数外，每次从新到旧最多检查 50,000 条候选，扫描时限约 8 秒。若未完成，计数和排名只代表已扫部分 |
+| 正文大约有多长 | 传 `estimate_chars: true`，按最先命中的最多 64 条估算 `estimated_body_chars`。`estimate_sample_count` 是样本数。估算值按 Unicode 码点计算，实际阅读量要看调用方取回了哪些正文 |
+
+若扫描未完成，可将原范围拆成互不重叠的时间段，逐段确认 `coverage.complete: true` 后累加 `total_matches`。同一个人可能在多个时间段发言，不能直接相加 `distinct_senders`。若要合并各段分组，还要确保每段 `has_more: false`。
 
 ## 检查预览边界 {#preview}
 

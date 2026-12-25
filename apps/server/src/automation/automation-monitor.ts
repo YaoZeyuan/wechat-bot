@@ -8,7 +8,7 @@ import {
   type InstalledUserPlugin, type TextOperation, type UserPluginEvent,
 } from '@wechat-bot/builtin-plugins'
 import { aiChatConfiguration, createAutomationDatabase, inheritedSettings, storedModel } from './automation-config.js'
-import { GroupPoller, PollingScheduler } from './automation-polling.js'
+import { GroupPoller, PollingScheduler, type DispatchIncoming } from './automation-polling.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { buildAutomaticTrial, groupSummaryAttachment } from '../reports/report-previews.js'
@@ -278,12 +278,15 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
         accountRef: reader.accountRef,
         page: (groupId: string, offset: number, limit: number) => reader.history(groupId, { offset, limit }).items,
       }
-      const dispatch: Parameters<GroupPoller['poll']>[2] = async (event, quotes, quoteServerId) => {
-        const dialogue = plan.builtins.get(agentDialoguePlugin)
-        if (stillSelected() && dialogue?.enabled && dialogue.global_enabled && bot && event.mentioned_user_ids.includes(bot)) {
+      const traced = (handle: DispatchIncoming): DispatchIncoming => (...args) => this.logs
+        ? this.logs.withBusinessTrace(() => handle(...args), { fresh: true })
+        : handle(...args)
+      const dialogue = plan.builtins.get(agentDialoguePlugin)
+      const onBotMention = dialogue?.enabled && dialogue.global_enabled && bot
+        ? traced(async (event, quotes, quoteServerId) => {
           this.#agentReply(reader, event, quotes, quoteServerId, bot, stillSelected, suppressSend)
-          return
-        }
+        }) : undefined
+      const dispatch: DispatchIncoming = async (event, quotes) => {
         if (quotes === undefined && stillSelected()) await this.#dispatchBrowser(event)
         for (const { plugin, settings } of plan.user) {
           if (!stillSelected()) return
@@ -322,10 +325,8 @@ export class AutomationMonitoringController implements OnApplicationBootstrap, B
         }
       }
       const startedAt = performance.now()
-      const count = await this.#poller.poll(source, plan.groupId, (event, quotes, quoteServerId) => this.logs
-        ? this.logs.withBusinessTrace(() => dispatch(event, quotes, quoteServerId), { fresh: true })
-        : dispatch(event, quotes, quoteServerId), {
-        botId: bot, active: stillSelected,
+      const count = await this.#poller.poll(source, plan.groupId, traced(dispatch), {
+        botId: bot, onBotMention, active: stillSelected,
         onRead: (startedAt, count) => this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',
           stage: 'read_history', status: 'completed', startedAt, count }),
         onReset: () => this.logs?.lifecycle({ module: 'automation', event: 'automation.poll',

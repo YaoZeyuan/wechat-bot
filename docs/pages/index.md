@@ -4,7 +4,7 @@ sidebar: false
 aside: false
 pageClass: handbook-home
 title: 微信工作台
-description: 在 DSH 中查看和导出本机微信聊天记录，通过 MCP 让其他插件查询群聊。
+description: 查阅微信工作台功能索引，学习导出聊天与朋友圈、配置群机器人、调试 Agent、连接发送手机和接入 MCP。
 ---
 
 <script setup>

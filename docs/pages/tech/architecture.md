@@ -1,5 +1,5 @@
 ---
-description: 从打开 DSH 侧栏到加载聊天记录，了解微信工作台的宿主、服务进程、数据流和故障诊断。
+description: 了解微信工作台的 DSH 宿主、NestJS 子进程、群监听、Agent 运行时、Android 发送队列和故障诊断。
 ---
 
 <script setup>
@@ -8,7 +8,7 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 
 # 项目架构与流程图
 
-微信工作台随 DSH 加载。DSH 负责显示面板和管理本机服务。服务启动后，用户可以在面板里[查看消息](../guide/history)、[发起导出](../guide/exports)，其他本机插件也可以通过 MCP 查询群聊。
+微信工作台随 DSH 加载。DSH 负责显示面板、管理本机服务和运行 Agent。NestJS 子进程负责[读取](../guide/history)、[导出](../guide/exports)、[群监听](../guide/group-bot)和投递任务。其他本机插件可以通过 MCP 查询群聊。
 
 <WorkbenchFlow />
 
@@ -25,12 +25,30 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 | 调用方 | 请求发往 | 示例路径 |
 | --- | --- | --- |
 | DSH 侧栏、服务控制面板 | DSH 宿主的 Web 服务 | `/wechat-workbench/status`、`/wechat-workbench/logs` |
+| Agent 调试页 | DSH 宿主的 Web 服务 | `POST /wechat-workbench/agent/runs` |
 | 工作台里的 Vue 页面 | 工作台子进程 | `/api/reader/history/messages`、`/api/reader/exports/chat` |
 | 其他本机插件 | 同一个工作台子进程 | `POST /mcp` |
 
 服务默认使用 `8000`。启动时指定 `0` 会由系统分配可用端口。同一 DSH 实例里的插件可通过 `ctx.get('wechatWorkbench')?.status()` 获取实际地址，详见 [MCP 接入](./mcp)。
 
 宿主验证 DSH 用户身份和请求来源。本机服务检查回环地址、`Host` 以及请求携带的 `Origin`。MCP 工具没有独立的插件授权流程，只应让受信任的本机程序访问。不要把该端口转发到公网。
+
+## 一条群消息如何得到回复 {#dialogue}
+
+以「自由对话」为例，工作台的 DSH 宿主插件加载 TypeScript Agent 运行时。群内提问通过父子进程之间的 IPC 发起，无需再启动一个 Agent HTTP 服务。
+
+| 环节 | 执行位置 | 处理内容 |
+| --- | --- | --- |
+| 读取 | NestJS 子进程 | 按读取账号和群保存进度。首次定位到最新消息，后续按时间顺序处理新消息 |
+| 分发 | 群监听 | 仅在插件全局和本群都启用时注册直接 @ 处理器。按微信记录的被提及成员 ID 判断，排除机器人自己。普通插件仍只接收入站消息 |
+| 请求 | 子进程 → DSH 宿主 | 绑定账号、群、提问者和引用信息，经 IPC 发送请求。相同账号和群已有任务时，直接生成忙碌提示 |
+| 查询与回答 | DSH 宿主 | 根据问题选用 Skill，按需调用[只读群聊工具](./mcp#scope)。运行时精简提交给模型的结果，将回复文本经 IPC 返回 |
+| 入队 | NestJS 子进程 | 再检查群和插件开关。按群、触发消息和插件生成稳定的任务 ID，避免重复入队。目标群来自触发消息 |
+| 执行 | 发送队列与 Android 手机 | 检查设备和 TalkBack，核对微信收件人，按任务模式演练或发送，保存执行步骤 |
+
+微信消息方向以**电脑读取账号**为准。此账号直接 @ 另一个机器人时方向为 `out`。只有包含真实机器人 @ 标记的文字或引用可以从这条路径进入自由对话。详见[触发规则](../guide/group-bot#mention)。
+
+[Agent 调试](../guide/agent)从 DSH 面板直接启动一轮运行，保留模型与工具交互轨迹，止于预览。群内自动回复可在[运行日志](../guide/group-bot#diagnosis)查看请求和入队阶段，再按任务 ID 对照[发送记录](../guide/sender#diagnosis)。
 
 ## 失败与退出
 
@@ -52,6 +70,9 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 | 服务启停和诊断 | `src/service.ts`、`src/server-logs.ts` |
 | 本机 HTTP 服务 | `apps/server/src/main.ts`、`apps/server/src/app.module.ts` |
 | 账号、消息及导出 | `apps/server/src/` 下的 `reader/`、`messages/`、`exports/`，见[读取与导出实现](./implementation) |
+| 监听进度、插件配置与分发 | `apps/server/src/automation/` 下的 `automation-polling.ts`、`automation-config.ts`、`automation-monitor.ts` |
+| Agent 请求和运行时 | `apps/server/src/automation/automation-agent-dialogue.ts`、`src/agent-ipc.ts`、`apps/agent/src/` |
+| 任务队列与手机控制 | `apps/server/src/sender/`、`apps/android-sender/` |
 | 工作台页面与文件保存 | `apps/web/src/`、`apps/web/src/dshWorkbench.ts` |
 | MCP 服务端和调用示例 | `apps/server/src/mcp/mcp-controller.ts`、`packages/group-chat/src/mcp.ts` |
 

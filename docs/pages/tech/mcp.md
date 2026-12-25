@@ -1,5 +1,5 @@
 ---
-description: 用 Node.js 从本机微信工作台查询群聊和成员发言，了解 MCP 工具发现、参数、游标分页及错误处理。
+description: 用 Node.js 接入微信工作台的七项只读 MCP 工具，查询群历史、查找成员、搜索和统计消息、核对前后文，处理分页与错误。
 ---
 
 # MCP 接入指南
@@ -16,7 +16,20 @@ description: 用 Node.js 从本机微信工作台查询群聊和成员发言，�
 | [`search_group_messages`](./mcp-tools#search_group_messages) | 按关键词、类型和时间找消息 |
 | [`summarize_group_messages`](./mcp-tools#summarize_group_messages) | 查消息总数和分组计数 |
 
-这些工具只读本机群聊数据。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
+这七项工具只读当前账号在本机留存的群聊数据。无需开启群监听或连接发送手机。插件应由用户指定账号、群和用途。若要把消息交给外部模型处理，请先征得授权，将发送的内容限制在任务所需范围内。
+
+## 外部插件与工作台 Agent 的区别 {#scope}
+
+外部插件以本机 `/mcp` 的 `tools/list` 为准。它不提供私聊查询、任意 SQL 执行或微信发送操作。若参考 Agent 调试日志编写请求，请查看「提交给 MCP 的参数」和工具原始返回值。
+
+| 项目 | 外部插件调用 `/mcp` | 工作台 Agent 内部 |
+| --- | --- | --- |
+| 账号、群 | 每次传 `account_ref` 和 `group_id` | 由运行时绑定到本轮账号和群 |
+| 消息、成员 | 使用 `messageId` 和成员内部 ID | 模型可用本轮短编号，如 `#17`、`@2` |
+| 时间 | 传 Unix 毫秒。省略可选的起止时间即可查询本机可读历史 | 运行时按技能限制范围，搜索和统计还可把 `period` 换算成时间参数 |
+| 可用工具 | 上表七项 | 可按技能增加 `read_skill`、`query_verification_context`、`read_query_result` 或 DSH 的 `web_search`、`web_fetch` |
+
+例如，外部插件要补查引用前文，调用 [`query_group_context`](./mcp-tools#query_group_context) 并传入原消息 ID 和截止时间。直接把模型的 `#17` 或 `period` 发给 MCP 会导致参数校验失败。
 
 ## 确定服务地址
 
@@ -128,7 +141,7 @@ MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RP
 | `GET /api/reader/history/conversations?kind=group&account_ref=…` | `items[].id`。支持 `q` 搜索，按 `offset` 和 `limit` 翻页 |
 | `GET /api/reader/monitored-groups/{group_id}/members?account_ref=…` | 返回数组，每个成员的 `id` 用于 `member_id` |
 
-昵称可能重复或改变。查询过去的发言时，也可以使用消息里的 `sender.username`，前提是该字段有值。
+只知道群昵称时，可以直接调用 [`find_group_members`](./mcp-tools#find_group_members)，将核对过的 `items[].id` 用作成员历史的 `member_id`，或用作搜索和统计的 `sender`、`mentioned`。昵称可能重复或改变。查询过去的发言时，也可以使用消息里的 `sender.username`，前提是该字段有值。
 
 ## 响应与分页
 
@@ -154,7 +167,7 @@ MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RP
 }
 ```
 
-- `items` 从新到旧排列。空数组表示该范围内没有可返回的记录。`sender.username`、`sender.display_name` 和 `message_label` 可能为 `null`。
+- 两个历史工具的 `items` 从新到旧排列，默认为 50 条，每页最多 100 条。空数组表示该范围内没有可返回的记录。`sender.username`、`sender.display_name` 和 `message_label` 可能为 `null`。
 - `has_more` 为 `true` 表示还有更早的消息。末页的 `next_cursor` 为 `null`。
 - 切换账号、群、成员或时间范围时，清空游标重新查询。分页位置由服务端计算，详见[跨分库分页](./implementation#pagination)。
 
@@ -169,6 +182,46 @@ if (page.has_more) {
   console.table(older.structuredContent.items, ['messageId', 'timestampMs', 'kind'])
 }
 ```
+
+## 先查总数，再核对一条通知 {#search-example}
+
+例如要查「小林是谁邀请入群的」，可先统计群里的相关系统通知，再检查一条原文和前后发言。将最小客户端中 `else` 分支里的代码替换为下方片段，用群 ID 运行。把「小林」换成通知里可能出现的名称。
+
+```js
+const scope = { account_ref, group_id: input }
+async function call(name, args) {
+  if (!tools.some(t => t.name === name)) throw new Error('工具未注册 ' + name)
+  const result = await rpc('tools/call', { name, arguments: { ...args, ...scope } })
+  const data = result.structuredContent
+  if (data.account_ref !== account_ref) throw new Error('账号不匹配')
+  return data
+}
+
+const filters = { kinds: ['system'], keywords: ['小林', '邀请'], end_ms: Date.now() }
+const stats = await call('summarize_group_messages', filters)
+console.log(stats.coverage.complete ? '总命中数' : '已扫描部分的命中数', stats.total_matches)
+
+let cursor = null
+for (let i = 0; i < 3; i++) {
+  const page = await call('search_group_messages', { ...filters, cursor, limit: 1 })
+  cursor = page.next_cursor
+  const hit = page.items[0]
+  if (hit) {
+    const context = await call('query_group_context', {
+      message_id: hit.messageId, end_ms: filters.end_ms, before: 3, after: 3
+    })
+    console.table([...context.before, context.item, ...context.after],
+      ['messageId', 'timestampMs', 'kind', 'text_truncated'])
+    break
+  }
+  if (!cursor) break
+}
+if (cursor) console.log('仍有候选未查完，可沿用同一组条件继续搜索')
+```
+
+示例限制为最多三次搜索，只打印消息元数据。原通知全文在 `context.item.text`，核对其中的邀请方和被邀请方后再下结论。关键词命中不能证明成员身份。若群昵称变过、通知未保留或正文缺失，可按时间段只筛 `system`，说明能查到的范围。
+
+搜索的 `next_cursor` 表示下一批待检查的位置，即使本页 `items` 为空也可能有下一页。统计不接受游标，请根据 [`coverage.complete` 和 `has_more`](./mcp-tools#summarize_group_messages) 分别判断统计是否完成、分组是否显示完全。
 
 ## 错误处理 {#errors}
 
