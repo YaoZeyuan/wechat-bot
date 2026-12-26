@@ -7,7 +7,7 @@ type JournalEvent = {
   event: string; module: string; level: string; failed: boolean
 }
 export type BusinessJournalFilter = {
-  id?: string; traceId?: string; reference?: string; cursor?: string; ascending?: boolean
+  id?: string; traceId?: string; reference?: string; cursor?: string; ascending?: boolean; operationId?: string
   start?: number; end?: number; event?: string; module?: string; level?: string; failedOnly?: boolean
 }
 
@@ -106,11 +106,12 @@ export class BusinessJournal<T extends JournalEvent> {
   }
 
   #entries(db: DatabaseSync, filter: BusinessJournalFilter) {
-    const { start, end, traceId, reference, module, event, level, id, cursor, failedOnly, ascending } = filter
+    const { start, end, traceId, reference, module, event, level, id, cursor, failedOnly, ascending, operationId } = filter
     const conditions = ['at>=?']
     const bindings: SQLInputValue[] = [Math.max(Date.now() - RETENTION, start ?? 0)]
     const clauses: Array<[string, SQLInputValue | undefined]> = [
       ['id=?', id], ['trace_id=?', traceId], ['at<=?', end], ['severity=?', level || undefined],
+      ["json_extract(summary,'$.operation_id')=?", operationId],
       ['instr(lower(module),lower(?))>0', module || undefined], ['instr(lower(event),lower(?))>0', event || undefined],
     ]
     for (const [sql, value] of clauses) {

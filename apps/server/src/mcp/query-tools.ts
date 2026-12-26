@@ -1,6 +1,6 @@
 import { MAX_TIMESTAMP } from '../reader/history-query.js'
 
-const reference = { type: 'string', pattern: '^[0-9a-f]{24}$', description: 'currentUser 返回的当前登录账号引用' }
+const reference = { type: 'string', pattern: '^[0-9a-f]{24}$', description: 'currentUser 返回的工作台当前读取账号引用' }
 const batch = { type: 'string', pattern: '^[0-9a-f]{32}$' }
 const instant = { type: 'integer', minimum: 0, maximum: MAX_TIMESTAMP }
 const request = { type: 'string', pattern: '^[A-Za-z0-9_.:-]{1,96}$' }
@@ -14,8 +14,8 @@ const query = {
 }
 const paging = { type: 'integer', minimum: 0 }
 const tools = [
-  ['currentUser', '获取当前登录且工作台正在读取的微信账号引用和昵称。', {}, []],
-  ['list_my_conversations', '按当前登录账号列出本人可查询的单聊和群聊，返回 id、name 和 kind。', {
+  ['currentUser', '获取工作台当前选中的读取账号引用和昵称。支持已准备好的离线历史记录。', {}, []],
+  ['list_my_conversations', '列出工作台当前读取账号可查询的单聊和群聊，返回 id、name 和 kind。', {
     account_ref: reference, cursor: paging,
   }, ['account_ref']],
   ['submit_queries', '批量查询本人发言。每项分别指定会话、毫秒时间范围（左闭右开）、可选的任一短语命中。返回后台批次号和进度。', {

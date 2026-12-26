@@ -19,6 +19,7 @@ const group = 'test-room@chatroom'
 const longText = '第一条' + '中'.repeat(96) + '🙂尾'
 const owner = 'fixture-owner'
 const msgTable = `Msg_${createHash('md5').update(group).digest('hex')}`
+const foldedTable = `Msg_${createHash('md5').update('old@chatroom').digest('hex')}`
 const secondGroup = 'other-contacts@chatroom'
 const secondTable = `Msg_${createHash('md5').update(secondGroup).digest('hex')}`
 const contextGroup = 'context@chatroom'
@@ -107,6 +108,9 @@ async function buildFixture(parent) {
       const row = db.prepare(`INSERT INTO ${msgTable} VALUES (?, ?, ?, 1, ?, ?)`)
       row.run(9007199254740997n, 9007199254740998n, 1710000003, '第三条', 1)
       row.run(2, 3, 1710000002, 'fixture-member:\n第二条', 2)
+      db.exec(`CREATE TABLE ${foldedTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
+        local_type INTEGER, message_content TEXT, real_sender_id INTEGER);
+        INSERT INTO ${foldedTable} VALUES (1, 1710000001, 1, '并行导出样本', 1);`)
       db.exec(`CREATE TABLE ${contextTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER, local_type INTEGER, message_content TEXT);
         INSERT INTO ${contextTable} VALUES (1, 100, 1, '甲'), (2, 100, 1, '${longText}'), (3, 100, 1, '丁'), (4, 101, 1, '提问之后');`)
       db.exec(`CREATE TABLE ${insightTable} (local_id INTEGER PRIMARY KEY, create_time INTEGER,
@@ -277,6 +281,7 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal(keyRefresh.status, 200, JSON.stringify(keyState))
   assert.equal(keyState.scanned, false)
   assert.equal(keyState.accounts[0].missing_databases, 0)
+  assert.equal(keyState.accounts[0].current_login, false)
   assert.equal((await fetch(`${base}/api/reader/local-keys/refresh?force=invalid`, { method: 'POST' })).status, 422)
   const groups = await (await fetch(`${base}/api/reader/history/conversations?kind=group&q=测试`)).json()
   assert.deepEqual(groups.items.map(row => row.id), [group])
@@ -354,18 +359,51 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   }
   assert.deepEqual(list.result.tools[2].inputSchema.required, ['account_ref', 'group_id', 'message_id'])
   assert.deepEqual(list.result.tools[2].outputSchema.required, ['account_ref', 'item'])
-  // The fixture represents a logged-in desktop account without a live WeChat process.
-  t.mock.method(ReaderState.prototype, 'currentUser', function(ref) {
-    return { account_ref: this.selected(ref).accountRef, nickname: 'fixture' }
-  })
   const query = { account_ref: selected.account_ref, group_id: group, limit: 1 }
   const local = async (name, args = {}) => (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result
   const profile = (await local('currentUser')).structuredContent
-  assert.deepEqual(profile, { account_ref: selected.account_ref, nickname: 'fixture' })
+  assert.deepEqual(profile, { account_ref: selected.account_ref, nickname: selected.nickname })
   assert.equal((await local('currentUser', { account_ref: selected.account_ref })).isError, true)
   assert.equal((await local('list_my_conversations', { account_ref: 'f'.repeat(24) })).isError, true)
   const listMine = (await local('list_my_conversations', { account_ref: profile.account_ref })).structuredContent
   assert.ok(listMine.items.some(row => row.id === group))
+  await t.test('offline MCP queries use the selected local account for group history and batch results', async () => {
+    const account_ref = profile.account_ref
+    const other = 'f'.repeat(24)
+    const request = {
+      account_ref, request_id: 'offline-messages',
+      queries: [{ id: 'own', session_id: group, start_ms: 1710000001000, end_ms: 1710000004000 }],
+    }
+    for (const [name, input] of [['query_group_history', query], ['submit_queries', request]]) {
+      const blocked = await local(name, { ...input, account_ref: other })
+      assert.equal(blocked.isError, true)
+      assert.match(blocked.content[0].text, /^409 /)
+    }
+    const submitted = await local('submit_queries', request)
+    assert.ok(!submitted.isError, JSON.stringify(submitted))
+    const batch = { account_ref, batch_id: submitted.structuredContent.batch_id }
+    assert.match(batch.batch_id, /^[a-f0-9]{32}$/)
+    const deadline = Date.now() + 15000
+    let progress
+    do {
+      const state = await local('get_query_progress', batch)
+      assert.ok(!state.isError, JSON.stringify(state))
+      progress = state.structuredContent.progress
+      if (!progress.queued && !progress.running) break
+      await wait(40)
+    } while (Date.now() < deadline)
+    assert.equal(progress.succeeded, 1, JSON.stringify(progress))
+    for (const name of ['get_query_progress', 'get_query_result']) {
+      const blocked = await local(name, { ...batch, account_ref: other })
+      assert.equal(blocked.isError, true)
+      assert.match(blocked.content[0].text, /^409 /)
+    }
+    const result = await local('get_query_result', { ...batch, query_id: 'own' })
+    assert.ok(!result.isError, JSON.stringify(result))
+    const [own] = result.structuredContent.results
+    assert.equal(own.total, 1)
+    assert.deepEqual(own.items.map(item => item.text), ['第三条'])
+  })
   const firstResponse = await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })
   const first = (await firstResponse.json()).result.structuredContent
   assert.equal(first.items[0].messageId, 'message_0:9007199254740997')
@@ -626,23 +664,27 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     return { file, task }
   }
 
-  await t.test('V3 ranks selected-account conversations and publishes a text folder through the export queue', async () => {
+  await t.test('V3 ranks and exports the selected local account even when desktop WeChat is offline', async annual => {
     const account_ref = selected.account_ref
-    const post = (path, body) => fetch(endpoint + path, {
+    const otherAccount = 'f'.repeat(24)
+    const post = (path, body, signal) => fetch(endpoint + path, {
+      signal,
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account_ref, ...body }),
     })
     const queryAccount = '?account_ref=' + account_ref
-    const settle = async (url, message) => {
+    const settle = async (url, message, progress = () => {}) => {
       const stop = AbortSignal.timeout(15000)
       while (!stop.aborted) {
-        const response = await fetch(endpoint + url + queryAccount)
+        const response = await fetch(endpoint + url + queryAccount, { signal: stop })
         const state = await response.json()
+        progress(state)
         if (state.status === 'completed') return state
         assert.ok(['queued', 'running'].includes(state.status), message + ' ' + JSON.stringify(state))
         await wait(40)
       }
       assert.fail(message + ' took too long')
     }
+    assert.equal((await post('/annual/preview', { account_ref: otherAccount, year: 2024 })).status, 409)
     const [previewResponse, resumedResponse] = await Promise.all([
       post('/annual/preview', { year: 2024 }),
       post('/annual/preview', { year: 2024 }),
@@ -656,17 +698,73 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.equal(preview.session_total >= preview.sessions.length, true)
     assert.ok(preview.sessions.some(item => item.id === group && item.count > 0))
     assert.ok(preview.sessions.every((item, index, arr) => index === 0 || item.count <= arr[index - 1].count))
+    const businessUrl = `${instance.base}/api/runtime-logs?source=business&event=sql.query`
+    const rankSql = (await (await fetch(businessUrl + '&reference=' + id)).json()).items
+    assert.ok(rankSql.some(event => event.event === 'sql.query.request' && event.job_id === id))
+    assert.ok(rankSql.some(event => event.event === 'sql.query.result' && event.job_id === id))
+    const mismatch = await post('/annual', { account_ref: otherAccount, preview_id: id, session_ids: [group] })
+    assert.equal(mismatch.status, 409)
     const invalid = await post('/annual', { preview_id: id, session_ids: ['unlisted@chatroom'] })
     assert.equal(invalid.status, 409)
-    const submit = await post('/annual', { preview_id: id, session_ids: [group] })
+    const started = performance.now()
+    const submit = await post('/annual', { preview_id: id, session_ids: [group] }, AbortSignal.timeout(5000))
     assert.equal(submit.status, 202)
-    const task = await settle('/chat/' + (await submit.json()).id, 'Annual export')
+    const queued = await submit.json()
+    annual.diagnostic(`POST /annual accepted in ${(performance.now() - started).toFixed(1)} ms with desktop WeChat offline`)
+    assert.equal(queued.status, 'queued')
+    const task = await settle('/chat/' + queued.id, 'Annual export')
     assert.equal(task.kind, 'annual')
     assert.equal(task.format, 'folder')
     assert.equal(Object.hasOwn(task, 'path'), false)
     assert.equal(task.total_sessions, 1)
     assert.equal(task.processed_sessions, 1)
-    assert.ok(task.count > 0)
+    assert.equal(task.count, 2)
+    assert.equal(task.total_count, 2)
+    assert.equal(task.annual_progress, undefined)
+    const sqlEvents = (await (await fetch(businessUrl + '&reference=' + task.id)).json()).items
+    const sqlResult = sqlEvents.find(item => item.event === 'sql.query.result')
+    assert.ok(sqlResult?.operation_id)
+    const pairedSql = (await (await fetch(businessUrl + '&reference=' + task.id + '&operation_id=' + sqlResult.operation_id)).json()).items
+    assert.deepEqual(pairedSql.map(item => item.event).sort(), ['sql.query.request', 'sql.query.result'])
+    const requestSql = pairedSql.find(item => item.event === 'sql.query.request')
+    const requestDetail = await (await fetch(`${instance.base}/api/runtime-logs/${requestSql.id}/payload`)).json()
+    assert.match(requestDetail.text, /\nSQL\n[\s\S]*?(?:SELECT|PRAGMA)\b/)
+    assert.match(requestDetail.text, /绑定参数\n\[/)
+    const rawSql = await (await fetch(`${instance.base}/api/runtime-logs/${sqlResult.id}/payload`)).json()
+    assert.match(rawSql.text, /原始返回\n/)
+    const logUrl = `${instance.base}/api/runtime-logs?reference=${task.id}`
+    const logDeadline = Date.now() + 7000
+    let annualSteps
+    do {
+      const logs = await (await fetch(logUrl)).json()
+      annualSteps = logs.items
+      if (annualSteps.some(item => item.stage === '发布导出文件')) break
+      await wait(100)
+    } while (Date.now() < logDeadline)
+    for (const [stage, count] of [['圈定年度导出范围', 1], ['统计待导出消息数', 2],
+      ['读取与解码年度消息', 2], ['格式化并写入年度 TXT', 2]]) {
+      const step = annualSteps.find(item => item.stage === stage)
+      assert.ok(step, stage)
+      assert.equal(step.count, count)
+      assert.equal(step.business_status, 'completed')
+      assert.equal(step.trace_id, task.request_id)
+      assert.ok(Number.isFinite(step.step_during_ms) && step.step_during_ms >= 0)
+      assert.ok(step.total_during_ms >= step.step_during_ms)
+    }
+    const strategy = annualSteps.find(item => item.event === 'annual_read_strategy')
+    assert.equal(strategy?.trace_id, task.request_id)
+    assert.deepEqual(strategy?.annual_read, {
+      sessions: 1, exact_sessions: 1, coarse_sessions: 0, mixed_sessions: 0,
+      spans: 1, coarseClusters: 0, batches: 1, scanned: 2, written: 2,
+    })
+    const activity = annualSteps.filter(item => item.event === 'annual_export_progress')
+    for (const stage of ['等待可用的读取进程', '启动年度读取进程', '查询本人发言',
+      '定位对话窗口', '统计范围内的消息条数', '读取消息并写入年度 TXT', '整理年度导出文件']) {
+      assert.ok(activity.some(item => item.stage === stage && item.business_status === 'running'), stage)
+    }
+    const windows = activity.find(item => item.stage === '定位对话窗口')
+    assert.equal(windows?.count, 0)
+    assert.equal(windows?.total_count, 1)
     assert.equal((await fetch(endpoint + '/chat/' + task.id + '/zip' + queryAccount)).status, 404)
     assert.equal((await fetch(endpoint + '/chat/' + task.id + '/folder' + queryAccount)).status, 403)
     const jobFolder = join(data, 'exports', task.created_at.slice(0, 10).replaceAll('-', '') + '-' + task.id)
@@ -676,8 +774,10 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.equal(files.length, 2)
     const text = files.find(name => name !== '导出索引.txt')
     assert.match(text, /^C[\da-f]{14}-群聊-.*\.txt$/)
-    assert.match(await readFile(join(folder, text), 'utf8'), /第三条/)
-    assert.ok((await readFile(join(folder, '导出索引.txt'), 'utf8')).includes(text))
+    assert.match(await readFile(join(folder, text), 'utf8'), /第二条[\s\S]*第三条/)
+    const annualIndex = await readFile(join(folder, '导出索引.txt'), 'utf8')
+    assert.ok(annualIndex.includes(text))
+    assert.match(annualIndex, /以每条本人发言为锚点/)
 
     const otherRange = await post('/annual', { preview_id: id, session_ids: [group], year: 2023 })
     assert.equal(otherRange.status, 202)
@@ -689,6 +789,23 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     const olderIndex = await readFile(join(olderFolder, '导出索引.txt'), 'utf8')
     assert.match(olderIndex, /会话排序范围[^\n]*2024-01-01 至 2024-12-31/)
     assert.match(olderIndex, /所选时段没有可确认的本人发言/)
+
+    const multiple = await post('/annual', { preview_id: id, session_ids: [group, 'old@chatroom'] })
+    assert.equal(multiple.status, 202)
+    const parallelStates = []
+    const parallel = await settle('/chat/' + (await multiple.json()).id, 'Parallel annual export', state => parallelStates.push(state))
+    assert.equal(parallel.count, 3)
+    assert.equal(parallel.total_count, 3)
+    assert.equal(parallel.total_sessions, 2)
+    assert.equal(parallel.processed_sessions, 2)
+    assert.ok(parallelStates.some(state => state.annual_progress?.active_sessions === 2))
+    assert.ok(parallelStates.every((state, i) => i === 0 || state.count >= parallelStates[i - 1].count))
+    const parallelFolder = join(data, 'exports', parallel.created_at.slice(0, 10).replaceAll('-', '') + '-' + parallel.id, 'wechat-annual')
+    const parallelNames = await readdir(parallelFolder)
+    assert.equal(parallelNames.length, 3)
+    const foldedFile = parallelNames.find(name => name.endsWith('-折叠群.txt'))
+    assert.ok(foldedFile)
+    assert.match(await readFile(join(parallelFolder, foldedFile), 'utf8'), /并行导出样本/)
   })
 
   const textExport = await exportAndDownload('chat', 'txt', 'txt')

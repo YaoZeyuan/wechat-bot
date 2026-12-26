@@ -382,6 +382,16 @@ test('annual export submits the exact preview and selected session list to the l
   ])
 })
 
+test('annual export confirmation describes the context around every own message in the chosen dates', () => {
+  const filename = path.resolve(__dirname, '../src/AnnualExport.vue')
+  const { descriptor } = parse(fs.readFileSync(filename, 'utf8'), { filename })
+  const confirmation = descriptor.template.content.match(/<a-modal [\s\S]*?<\/a-modal>/)?.[0]
+  assert.ok(confirmation)
+  assert.match(confirmation, /所选日期内每条本人发言/)
+  assert.match(confirmation, /前文和引用上下文/)
+  assert.match(confirmation, /重叠的消息只写一次/)
+})
+
 test('annual ranking and top 50 stay independent of the export confirmation range', async t => {
   const scans = []
   const exports = []
@@ -461,6 +471,59 @@ test('annual ranking and top 50 stay independent of the export confirmation rang
   assert.equal(page.selected.value.size, 2)
 })
 
+test('annual top selection reapplies presets and custom counts to the whole ranking, then permits manual changes', async t => {
+  const sessions = Array.from({ length: 138 }, (_, i) => ({
+    id: 'chat-' + i, name: '会话 ' + i, kind: i % 2 ? 'group' : 'private', count: 138 - i,
+  }))
+  sessions.splice(3, 0, { id: 'empty', name: '零发言', kind: 'private', count: 0 })
+  let scans = 0
+  const stub = {
+    startAnnualPreview: async () => { scans++; return { id, status: 'completed', sessions } },
+  }
+  const page = component(t, 'AnnualExport.vue', { accountRef: account }, undefined,
+    '{refreshPreview,topOptions,topInput,topError,search,onlySelected,page,visible,selectTop,selected,choose}', { './annualExport': stub })
+  const top = n => Array.from({ length: n }, (_, i) => 'chat-' + i)
+  assert.equal(scans, 0)
+  await page.refreshPreview()
+  assert.equal(page.topInput.value, '50')
+  assert.deepEqual(page.topOptions, ['10', '30', '50', '100', '全部'])
+  assert.deepEqual([...page.selected.value], top(50))
+  page.page.value = 3
+  page.selectTop('100')
+  assert.deepEqual([...page.selected.value], top(100))
+  assert.equal(page.page.value, 3)
+  page.search.value = 'chat-135'
+  page.onlySelected.value = true
+  assert.equal(page.visible.value.length, 0)
+  for (const size of ['10', '30', '50']) {
+    page.selectTop(size)
+    assert.deepEqual([...page.selected.value], top(Number(size)))
+  }
+  page.selectTop('全部')
+  assert.equal(page.visible.value[0].id, 'chat-135')
+  assert.deepEqual([...page.selected.value], top(138))
+  page.topInput.value = ' 72 '
+  page.selectTop()
+  assert.equal(page.topInput.value, '72')
+  assert.deepEqual([...page.selected.value], top(72))
+  page.choose('chat-5', false)
+  page.choose('chat-135', true)
+  const fineTuned = [...page.selected.value]
+  for (const invalid of ['', '   ', '0', '-2', '2.5', '1e3', '20个', '9007199254740992']) {
+    page.topInput.value = invalid
+    page.selectTop()
+    assert.match(page.topError.value, /正整数/)
+    assert.deepEqual([...page.selected.value], fineTuned)
+  }
+  page.selectTop('200')
+  assert.equal(page.topError.value, '')
+  assert.deepEqual([...page.selected.value], top(138))
+  assert.equal(scans, 1)
+  await page.refreshPreview()
+  assert.equal(page.topInput.value, '50')
+  assert.deepEqual([...page.selected.value], top(50))
+})
+
 test('the annual preview polls while counting, preserves the status and defaults after the final page', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const responses = [{ id, status: 'running', checked: 3, total: 5, session_total: 51 }, {
@@ -492,6 +555,96 @@ test('the annual preview polls while counting, preserves the status and defaults
   assert.equal(page.pending.value, false)
   assert.equal(page.canSubmit.value, true)
   assert.deepEqual([...page.selected.value], ['room'])
+})
+
+test('annual progress separates planning from current-session and overall message meters', async () => {
+  const filename = path.resolve(__dirname, '../src/AnnualExportJobs.vue')
+  const { descriptor } = parse(fs.readFileSync(filename, 'utf8'), { filename })
+  const script = compileScript(descriptor, { id: 'annual-progress', inlineTemplate: true })
+  const { outputText } = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  })
+  const compiled = {}
+  const deps = { vue, './workspaceExports': {
+    listChatExports: async () => [], isChatExportPending: job => ['queued', 'running'].includes(job.status),
+    canCancelChatExport: job => job.can_cancel,
+  } }
+  new Function('require', 'exports', outputText)(name => deps[name] || (() => null), compiled)
+  async function render(overrides) {
+    const submitted = { id, kind: 'annual', status: 'running', count: 0, total_count: null, processed_sessions: 0,
+      total_sessions: 2, current_session: '合成会话', created_at: '2026-01-01', ...overrides }
+    const app = vue.createSSRApp(compiled.default, { accountRef: account, submitted })
+    app.component('a-button', { render() { return vue.h('button', this.$slots.default()) } })
+    app.component('RouterLink', {
+      props: ['to'],
+      render() { return vue.h('a', { href: this.to.path + '?' + new URLSearchParams(this.to.query) }, this.$slots.default()) },
+    })
+    return renderToString(app)
+  }
+  const queued = await render({ status: 'queued', can_cancel: true })
+  assert.match(queued, /已提交，排队中.*自动计算导出范围.*取消导出/)
+  assert.doesNotMatch(queued, /合成会话|已处理|已写入|每写入|正在计算导出范围|<progress /)
+  const planning = await render({ total_sessions: 3, annual_progress: {
+    phase: 'planning', planned_sessions: 1, planned_count: 600, current_own: 1000, active_sessions: 2,
+  } })
+  assert.match(planning, /正在计算导出范围.*并行处理 2 个会话.*当前展示 合成会话.*1,000 条本人发言.*1 \/ 3.*600 条待导出消息/)
+  assert.doesNotMatch(planning, /已写入/)
+  const anchors = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 22, current_stage: 'anchors', current_checked: 1, current_total: 3 } })
+  assert.match(anchors, /查找本人发言.*已找到 22 条本人发言/)
+  assert.doesNotMatch(anchors, /查找本人发言进度|已处理 1 \/ 3/)
+  assert.match(anchors, /计算全部会话范围" max="2" value="0"/)
+  assert.equal(anchors.match(/<progress /g).length, 1)
+  const positions = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 140, current_stage: 'positions', current_checked: 0, current_total: 8, current_workers: 5 } })
+  assert.match(positions, /读取消息位置.*0%.*5 个读取进程并行扫描分库.*读取消息位置进度" max="8" value="0".*0 \/ 8 个分库/)
+  assert.match(positions, /计算全部会话范围" max="2" value="0"/)
+  const scanning = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 140, current_stage: 'positions', current_checked: 7, current_total: 8, current_workers: 1 } })
+  assert.match(scanning, /读取消息位置.*87\.5%.*7 \/ 8 个分库/)
+  assert.doesNotMatch(scanning, /读取进程并行/)
+  const windows = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 2400, current_stage: 'windows', current_checked: 0, current_total: 2400, current_workers: 1 } })
+  assert.match(windows, /定位对话窗口.*0%.*定位对话窗口进度" max="2400" value="0".*0 \/ 2,400 条本人发言/)
+  assert.equal(windows.match(/<progress /g).length, 2)
+  assert.doesNotMatch(windows, /读取进程并行定位窗口/)
+  const parallelWindows = await render({ total_sessions: 1, annual_progress: { phase: 'planning', planned_sessions: 0,
+    planned_count: 0, active_sessions: 1, current_own: 2400, current_stage: 'windows',
+    current_checked: 120, current_total: 2400, current_workers: 4 } })
+  assert.match(parallelWindows, /定位对话窗口.*5%.*4 个读取进程并行定位窗口.*max="2400" value="120".*120 \/ 2,400 条本人发言/)
+  assert.doesNotMatch(parallelWindows, /并行处理 \d+ 个会话/)
+  const sharedWindows = await render({ total_sessions: 2, current_session: '合成群聊', annual_progress: {
+    phase: 'planning', planned_sessions: 0, planned_count: 0, active_sessions: 2, current_own: 600,
+    current_stage: 'windows', current_checked: 120, current_total: 600, current_workers: 5,
+  } })
+  assert.match(sharedWindows, /并行处理 2 个会话.*当前展示 合成群聊.*20%.*5 个读取进程并行定位窗口.*120 \/ 600 条本人发言/)
+  assert.match(sharedWindows, /计算全部会话范围" max="2" value="0"/)
+  const references = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 22, current_stage: 'references', current_checked: 3, current_total: 7, current_workers: 3 } })
+  assert.match(references, /查找引用上下文.*42\.8%.*3 个读取进程并行查找引用.*查找引用上下文进度" max="7" value="3".*3 \/ 7 条引用/)
+  assert.doesNotMatch(references, /读取进程并行定位窗口/)
+  const counting = await render({ annual_progress: { phase: 'planning', planned_sessions: 0, planned_count: 0,
+    current_own: 22, current_stage: 'counting', current_checked: 3, current_total: 4 } })
+  assert.match(counting, /统计范围消息.*75%.*统计范围消息进度" max="4" value="3".*3 \/ 4 段范围/)
+  const unknown = await render({ total_sessions: undefined, annual_progress: { phase: 'planning', planned_sessions: 1,
+    planned_count: 600, current_own: 22, current_stage: 'counting', current_checked: 3 } })
+  assert.match(unknown, /统计范围消息.*3 段范围.*已计算 <strong>1<\/strong> 个会话/)
+  assert.doesNotMatch(unknown, /<progress |NaN|Infinity/)
+  const writing = await render({ count: 1000, total_count: 2200, processed_sessions: 0,
+    annual_progress: { phase: 'writing', session_count: 400, session_total: 1600, active_sessions: 2 } })
+  assert.match(writing, /并行处理 2 个会话.*当前展示 合成会话/)
+  assert.equal(writing.match(/<progress /g).length, 2)
+  assert.match(writing, /当前会话.*25%.*当前会话导出进度.*max="1600" value="400".*400 \/ 1,600 条消息/)
+  assert.match(writing, /全部会话.*45\.4%.*全部会话导出进度.*max="2200" value="1000".*1,000 \/ 2,200 条消息/)
+  const empty = await render({ total_count: 0, annual_progress: { phase: 'writing', session_count: 0, session_total: 0, active_sessions: 1 } })
+  assert.match(empty, /没有可导出的消息/)
+  assert.doesNotMatch(empty, /<progress |NaN|Infinity|并行处理|当前展示/)
+  const old = await render({ count: 40, request_id: id })
+  assert.match(old, /已写入.*40.*导出会话进度/)
+  assert.doesNotMatch(old, /并行处理|当前展示/)
+  assert.match(old, new RegExp('/runtime-logs\\?reference=' + id + '&amp;live=1'))
+  assert.match(old, new RegExp('/runtime-logs\\?source=business&amp;event=sql\\.query&amp;reference=' + id + '&amp;live=1'))
+  assert.match(old, /查看 SQL 记录/)
 })
 
 test('annual progress selects the new job, ignores other export kinds and updates a cancellation', async t => {

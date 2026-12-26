@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setImmediate as turn } from 'node:timers/promises'
 import { LetterScanPool } from '../../dist/letter/scan-pool.js'
+import { McpController } from '../../dist/mcp/mcp-controller.js'
 import { QueryService } from '../../dist/mcp/query-service.js'
 import { ReaderError } from '../../dist/shared/input.js'
 
@@ -37,17 +38,18 @@ function accounts() {
   }
   return {
     reader, listeners,
-    currentUser(ref) {
-      if (!current || (ref && current !== ref)) throw new ReaderError(409, '当前微信账号已变化')
-      return { account_ref: current, nickname: '合成用户' }
+    currentUser() {
+      return { account_ref: this.selected().accountRef, nickname: '合成用户' }
     },
     selected(ref) {
-      this.currentUser(ref)
+      if (!current) throw new ReaderError(422, '未选择读取账号')
+      if (ref != null && current !== ref) throw new ReaderError(409, '工作台读取账号已变化')
       return reader
     },
     onSelectionChanged(handler) { listeners.add(handler); return () => listeners.delete(handler) },
     select(ref) {
       current = ref
+      reader.accountRef = ref
       for (const listener of listeners) listener()
     },
   }
@@ -80,18 +82,61 @@ async function finish(service, { batch_id }) {
   assert.fail('合成查询没有完成')
 }
 
-test('currentUser and every local query require a matching login and reader account', async t => {
+test('MCP follows the selected workbench account without a desktop login', async t => {
   const { readers, service, submit } = setup(t)
+  const identity = t.mock.method(readers, 'currentUser')
   assert.deepEqual(await service.call('currentUser', {}), { ...user, nickname: '合成用户' })
   const rooms = await service.call('list_my_conversations', user)
   assert.deepEqual(rooms.items, conversations)
   assert.equal(rooms.next_cursor, undefined)
   await assert.rejects(service.call('list_my_conversations', { account_ref: other }), { status: 409 })
-  readers.select(null)
-  await assert.rejects(service.call('currentUser', {}), { status: 409 })
-  await assert.rejects(submit('absent', [term('none')]), { status: 409 })
+  await finish(service, await submit('offline', [term('mine')]))
+  assert.equal(identity.mock.callCount(), 1)
+  readers.select(other)
+  assert.equal((await service.call('currentUser', {})).account_ref, other)
   await assert.rejects(service.call('list_my_conversations', user), { status: 409 })
+  readers.select(null)
+  await assert.rejects(service.call('currentUser', {}), { status: 422 })
+  await assert.rejects(submit('absent', [term('none')]), { status: 422 })
+  await assert.rejects(service.call('list_my_conversations', user), { status: 422 })
   assert.deepEqual(service.queue.snapshot(), { limit: 10, active: 0, queueDepth: 0 })
+})
+
+test('a switch and immediate return invalidates queued and paged group requests', async t => {
+  const { readers, service } = setup(t)
+  const controller = new McpController(readers, undefined, service)
+  let reads = 0
+  readers.reader.history = () => ({
+    items: [{ text: '合成消息', kind: 'text', type_code: 1, timestampMs: start + 1, sender: { username: peer } }],
+    positions: [[1n, 1n, 'message_0']], has_more: ++reads === 1,
+  })
+  const call = async () => {
+    let result
+    const params = { name: 'summarize_group_messages', arguments: { ...user, group_id: room, group_by: 'kind' } }
+    await controller.post({
+      get: () => undefined, is: () => true,
+      body: Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params })),
+    }, {
+      status(code) { assert.equal(code, 200); return this },
+      json(reply) { assert.equal(reply.error, undefined); result = reply.result },
+    })
+    return result
+  }
+  for (const expectedReads of [0, 1]) {
+    const pending = call()
+    if (expectedReads) await turn()
+    assert.equal(reads, expectedReads)
+    readers.select(other)
+    readers.select(account)
+    const result = await pending
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /^409 /)
+    assert.equal(result.structuredContent, undefined)
+    assert.equal(reads, expectedReads)
+    assert.equal(readers.listeners.size, 1)
+  }
+  assert.equal((await call()).structuredContent.total_matches, 1)
+  assert.equal(readers.listeners.size, 1)
 })
 
 test('a fresh service cannot recover an earlier query from the same attached letter material', async t => {
@@ -347,6 +392,7 @@ test('changing accounts cancels queued and active work and invalidates cached re
   assert.equal(cancelled, 10)
   assert.deepEqual(service.queue.snapshot(), { active: 0, queueDepth: 0, limit: 10 })
   await assert.rejects(progress(service, running.batch_id), { status: 409 })
+  await assert.rejects(get(service, old.batch_id, { account_ref: other }), { status: 404 })
   readers.select(account)
   await assert.rejects(get(service, old.batch_id), { status: 404 })
   await assert.rejects(progress(service, running.batch_id), { status: 404 })

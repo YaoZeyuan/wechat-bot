@@ -12,9 +12,11 @@ import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
 import type { ChatExportStep, ChatWorkerInput } from './chat-export-worker.js'
-import type { AnnualBounds, AnnualSession, AnnualWorkerInput } from './annual-export-worker.js'
+import { runAnnualExport, type AnnualBounds, type AnnualExportActivity, type AnnualExportStep,
+  type AnnualProgress, type AnnualSession, type AnnualWorkerInput, type AnnualWorkerMessage } from './annual-export-worker.js'
+import type { AnnualQueryDetails } from './annual-query-monitor.js'
 import { runAnnualPreview } from './annual-preview.js'
-import { RuntimeLogService } from '../observability/runtime-logs.js'
+import { RuntimeLogService, type AnnualReadMetrics } from '../observability/runtime-logs.js'
 import { requestNativeSave, requireNativeSaveGrant } from './native-save.js'
 
 type ExportStatus = 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
@@ -26,16 +28,47 @@ type Job = {
   startSeconds?: number; endSeconds?: number; error?: string; path?: string; request_id?: string
   first_date?: string; last_date?: string
   image_progress?: object
+  annual_progress?: AnnualProgress
   processed_sessions?: number; total_sessions?: number; current_session?: string
   annual_bounds?: AnnualBounds; annual_sessions?: AnnualSession[]
-  annual_ranking_scope?: string
+  annual_ranking_scope?: string; annual_contents?: 'own-windows'
 } & ({ kind: 'chat' | 'moments'; format: Format }
   | { kind: 'annual'; format: 'folder' | 'html' }
   | { kind: 'roster'; format: 'csv'; download_name: string })
 type WorkerResult = {
   type: 'progress' | 'complete' | 'error'; count?: number; total_count?: number; missing_media?: number; image_progress?: object
+  annual_progress?: AnnualProgress
   first_date?: string; last_date?: string; message?: string
   processed_sessions?: number; total_sessions?: number; current_session?: string
+}
+const ANNUAL_EXPORT_STEPS: Record<AnnualExportStep['step'], string> = {
+  find_windows: '圈定年度导出范围',
+  locate_windows: '查询群聊窗口位置',
+  merge_windows: '合并群聊窗口范围',
+  count_windows: '统计待导出消息数',
+  read_decode: '读取与解码年度消息',
+  render_write: '格式化并写入年度 TXT',
+}
+const ANNUAL_EXPORT_ACTIVITY: Record<AnnualExportActivity['stage'], string> = {
+  waiting: '等待可用的读取进程',
+  starting: '启动年度读取进程',
+  anchors: '查询本人发言',
+  positions: '读取分库消息位置',
+  windows: '定位对话窗口',
+  references: '查找引用原文',
+  counting: '统计范围内的消息条数',
+  writing: '读取消息并写入年度 TXT',
+  finalizing: '整理年度导出文件',
+}
+const ANNUAL_QUERY_LABELS: Record<AnnualQueryDetails['operation'], string> = {
+  owner_page: '读取本人发言位置',
+  position_scan: '读取分库消息位置',
+  window_neighbors: '查询群聊前文',
+  window_page: '批量定位对话窗口',
+  quote_lookup: '查找引用原文位置',
+  quote_context: '读取引用上下文',
+  window_count: '统计待导出消息',
+  transcript_page: '读取导出正文',
 }
 const CHAT_EXPORT_STEPS: Record<ChatExportStep['step'], string> = {
   prepare: '准备导出工作线程',
@@ -141,7 +174,8 @@ function visiblePreview(preview: AnnualPreview) {
 }
 
 function visibleJob(job: Job, owner?: () => string) {
-  const { account_ref, startSeconds, endSeconds, annual_bounds, annual_sessions, annual_ranking_scope, path, ...result } = job
+  const { account_ref, startSeconds, endSeconds, annual_bounds, annual_sessions, annual_ranking_scope, annual_contents,
+    path, ...result } = job
   const name = owner && momentsDownloadName(job, owner)
   return { ...result, ...(path && job.format !== 'folder' ? { path } : {}),
     ...(name ? { download_name: name } : {}), can_cancel: job.status === 'queued' || job.status === 'running' }
@@ -189,7 +223,7 @@ function endOfError(error: unknown) {
 export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
   readonly #root: string
   #database?: DatabaseSync
-  #active?: { worker: Worker; id: string }
+  #active?: { stop: () => Promise<void>; id: string }
   readonly #annualPreviews = new Map<string, AnnualPreview>()
   #annualCounting?: { abort: AbortController; task: AnnualPreview; done: Promise<void> }
   #unsubscribeAnnual?: () => void
@@ -230,7 +264,8 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
         const present = job.format === 'folder' ? this.annualFolder(artifact) !== undefined : existsSync(artifact)
         const recovered: Job = job.status === 'running' && present
           ? { ...job, path: artifact, status: 'completed',
-            ...(job.format === 'folder' ? { total_count: job.count, processed_sessions: job.total_sessions, current_session: undefined } : {}) }
+            ...(job.format === 'folder' ? { total_count: job.count, processed_sessions: job.total_sessions,
+              current_session: undefined, annual_progress: undefined } : {}) }
           : { ...job, status: job.status === 'cancelling' ? 'cancelled' : 'failed', error: '上次导出中断，可重新发起。' }
         this.save(recovered)
         if (job.format === 'folder') this.cleanStaging(job, artifact)
@@ -294,14 +329,20 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
   }
 
   private logStep(job: Job, stage: string, step: {
-    status?: string; startedAt?: number; durationMs?: number; count?: number; error?: unknown
+    status?: string; startedAt?: number; durationMs?: number; count?: number; totalCount?: number; error?: unknown
+    annualRead?: AnnualReadMetrics; annualQuery?: AnnualQueryDetails
+    sumOfWorkers?: boolean; annualProgress?: boolean; level?: 'debug' | 'warning'
   } = {}) {
     if (!job.request_id) return
-    const duration = step.durationMs ?? (step.startedAt === undefined ? undefined : performance.now() - step.startedAt)
+    const { sumOfWorkers, annualProgress, ...data } = step
+    const duration = data.durationMs ?? (data.startedAt === undefined ? undefined : performance.now() - data.startedAt)
+    const sinceCreation = Date.now() - Date.parse(job.created_at)
     this.logs.lifecycle({
-      ...step, module: job.kind === 'roster' ? '名单导出' : job.kind === 'moments' ? '朋友圈导出' : job.kind === 'annual' ? '岁末来信导出' : '聊天导出',
-      event: 'export_step', stage, jobId: job.id, traceId: job.request_id,
-      durationMs: duration, totalDurationMs: Math.max(duration ?? 0, Date.now() - Date.parse(job.created_at)),
+      ...data, module: job.kind === 'roster' ? '名单导出' : job.kind === 'moments' ? '朋友圈导出' : job.kind === 'annual' ? '岁末来信导出' : '聊天导出',
+      event: data.annualQuery ? 'annual_export_query'
+        : annualProgress ? 'annual_export_progress' : data.annualRead ? 'annual_read_strategy' : 'export_step',
+      stage: sumOfWorkers ? stage + '（各进程累计）' : stage, jobId: job.id, traceId: job.request_id,
+      durationMs: duration, totalDurationMs: Math.max(sumOfWorkers ? 0 : duration ?? 0, sinceCreation),
     })
   }
 
@@ -318,7 +359,7 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
         total_count: result.count ?? job.count, missing_media: result.missing_media ?? 0,
         first_date: result.first_date, last_date: result.last_date,
         total_sessions: result.total_sessions ?? job.total_sessions, processed_sessions: result.processed_sessions ?? job.processed_sessions,
-        current_session: undefined }, 'completed')
+        current_session: undefined, annual_progress: undefined }, 'completed')
       this.logStep(job, '发布导出文件', { startedAt, count: result.count })
     } catch (error) {
       this.logStep(job, '发布导出文件', { startedAt, error })
@@ -350,11 +391,12 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
     running.abort.abort()
   }
 
-  previewAnnual(body: unknown) {
+  previewAnnual(body: unknown, traceId?: string) {
     if (!record(body)) throw new ReaderError(422, '导出参数无效')
     if (this.#closed) throw new ReaderError(503, '服务正在退出')
     const ref = accountRef(body.account_ref)
-    this.readers.currentUser(ref)
+    // Local exports use the selected readable account, including offline history.
+    this.readers.selected(ref)
     const { bounds, scope } = annualExportScope(body)
     const previous = this.#annualCounting
     if (previous && previous.task.finished === undefined && previous.task.account === ref && previous.task.scope === scope) {
@@ -378,7 +420,9 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
       task.status = 'running'
       const result = await runAnnualPreview(credentials, bounds, progress => {
         if (!abort.signal.aborted) Object.assign(task, progress)
-      }, abort.signal)
+      }, abort.signal, undefined, (sqlScope, event) => {
+        if (!abort.signal.aborted) this.logs.annualSql(traceId || task.id, task.id, sqlScope, started, event)
+      })
       abort.signal.throwIfAborted()
       Object.assign(task, result, { status: 'completed', finished: Date.now() })
     }).catch((error: unknown) => {
@@ -397,7 +441,6 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
     if (!record(body)) throw new ReaderError(422, '导出参数无效')
     if (this.#closed) throw new ReaderError(503, '服务正在退出')
     const ref = accountRef(body.account_ref)
-    this.readers.currentUser(ref)
     const preview = this.annualPreview(ref, boundedText(body.preview_id, '会话清单编号', 32))
     if (preview.status !== 'completed' || !preview.sessions) throw new ReaderError(409, '请等会话统计完再导出')
     if (!Array.isArray(body.session_ids) || !body.session_ids.length || body.session_ids.length > preview.sessions.length) {
@@ -416,7 +459,7 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
       id: randomUUID().replaceAll('-', ''), account_ref: ref, kind: 'annual', format: 'folder',
       session_id: '', session_name: '岁末来信聊天文本', scope: range.scope, created_at: now, request_id: traceId,
       status: 'queued', count: 0, total_count: null, missing_media: 0, processed_sessions: 0, total_sessions: sessions.length,
-      annual_bounds: range.bounds, annual_sessions: sessions,
+      annual_bounds: range.bounds, annual_sessions: sessions, annual_contents: 'own-windows',
       ...(range.scope !== task.scope ? { annual_ranking_scope: task.scope } : {}),
     }
     this.transition(job, 'queued')
@@ -508,8 +551,8 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
     } else if (job.status === 'running' && this.#active?.id === id) {
       job.status = 'cancelling'
       this.save(job)
-      this.logStep(job, '请求停止工作线程', { status: 'cancelling', count: job.count })
-      await this.#active.worker.terminate()
+      this.logStep(job, '请求停止导出', { status: 'cancelling', count: job.count })
+      await this.#active.stop()
       return visibleJob(this.get(id, account))
     }
     return visibleJob(job)
@@ -600,25 +643,17 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
       }
       const scratch = join(folder, '.partial-files')
       const partial = target + '.partial'
+      // Recheck the selected account at dequeue in case it changed while waiting.
       const credentials = this.readers.workerCredentials(job.account_ref)
-      const annual = job.kind === 'annual'
-      let workerData: AnnualWorkerInput | (Omit<ChatWorkerInput, 'format'> & { format: Format })
+      let annualInput: AnnualWorkerInput | undefined
       if (job.kind === 'annual') {
-        this.readers.currentUser(job.account_ref)
         if (!job.annual_bounds || !job.annual_sessions?.length) throw new ReaderError(503, '年度导出任务缺少范围，请重新发起')
-        workerData = { ...credentials, mode: 'export', bounds: job.annual_bounds, sessions: job.annual_sessions,
-          target: partial, scope: job.scope, rankingScope: job.annual_ranking_scope }
-      } else {
-        workerData = {
-          ...credentials, sessionId: job.session_id, title: job.session_name, scope: job.scope,
-          format: job.format, scratch, target: partial, dataDir: this.settings.dataDir,
-          startSeconds: job.startSeconds, endSeconds: job.endSeconds,
-        }
+        annualInput = { ...credentials, mode: 'export', bounds: job.annual_bounds, sessions: job.annual_sessions,
+          target: partial, scope: job.scope, rankingScope: job.annual_ranking_scope, contents: job.annual_contents }
+        job.annual_progress = { phase: 'planning', current_stage: 'starting', planned_count: 0,
+          planned_sessions: 0, current_own: 0 }
       }
       this.transition(job, 'running')
-      const script = annual ? './annual-export-worker.js' : job.kind === 'moments' ? './moments-export-worker.js' : './chat-export-worker.js'
-      const worker = new Worker(new URL(script, import.meta.url), { workerData })
-      this.#active = { worker, id: job.id }
       let result: WorkerResult | undefined
       let momentsPhase: keyof typeof MOMENTS_PHASES = 'scanning'
       let momentsStarted = performance.now()
@@ -626,8 +661,45 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
       const logMomentsPhase = (status: string) => this.logStep(job,
         job.format === 'markdown' ? '查询动态与写入 Markdown' : MOMENTS_PHASES[momentsPhase],
         { status, startedAt: momentsStarted, count: momentsCount })
-      this.logStep(job, '启动导出工作线程', { startedAt: started })
-      worker.on('message', (message: WorkerResult | ChatExportStep) => {
+      const receive = (message: WorkerResult | ChatExportStep | AnnualWorkerMessage) => {
+        if (message.type === 'annual_sql') {
+          this.logs.annualSql(job.request_id || job.id, job.id, message.sqlScope, Date.parse(job.created_at), message.event)
+          return
+        }
+        if (message.type === 'annual_query_log') {
+          const label = ANNUAL_QUERY_LABELS[message.query.operation]
+          const summary = message.status === 'running' ? '长时间未返回' : message.status === 'completed' ? '已返回' : '失败'
+          this.logStep(job, label + ' · ' + summary, {
+            status: message.status, count: message.count, totalCount: message.total, durationMs: message.durationMs,
+            annualQuery: message.query, level: message.status === 'running' ? 'warning' : undefined,
+          })
+          return
+        }
+        if (message.type === 'annual_activity') {
+          const label = ANNUAL_EXPORT_ACTIVITY[message.stage]
+          const stage = message.waitingMs === undefined ? (message.sampled ? label + ' · 处理进度' : label)
+            : message.stage === 'waiting' ? '仍在等待可用的读取进程' : '暂无新进度 · ' + label
+          this.logStep(job, stage, {
+            status: 'running', annualProgress: true, count: message.count, totalCount: message.total,
+            durationMs: message.waitingMs, level: message.sampled ? 'debug' : undefined,
+          })
+          return
+        }
+        if (message.type === 'annual_strategy') {
+          this.logStep(job, '年度正文读取策略', {
+            durationMs: message.sampleMs, count: message.written, annualRead: message,
+            status: message.failed ? 'failed' : 'completed',
+            sumOfWorkers: message.timeBasis === 'worker-sum',
+          })
+          return
+        }
+        if (message.type === 'annual_step') {
+          this.logStep(job, ANNUAL_EXPORT_STEPS[message.step], {
+            durationMs: message.durationMs, count: message.count, status: message.failed ? 'failed' : 'completed',
+            sumOfWorkers: message.timeBasis === 'worker-sum',
+          })
+          return
+        }
         if (message.type === 'step') {
           this.logStep(job, CHAT_EXPORT_STEPS[message.step], {
             durationMs: message.durationMs, count: message.count, status: message.failed ? 'failed' : 'completed',
@@ -638,8 +710,9 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
           result = message
           return
         }
+        const imageProgress = 'image_progress' in message ? message.image_progress : undefined
         if (job.kind === 'moments') {
-          const progress = record(message.image_progress) ? message.image_progress : undefined
+          const progress = record(imageProgress) ? imageProgress : undefined
           const phase = progress?.phase
           const finishedImages = ['cached', 'unavailable', 'downloaded', 'failed', 'reused'].reduce((total, key) => {
             const value = progress?.[key]
@@ -656,19 +729,16 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
         try {
           const live = this.get(job.id)
           if (live.status === 'running') this.save({ ...live, count: message.count ?? live.count,
-            total_count: message.total_count ?? live.total_count, image_progress: message.image_progress,
+            total_count: message.total_count ?? live.total_count, image_progress: imageProgress,
+            annual_progress: message.annual_progress,
             processed_sessions: message.processed_sessions ?? live.processed_sessions,
             total_sessions: message.total_sessions ?? live.total_sessions, current_session: message.current_session })
         } catch (error) {
           this.logStep(job, '保存导出进度', { error })
-          void worker.terminate()
+          void this.#active?.stop().catch(error => this.logStep(job, '停止导出', { error }))
         }
-      })
-      worker.on('error', error => {
-        this.logStep(job, '导出工作线程异常', { error })
-        result = { type: 'error' }
-      })
-      worker.on('exit', () => {
+      }
+      const finish = () => {
         try {
           const live = this.get(job.id)
           if (job.kind === 'moments') logMomentsPhase(live.status === 'cancelling'
@@ -687,9 +757,34 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
           this.#active = undefined
           this.schedule()
         }
-      })
+      }
+      if (annualInput) {
+        const controller = new AbortController()
+        this.logStep(job, '启动年度导出', { startedAt: started })
+        const done = runAnnualExport(annualInput, receive, controller.signal).catch(error => {
+          if (!controller.signal.aborted) this.logStep(job, '年度导出异常', { error })
+          result = { type: 'error', message: error instanceof ReaderError ? error.message : undefined }
+        }).finally(finish)
+        this.#active = { id: job.id, stop: () => { controller.abort(); return done } }
+      } else {
+        const script = job.kind === 'moments' ? './moments-export-worker.js' : './chat-export-worker.js'
+        const workerData = {
+          ...credentials, sessionId: job.session_id, title: job.session_name, scope: job.scope,
+          format: job.format, scratch, target: partial, dataDir: this.settings.dataDir,
+          startSeconds: job.startSeconds, endSeconds: job.endSeconds,
+        } satisfies Omit<ChatWorkerInput, 'format'> & { format: Format | 'folder' }
+        const worker = new Worker(new URL(script, import.meta.url), { workerData })
+        const done = new Promise<void>(resolve => worker.once('exit', () => { finish(); resolve() }))
+        this.#active = { id: job.id, stop: async () => { await worker.terminate(); await done } }
+        this.logStep(job, '启动导出工作线程', { startedAt: started })
+        worker.on('message', receive)
+        worker.on('error', error => {
+          this.logStep(job, '导出工作线程异常', { error })
+          result = { type: 'error' }
+        })
+      }
     } catch (error) {
-      this.logStep(job, '启动导出工作线程', { startedAt: started, error })
+      this.logStep(job, '启动导出', { startedAt: started, error })
       this.transition({ ...job, error: endOfError(error) }, 'failed')
       this.schedule()
     }
@@ -702,7 +797,7 @@ export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
     counting?.abort.abort()
     await counting?.done
     this.#annualPreviews.clear()
-    if (this.#active) await this.#active.worker.terminate()
+    await this.#active?.stop()
     this.#database?.close()
   }
 }
@@ -725,8 +820,8 @@ export class ChatExportController {
 
   @Post('annual/preview')
   @HttpCode(202)
-  previewAnnual(@Body() payload: unknown) {
-    return this.exports.previewAnnual(payload)
+  previewAnnual(@Body() payload: unknown, @Res({ passthrough: true }) response: Response) {
+    return this.exports.previewAnnual(payload, String(response.getHeader('X-Trace-ID') ?? ''))
   }
 
   @Get('annual/preview/:id')

@@ -1,10 +1,10 @@
 ---
-description: 用 Node.js 接入微信工作台的 MCP 工具。核对当前登录账号，查询群历史，跨单聊和群聊批量检索本人发言，跟踪队列并按页取回原话。
+description: 用 Node.js 接入微信工作台的 MCP 工具。核对工作台读取账号，查询群历史，跨单聊和群聊批量检索本人发言，跟踪队列并按页取回原话。
 ---
 
 # MCP 接入指南
 
-先在 DSH 中[启动工作台服务](../guide/getting-started)，让电脑微信保持登录，核对微信登录账号与工作台读取账号一致。运行 [Node.js 示例](#example)可以测试客户端接入，也可以在 [MCP 工具参考](./mcp-tools)复制完整请求手动调试。
+先在 DSH 中[启动工作台服务并选择可读的本机账号](../guide/getting-started)。工作台能够读取的本机记录可离线查询，无需保持电脑微信登录。运行 [Node.js 示例](#example)可以测试客户端接入，也可以在 [MCP 工具参考](./mcp-tools)复制完整请求手动调试。
 
 查群里不同成员说过什么，使用下表七项群聊工具。跨单聊和群聊查**当前账号本人**的发言，使用[批量查询](#batch)。
 
@@ -20,14 +20,14 @@ description: 用 Node.js 接入微信工作台的 MCP 工具。核对当前登�
 
 | 账号与批量查询工具 | 用途 |
 | --- | --- |
-| [`currentUser`](./mcp-tools#currentUser) | 用空对象核对电脑微信登录状态，取得账号引用和昵称 |
+| [`currentUser`](./mcp-tools#currentUser) | 传入空对象，取得工作台当前读取账号的引用和昵称 |
 | [`list_my_conversations`](./mcp-tools#list_my_conversations) | 列出该账号可查询的单聊和群聊 |
 | [`submit_queries`](./mcp-tools#submit_queries) | 批量提交按会话、时段和短语筛选的本人发言查询 |
 | [`get_query_progress`](./mcp-tools#get_query_progress) | 查看本批进展与本机全部查询的并发、排队数量 |
 | [`get_query_result`](./mcp-tools#get_query_result) | 分页取回各项统计与样例，或某一项的原话明细 |
 
 ::: warning 本机访问范围
-服务只监听本机回环地址，核对连接来源、Host 和请求携带的 Origin。本机程序连接公开 MCP 无需插件令牌。处理工具调用时，服务还会核对当前读取账号是否已在电脑微信登录，包括原有的七项群聊查询。仅在磁盘上找到历史账号仍可能收到 `409`。
+服务只监听本机回环地址，核对连接来源、Host 和请求携带的 Origin。本机程序连接公开 MCP 无需插件令牌。MCP 只允许查询工作台当前选中的可读账号。除 `currentUser` 外，所有工具都要传入该账号的 `account_ref`。传入其他账号的引用会收到工具错误 `409`。需要切换账号时，请在工作台「账号与读取」中操作，再调用 `currentUser`。
 
 接入程序可以查询本人在单聊和群聊里发过的内容。请让用户指定会话、日期和用途。若要把消息交给外部模型处理，请先征得授权，限制发送范围。查询可独立运行，无需开启群监听或连接发送手机。
 :::
@@ -110,7 +110,7 @@ await rpc('notifications/initialized')
 const { tools } = await rpc('tools/list')
 const identity = await rpc('tools/call', { name: 'currentUser', arguments: {} })
 const { account_ref } = identity.structuredContent
-if (!account_ref) throw new Error('请核对电脑微信登录账号和工作台读取账号')
+if (!account_ref) throw new Error('请在工作台选择可读取的账号')
 
 if (!input.endsWith('@chatroom')) {
   const query = new URLSearchParams({ kind: 'group', account_ref, q: input })
@@ -153,7 +153,7 @@ MCP 入口使用 HTTP `POST /mcp`、`Content-Type: application/json` 和 JSON-RP
 
 | 请求 | 读取字段 |
 | --- | --- |
-| `GET /api/reader/local-accounts` | `selected.account_ref` 表示工作台的读取选择。调用 MCP 时用 `currentUser` 核对电脑微信当前登录状态 |
+| `GET /api/reader/local-accounts` | `selected.account_ref` 表示工作台的读取选择。调用 MCP 时用 `currentUser` 获取当前引用 |
 | `GET /api/reader/history/conversations?kind=group&account_ref=…` | `items[].id`。支持 `q` 搜索，按 `offset` 和 `limit` 翻页 |
 | `GET /api/reader/monitored-groups/{group_id}/members?account_ref=…` | 返回数组，每个成员的 `id` 用于 `member_id` |
 

@@ -261,6 +261,7 @@ async function exportChat(input: ChatWorkerInput) {
     const mediaRows: NonNullable<Parameters<SqlcipherReader['history']>[1]['mediaRows']> | undefined = prepareImages ? new Map() : undefined
     const page = await measureStep('read_decode', () => reader.history(input.sessionId, {
       before, limit: PAGE_SIZE, offset: 0, startSeconds: input.startSeconds, endSeconds: input.endSeconds,
+      quoteAuthor: input.format === 'txt' ? contact => contact.name === contact.id ? '' : contact.name : undefined,
       mediaRows,
     }), result => result.items.length)
     const findImage = mediaRows ? await measureStep('media_metadata', () => prepareImages!(mediaRows), () => mediaRows.size) : undefined

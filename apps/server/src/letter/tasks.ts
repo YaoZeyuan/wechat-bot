@@ -33,7 +33,7 @@ export class LetterTasks {
   private closing = false
 
   constructor(private readonly store: LetterStore,
-    private readonly readers: Pick<ReaderState, 'selected'> & Partial<Pick<ReaderState, 'onSelectionChanged' | 'currentUser'>>,
+    private readonly readers: Pick<ReaderState, 'selected'> & Partial<Pick<ReaderState, 'onSelectionChanged' | 'requireDesktopLogin'>>,
     private readonly ask: Ask, private readonly books: Library = library,
     private readonly now = () => performance.now(), private readonly queries?: QueryService) {
     this.unsubscribe = readers.onSelectionChanged?.(() => {
@@ -116,7 +116,7 @@ export class LetterTasks {
     this.reader(account)
     const { action } = input
     if (action === 'preview' || action === 'sample' || action === 'start' || action === 'resume') {
-      this.readers.currentUser?.(account)
+      this.readers.requireDesktopLogin?.(account)
     }
     if (action === 'list') {
       const items = this.store.list(account)
@@ -225,7 +225,7 @@ export class LetterTasks {
       const check = () => {
         signal.throwIfAborted()
         if (performance.now() - checked >= 5000) {
-          this.readers.currentUser?.(account)
+          this.readers.requireDesktopLogin?.(account)
           checked = performance.now()
         }
         if (this.reader(account) !== reader) throw new ReaderError(409, '账号资料已变化，请核对后继续')

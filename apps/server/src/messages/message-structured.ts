@@ -5,7 +5,7 @@ const COVER_HOSTS = ['qpic.cn', 'video.qq.com', 'wxapp.tc.qq.com', 'vweixinf.tc.
 const LOCATION_SHARE = Number(BigInt.asUintN(32, -1879048186n))
 const XML_MESSAGE_TYPES = new Set([34, 42, 43, 47, 48, 49, 50, 66, 10000, 10002, 570425393, LOCATION_SHARE])
 
-type Quote = { sender: string; text: string }
+export type Quote = { sender: string; text: string }
 export type Forwarded = {
   sender: string; time: string; text: string; quotes: Quote[]
   kind?: 'image' | 'record' | 'link' | 'text' | 'other'
@@ -20,6 +20,7 @@ export type ForwardedMedia = {
 
 // Lookup hints belong to the local reader, never the serialized HTTP/MCP response.
 export const forwardedMedia = new WeakMap<Forwarded, ForwardedMedia>()
+export const quoteSource = new WeakMap<Quote, { chatUser: string; fromUser: string; serverId: string }>()
 // The live poller can resolve this hint within its current group. It is omitted from HTTP and MCP JSON.
 export const quotedMessageServerId = Symbol('quotedMessageServerId')
 type QuoteLookup = (serverId: string) => string | undefined
@@ -177,10 +178,12 @@ function quoteLines(app: Element, firstTag = 'refermsg', lookup?: QuoteLookup): 
       }
     }
     const display = field(row, 'displayname')
-    quotes.push({
+    const quote = {
       sender: display.startsWith('wxid_') ? '' : display,
       text: labels[type] ? `[${labels[type]}]` : caption || field(row, 'referdesc') || '[引用消息]',
-    })
+    }
+    quoteSource.set(quote, { chatUser: field(row, 'chatusr'), fromUser: field(row, 'fromusr'), serverId })
+    quotes.push(quote)
     scope = nested && field(nested, 'type') === '57' ? nested : undefined
   }
   return quotes

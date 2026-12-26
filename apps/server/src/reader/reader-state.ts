@@ -257,9 +257,14 @@ export class ReaderState {
     return { account: item.account, databasePath: item.databasePath, manifestPath: join(this.#keyDir, item.manifestFile) }
   }
 
-  // Selection can point at offline history. A local MCP call must never
-  // fall back to it when the desktop login is gone or has changed.
-  currentUser(expectedRef?: string) {
+  // MCP follows the workbench selection, including readable offline history.
+  currentUser() {
+    const item = this.#selectedAccount()
+    return { account_ref: item.accountRef, nickname: this.#details(item).nickname }
+  }
+
+  // Only the legacy letter-writing workflow requires a live desktop login.
+  requireDesktopLogin(expectedRef: string) {
     const item = this.#selectedAccount(expectedRef)
     const active = activeWechatAccounts(collectDatabasePages([
       { account: item.account, database_path: item.databasePath },
@@ -267,7 +272,6 @@ export class ReaderState {
     if (!active.has(item.databasePath)) {
       throw new ReaderError(409, '无法确认电脑微信已登录当前读取账号，请核对微信登录和工作台读取账号')
     }
-    return { account_ref: item.accountRef, nickname: this.#details(item).nickname }
   }
 
   selected(expectedRef?: string) {

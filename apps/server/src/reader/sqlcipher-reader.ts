@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto'
 import { readBusinessSql } from '../observability/runtime-logs.js'
+import { traceSqlDatabase } from '../observability/sql-trace.js'
 import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep, win32 } from 'node:path'
 import DatabaseDriver from 'better-sqlite3-multiple-ciphers'
 import { decodeMessage } from '../messages/message-content.js'
-import { avatarResource, forwardedMedia, type Forwarded } from '../messages/message-structured.js'
+import { avatarResource, forwardedMedia, quoteSource, type Forwarded, type Quote } from '../messages/message-structured.js'
 import { ReaderError, record } from '../shared/input.js'
 import { hiddenAccountFilter } from './desktop-conversations.js'
 
@@ -14,7 +15,7 @@ type Value = string | number | bigint | null
 type StoredKey = { key: string; salt?: string }
 type FileIdentity = { ino: bigint; dev: bigint }
 type IdleConnection = { version: string; db: Database; expires: number; timer: NodeJS.Timeout }
-type Contact = {
+export type Contact = {
   id: string
   name: string
   original_name: string
@@ -26,12 +27,30 @@ type Contact = {
 
 export type CursorPosition = readonly [sequence: bigint, localId: bigint, shard: string, stamp?: bigint]
 type MessageDates = { startSeconds?: number; endSeconds?: number }
+type PositionRange = { start: CursorPosition; end: CursorPosition }
+type MessageCursors = { before?: CursorPosition; after?: CursorPosition; orderByTime?: boolean; positions?: PositionRange }
 type MessageShardSources = { ordinary: string[]; business: string[]; businessSessions: string[] }
 type SenderQuery = { name: string; condition: string; parameters: Value[] }
+export type MessageShardCoverage = { shard: string; first: number | null; last: number | null }
+type WindowProbe = { owner?: string; coverage?: readonly MessageShardCoverage[] }
+
+function coversWindow(shard: string, options: MessageDates & MessageCursors, probe: WindowProbe | undefined) {
+  const range = probe?.coverage?.find(entry => entry.shard === shard)
+  if (!range) return true
+  if (range.first === null && range.last === null) return false
+  if (typeof range.first !== 'number' || typeof range.last !== 'number' ||
+      !Number.isSafeInteger(range.first) || !Number.isSafeInteger(range.last)) return true
+  const since = Math.max(options.startSeconds ?? -Infinity, Number(options.after?.[3] ?? -Infinity),
+    Number(options.positions?.start[3] ?? -Infinity))
+  const before = Math.min(options.endSeconds ?? Infinity, Number(options.before?.[3] ?? Infinity) + 1,
+    Number(options.positions?.end[3] ?? Infinity) + 1)
+  return range.last >= since && range.first < before
+}
 const senderFilter = 'm.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)'
 const plainNoticeTypes = '10000,10002,570425393'
 const ambiguousNoticeTypes = '49,2415919110' // App messages and location-sharing records.
 const primaryType = '(m.local_type & 4294967295)'
+const positionProjection = decodeMessage(null, null, 0n, null)
 const MAX_IDLE_CONNECTIONS = 32
 const IDLE_TIMEOUT_MS = 5_000
 const idleConnections = new Map<string, IdleConnection>()
@@ -157,20 +176,44 @@ function selectedColumns(db: Database, table: string) {
   return new Set(db.prepare<unknown[], Row>(`PRAGMA table_info("${table}")`).all().map(column => String(column.name)))
 }
 
-function messageLayout(columns: Set<string>, hasNames: boolean) {
+function sequenceField(columns: Set<string>) {
+  return columns.has('sort_seq') ? 'm.sort_seq' : 'm.create_time'
+}
+
+function originalServerId(id: string) {
+  if (typeof id !== 'string' || !/^[1-9]\d{0,19}$/.test(id)) return
+  const value = BigInt(id)
+  if (value < 1n << 64n) return BigInt.asIntN(64, value)
+}
+
+function firstLocalId(table: string, dates: MessageDates) {
+  const { conditions, parameters } = messageDates(dates)
+  conditions.unshift('m.server_id=?')
+  return { sql: `SELECT m.local_id FROM "${table}" m WHERE ${conditions.join(' AND ')} LIMIT 1`, parameters }
+}
+
+function annualPosition(row: Row, stem: string): CursorPosition {
+  return [intField(row.sort_seq), intField(row.local_id), stem, intField(row.create_time)]
+}
+
+function messageLayout(columns: Set<string>, hasNames: boolean, probe?: WindowProbe) {
   const hasSenders = columns.has('real_sender_id') && hasNames
   const senderJoin = hasSenders ? 'LEFT JOIN Name2Id AS n ON n.rowid=m.real_sender_id' : ''
   const sender = hasSenders ? 'n.user_name' : 'NULL'
-  const seq = columns.has('sort_seq') ? 'm.sort_seq' : 'm.create_time'
-  const content = columns.has('compress_content')
+  const seq = sequenceField(columns)
+  const rawContent = columns.has('compress_content')
     ? 'CASE WHEN length(m.message_content)>0 THEN m.message_content ELSE m.compress_content END' : 'm.message_content'
-  const source = columns.has('source') ? 'm.source' : 'NULL'
+  const owner = hasSenders ? probe?.owner : undefined
+  const content = probe ? owner
+    ? `CASE WHEN ${sender} COLLATE BINARY=? AND ${primaryType} IN (${ambiguousNoticeTypes}) THEN ${rawContent} END`
+    : 'NULL' : rawContent
+  const source = !probe && columns.has('source') ? 'm.source' : 'NULL'
   const fields = `m.local_id, ${seq} AS sort_seq, m.create_time, m.local_type, ${content} AS message_content,
                   ${sender} AS user_name, ${source} AS message_source`
-  return { hasSenders, senderJoin, seq, fields }
+  return { hasSenders, senderJoin, seq, fields, projectionBindings: owner ? [owner] : [] }
 }
 
-function messageDates({ startSeconds, endSeconds }: MessageDates) {
+function messageDates({ startSeconds, endSeconds }: { startSeconds?: number | bigint; endSeconds?: number | bigint }) {
   const conditions: string[] = []
   const parameters: Value[] = []
   if (startSeconds !== undefined) {
@@ -184,10 +227,74 @@ function messageDates({ startSeconds, endSeconds }: MessageDates) {
   return { conditions, parameters }
 }
 
-function countMessageTable(db: Database, table: string, range: MessageDates, sender?: SenderQuery) {
-  const columns = sender && selectedColumns(db, table)
-  if (columns && !columns.has('real_sender_id')) return 0
-  const { conditions, parameters } = messageDates(range)
+function boundedMessageDates(dates: MessageDates, cursors: MessageCursors) {
+  if (!cursors.orderByTime) return messageDates(dates)
+  let start: number | bigint | undefined = dates.startSeconds
+  let end: number | bigint | undefined = dates.endSeconds
+  // Give a leading time index one tight bound as well as the exact tuple.
+  // SQLite may otherwise scan from the original year start on every page.
+  for (const stamp of [cursors.after?.[3], cursors.positions?.start[3]]) {
+    if (stamp !== undefined && (start === undefined || stamp > start)) start = stamp
+  }
+  for (const stamp of [cursors.after ? undefined : cursors.before?.[3], cursors.positions?.end[3]]) {
+    if (stamp === undefined || stamp === 0x7fffffffffffffffn) continue
+    const exclusive = stamp + 1n
+    if (end === undefined || exclusive < end) end = exclusive
+  }
+  return messageDates({ startSeconds: start, endSeconds: end })
+}
+
+function addMessageCursors(query: ReturnType<typeof messageDates>, stem: string, seq: string, options: MessageCursors) {
+  const { conditions, parameters } = query
+  const addCursor = (cursor: CursorPosition, after: boolean, inclusive = false) => {
+    const [ordering, id, lastShard, stamp] = cursor
+    // Equal positions in another shard are ordered by the shard name.
+    const includeTie = (after ? stem > lastShard : stem < lastShard) || (inclusive && stem === lastShard)
+    const comparison = (after ? '>' : '<') + (includeTie ? '=' : '')
+    if (options.orderByTime) {
+      if (stamp === undefined) throw new ReaderError(422, '时间顺序游标不完整')
+      if (inclusive && after && !lastShard) {
+        // The non-exclusive time floor is already in boundedMessageDates.
+        return
+      }
+      conditions.push(`(m.create_time, ${seq}, m.local_id) ${comparison} (?, ?, ?)`)
+      parameters.push(stamp)
+    } else conditions.push(`(${seq}, m.local_id) ${comparison} (?, ?)`)
+    parameters.push(ordering, id)
+  }
+  if (options.after) addCursor(options.after, true)
+  else if (options.before) addCursor(options.before, false)
+  if (options.positions) {
+    addCursor(options.positions.start, true, true)
+    addCursor(options.positions.end, false, true)
+  }
+}
+
+function countRange(db: Database, table: string, range: MessageDates, stem: string, seq: string) {
+  const statements = new Map<string, ReturnType<typeof db.prepare<Value[], { count: number }>>>()
+  return (positions: PositionRange) => {
+    const cursors = { positions, orderByTime: true }
+    const query = boundedMessageDates(range, cursors)
+    addMessageCursors(query, stem, seq, cursors)
+    const where = query.conditions.join(' AND ')
+    let statement = statements.get(where)
+    if (!statement) {
+      statement = db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m WHERE ${where}`)
+      statements.set(where, statement)
+    }
+    return statement.get(...query.parameters)!.count
+  }
+}
+
+function countMessageTable(db: Database, table: string, stem: string,
+                           range: MessageDates & { positions?: PositionRange }, sender?: SenderQuery) {
+  const columns = sender || range.positions ? selectedColumns(db, table) : undefined
+  if (sender && !columns?.has('real_sender_id')) return 0
+  const query = boundedMessageDates(range, { orderByTime: !!range.positions, positions: range.positions })
+  const { conditions, parameters } = query
+  if (range.positions && columns) {
+    addMessageCursors(query, stem, sequenceField(columns), { orderByTime: true, positions: range.positions })
+  }
   if (sender) {
     conditions.push(sender.condition, `${primaryType} NOT IN (${plainNoticeTypes})`)
     parameters.push(...sender.parameters)
@@ -204,6 +311,14 @@ function countMessageTable(db: Database, table: string, range: MessageDates, sen
     if (decodeMessage(row.message_content, null, intField(row.local_type), sender.name).is_system_notice) total--
   }
   return total
+}
+
+function bodyBytes(row: Row) {
+  let bytes = 0
+  for (const field of [row.message_content, row.message_source]) {
+    bytes += typeof field === 'string' ? Buffer.byteLength(field) : Buffer.isBuffer(field) ? field.byteLength : 0
+  }
+  return bytes
 }
 
 function contactFields(db: Database) {
@@ -321,7 +436,7 @@ export class SqlcipherReader {
             throw new ReaderError(502, '数据库文件在打开时已替换，请重新读取')
           }
         }
-        const result = query(db)
+        const result = query(traceSqlDatabase(db, name))
         if (db.inTransaction) db.exec('ROLLBACK')
         reusable = true
         return result
@@ -521,24 +636,95 @@ export class SqlcipherReader {
 
   // Only look in the enclosing conversation. A forwarded server ID is not a global file handle.
   localMessageId(sessionId: string, serverId: string, range: MessageDates = {}) {
-    if (!/^[1-9]\d{0,19}$/.test(serverId) || BigInt(serverId) >= 1n << 64n) return
+    const signed = originalServerId(serverId)
+    if (signed === undefined) return
     const table = 'Msg_' + createHash('md5').update(sessionId).digest('hex')
-    const { conditions, parameters } = messageDates(range)
-    conditions.unshift('m.server_id=?')
-    parameters.unshift(BigInt.asIntN(64, BigInt(serverId)))
+    const { sql, parameters } = firstLocalId(table, range)
     for (const shard of this.#messageShards(sessionId)) {
       const row = this.open('message/' + shard, db => {
         if (!tableExists(db, table)) return
         const columns = db.prepare<[], Row>('PRAGMA table_info("' + table + '")').all()
         if (!columns.some(c => c.name === 'server_id')) return
-        return db.prepare<Value[], Row>(`SELECT m.local_id FROM "${table}" m WHERE ${conditions.join(' AND ')} LIMIT 1`)
-          .safeIntegers().get(...parameters)
+        return db.prepare<Value[], Row>(sql).safeIntegers().get(signed, ...parameters)
       })
       if (typeof row?.local_id === 'bigint') return shard.slice(0, -3) + ':' + row.local_id
     }
   }
 
-  historyCount(sessionId: string, range: MessageDates & { memberId?: string }) {
+  annualQuotePositions(sessionId: string, dates: MessageDates, ids: readonly string[]): CursorPosition[] {
+    const unique = new Set<bigint>()
+    for (const value of ids) {
+      const id = originalServerId(value)
+      if (id !== undefined) unique.add(id)
+    }
+    if (!unique.size) return []
+    const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
+    const { conditions, parameters } = messageDates(dates)
+    const scope = conditions.length ? ' AND ' + conditions.join(' AND ') : ''
+    const found = new Map<bigint, CursorPosition>()
+    for (const shard of this.#messageShards(sessionId)) {
+      const pending = [...unique].filter(id => !found.has(id))
+      if (!pending.length) break
+      const stem = shard.slice(0, -3)
+      this.open(`message/${shard}`, db => {
+        if (!tableExists(db, table)) return
+        const columns = selectedColumns(db, table)
+        if (!columns.has('server_id') || !columns.has('local_id') || !columns.has('create_time')) return
+        const seq = sequenceField(columns)
+        for (let offset = 0; offset < pending.length; offset += 300) {
+          const batch = pending.slice(offset, offset + 300)
+          const sql = `SELECT CAST(m.server_id AS INTEGER) AS matched_id, m.local_id, ${seq} AS sort_seq, m.create_time
+            FROM "${table}" m WHERE m.server_id IN (${batch.map(() => '?').join(',')})${scope}`
+          const rows = db.prepare<Value[], Row>(sql).safeIntegers(true).all(...batch, ...parameters)
+          const repeated = new Set<bigint>()
+          for (const row of rows) {
+            const id = intField(row.matched_id)
+            if (found.has(id)) repeated.add(id)
+            else found.set(id, annualPosition(row, stem))
+          }
+          // A batch and a one-ID query can pick different indexes. Preserve
+          // the original lookup's choice for duplicate IDs in the same shard.
+          if (!repeated.size) continue
+          const single = firstLocalId(table, dates)
+          const lookup = db.prepare<Value[], Row>(single.sql).safeIntegers(true)
+          for (const id of repeated) {
+            const chosen = lookup.get(id, ...single.parameters)
+            const row = rows.find(item => item.matched_id === id && item.local_id === chosen?.local_id)
+            if (row) found.set(id, annualPosition(row, stem))
+            else found.delete(id)
+          }
+        }
+      })
+    }
+    const positions: CursorPosition[] = []
+    for (const id of unique) {
+      const position = found.get(id)
+      if (position) positions.push(position)
+    }
+    return positions
+  }
+
+  scanAnnualPositions(sessionId: string, dates: MessageDates, shard: string, visit: (position: CursorPosition) => void) {
+    if (!this.#messageShards(sessionId).includes(shard)) throw new ReaderError(422, '年度消息分库无效')
+    const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
+    const stem = shard.slice(0, -3)
+    return this.open(`message/${shard}`, db => {
+      if (!tableExists(db, table)) return 0
+      const seq = sequenceField(selectedColumns(db, table))
+      const { conditions, parameters } = messageDates(dates)
+      const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+      const sql = `SELECT m.local_id, ${seq} AS sort_seq, m.create_time FROM "${table}" m ${where}
+        ORDER BY m.create_time ASC, ${seq} ASC, m.local_id ASC`
+      let count = 0
+      for (const row of db.prepare<Value[], Row>(sql).safeIntegers(true).iterate(...parameters)) {
+        visit(annualPosition(row, stem))
+        count++
+      }
+      return count
+    })
+  }
+
+  historyCount(sessionId: string, range: MessageDates & { memberId?: string; positions?: PositionRange }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
     const member = range.memberId
     const sender = member === undefined ? undefined : { name: member, condition: senderFilter, parameters: [member] }
@@ -546,10 +732,40 @@ export class SqlcipherReader {
     for (const shard of this.#messageShards(sessionId)) {
       count += this.open(`message/${shard}`, db => {
         if (!tableExists(db, table) || (sender && !selectedColumns(db, 'Name2Id').has('user_name'))) return 0
-        return countMessageTable(db, table, range, sender)
+        return countMessageTable(db, table, shard.slice(0, -3), range, sender)
       })
     }
     return count
+  }
+
+  historyCountRanges(sessionId: string, dates: MessageDates, ranges: readonly PositionRange[]) {
+    const counts = new Array<number>(ranges.length).fill(0)
+    if (!ranges.length) return counts
+    const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
+    for (const shard of this.#messageShards(sessionId)) {
+      this.open(`message/${shard}`, db => {
+        if (!tableExists(db, table)) return
+        const count = countRange(db, table, dates, shard.slice(0, -3), sequenceField(selectedColumns(db, table)))
+        for (const [i, window] of ranges.entries()) counts[i]! += count(window)
+      })
+    }
+    return counts
+  }
+
+  // A single date-range summary per shard is shared by the group's window lookups.
+  historyWindowCoverage(sessionId: string, dates: MessageDates): MessageShardCoverage[] {
+    const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
+    const { conditions, parameters } = messageDates(dates)
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const sql = `SELECT min(m.create_time) AS first, max(m.create_time) AS last FROM "${table}" m ${where}`
+    return this.#messageShards(sessionId).map(shard => this.open(`message/${shard}`, db => {
+      const empty = { shard, first: null, last: null }
+      if (!tableExists(db, table)) return empty
+      return readBusinessSql(sql, parameters, () => {
+        const times = db.prepare<Value[], { first: number | null; last: number | null }>(sql).get(...parameters)
+        return times ? { shard, ...times } : empty
+      }, result => ({ first: result.first, last: result.last }))
+    }))
   }
 
   historyCountSources(sessionIds: readonly string[]): MessageShardSources {
@@ -604,19 +820,79 @@ export class SqlcipherReader {
         if (!/^Msg_[a-f0-9]{32}$/i.test(name)) continue
         const ids = sessions.get(name.slice(4).toLowerCase())
         if (!ids) continue
-        const count = countMessageTable(db, name, range, sender)
+        const count = countMessageTable(db, name, shard.slice(0, -3), range, sender)
         if (count) for (const id of ids) counts.set(id, count)
       }
     })
     return counts
   }
 
-  history(sessionId: string, options: {
-    limit: number; offset: number; before?: CursorPosition; after?: CursorPosition; ascending?: boolean
+  #quoteAuthors(sessionId: string, table: string, dates: MessageDates, shards: { name: string; join: string }[],
+                items: { quotes: Quote[] }[]) {
+    const group = sessionId.endsWith('@chatroom')
+    const authors = new Map<Quote, string>()
+    const pending = new Map<bigint, Quote[]>()
+    for (const item of items) for (const quote of item.quotes) {
+      const source = quoteSource.get(quote)
+      if (!source) continue
+      const { chatUser, fromUser, serverId } = source
+      if ([fromUser, chatUser].some(id => id.endsWith('@chatroom') && id !== sessionId)) continue
+      const candidates = group ? [chatUser, fromUser] : [fromUser, chatUser]
+      const username = candidates.find(id => /^[\w@.-]{1,256}$/.test(id) && !id.endsWith('@chatroom')
+        && (group || id === sessionId || id === this.ownerUsername()))
+      if (username) {
+        authors.set(quote, username)
+        continue
+      }
+      const id = originalServerId(serverId)
+      if (id === undefined) continue
+      const list = pending.get(id) ?? []
+      list.push(quote)
+      pending.set(id, list)
+    }
+    if (!pending.size) return authors
+
+    // Older snapshots can omit the sender. Resolve only the IDs on this page,
+    // without loading original bodies or widening the export's conversation or dates.
+    const { conditions, parameters } = messageDates(dates)
+    const scope = conditions.length ? ' AND ' + conditions.join(' AND ') : ''
+    for (const shard of shards) {
+      if (!pending.size) break
+      if (!shard.join) continue
+      const ids = [...pending.keys()]
+      this.open(`message/${shard.name}`, db => {
+        for (let offset = 0; offset < ids.length; offset += 300) {
+          const batch = ids.slice(offset, offset + 300)
+          const sql = `SELECT CAST(m.server_id AS INTEGER) AS matched_id, n.user_name
+            FROM "${table}" m ${shard.join} WHERE m.server_id IN (${batch.map(() => '?').join(',')})${scope}`
+          const found = new Map<bigint, string>()
+          for (const row of db.prepare<Value[], Row>(sql).safeIntegers(true).iterate(...batch, ...parameters)) {
+            const id = intField(row.matched_id)
+            const username = stringField(row.user_name)
+            found.set(id, found.has(id) && found.get(id) !== username ? '' : username)
+          }
+          for (const [id, username] of found) {
+            if (username) for (const quote of pending.get(id)!) authors.set(quote, username)
+            pending.delete(id)
+          }
+        }
+      })
+    }
+    return authors
+  }
+
+  history(sessionId: string, options: MessageDates & MessageCursors & {
+    limit: number; offset: number; ascending?: boolean
     message?: { shard: string; localId: bigint }
-    memberId?: string; startSeconds?: number; endSeconds?: number; primaryTypes?: number[]
-    orderByTime?: boolean; positions?: { start: CursorPosition; end: CursorPosition }
+    memberId?: string; primaryTypes?: number[]
     quoteBounds?: MessageDates
+    quoteAuthor?: (contact: Contact) => string
+    pageByteLimit?: number
+    acceptPosition?: (position: CursorPosition) => boolean
+    selectedPositions?: readonly CursorPosition[]
+    // Annual range discovery. An empty probe uses positions alone. Owner
+    // probes additionally resolve that sender's system and quote metadata.
+    windowProbe?: WindowProbe
     // Private year-end scan only. Resolve profiles later for the selected
     // speakers and defer original quote lookup until a context is requested.
     letterScan?: { byteLimit: number; countUnknown: boolean; unknown: number }
@@ -630,33 +906,60 @@ export class SqlcipherReader {
     const queryStarted = performance.now()
     const gathered: Array<{ row: Row; position: CursorPosition }> = []
     const scan = options.memberId === undefined ? undefined : options.letterScan
+    const probe = options.windowProbe
+    const lightweight = !!scan || !!probe
+    const byteLimit = options.pageByteLimit ?? scan?.byteLimit
+    const positionOf = (row: Row, stem: string): CursorPosition => options.orderByTime
+      ? annualPosition(row, stem) : [intField(row.sort_seq), intField(row.local_id), stem]
+    const selected = options.selectedPositions
+    const byShard = new Map<string, Map<bigint, CursorPosition>>()
+    if (selected) {
+      if (selected.length > 500 || options.limit !== selected.length || !options.ascending || !options.orderByTime
+          || options.offset !== 0) throw new ReaderError(422, '年度消息批次范围无效')
+      for (const position of selected) {
+        if (position[3] === undefined) throw new ReaderError(422, '年度消息缺少时间游标')
+        const batch = byShard.get(position[2]) ?? new Map<bigint, CursorPosition>()
+        batch.set(position[1], position)
+        byShard.set(position[2], batch)
+      }
+    }
+    const inOrder = (a: CursorPosition, b: CursorPosition) => ascending ? comparePositions(a, b) : comparePositions(b, a)
     let boundary: CursorPosition | undefined
     const quoteShards: Array<{ name: string; fields: string; join: string }> = []
     for (const shard of this.#messageShards(sessionId)) {
+      if (!coversWindow(shard, options, probe)) continue
       const stem = shard.slice(0, -3)
+      const batch = byShard.get(stem)
       const rows = this.open(`message/${shard}`, db => {
         if (!tableExists(db, table)) return []
         const columns = selectedColumns(db, table)
-        const names = !!tableExists(db, 'Name2Id') &&
-          (!(scan || options.orderByTime) || selectedColumns(db, 'Name2Id').has('user_name'))
-        const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, names)
-        if (!scan && columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
+        const senderNeeded = !probe || !!probe.owner || options.memberId !== undefined
+        const names = senderNeeded && !!tableExists(db, 'Name2Id') &&
+          (!(lightweight || options.orderByTime) || selectedColumns(db, 'Name2Id').has('user_name'))
+        const { hasSenders, senderJoin, seq, fields, projectionBindings } = messageLayout(columns, names, probe)
+        if (!lightweight && columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
         // Other shards may still supply the original text of a quoted message.
-        if (options.message && options.message.shard !== stem) return []
-        const { conditions, parameters } = messageDates(options)
+        if (selected && !batch || options.message && options.message.shard !== stem) return []
+        const query = boundedMessageDates(options, options)
+        const { conditions, parameters } = query
         if (scan?.countUnknown) {
           // Filtering by sender skips both incomplete name mappings and old
           // shards with no sender column. Count the gap once without reading
           // the bodies of unknown or incoming messages.
-          const filters = [...conditions, `${primaryType} NOT IN (${plainNoticeTypes})`]
+          const scope = messageDates(options)
+          const filters = [...scope.conditions, `${primaryType} NOT IN (${plainNoticeTypes})`]
           if (hasSenders) filters.push("(n.user_name IS NULL OR n.user_name='')")
           const sql = `SELECT count(*) AS count FROM "${table}" m ${senderJoin} WHERE ${filters.join(' AND ')}`
-          scan.unknown += db.prepare<Value[], { count: number }>(sql).get(...parameters)!.count
+          scan.unknown += db.prepare<Value[], { count: number }>(sql).get(...scope.parameters)!.count
         }
         if (options.memberId !== undefined && !hasSenders) return []
         if (options.message) {
           conditions.push('m.local_id=?')
           parameters.push(options.message.localId)
+        }
+        if (batch) {
+          conditions.push(`m.local_id IN (${Array(batch.size).fill('?').join(',')})`)
+          parameters.push(...batch.keys())
         }
         if (options.memberId !== undefined) {
           conditions.push(senderFilter)
@@ -666,24 +969,7 @@ export class SqlcipherReader {
           conditions.push(`${primaryType} IN (${options.primaryTypes.map(() => '?').join(',')})`)
           parameters.push(...options.primaryTypes)
         }
-        const addCursor = (cursor: CursorPosition, after: boolean, inclusive = false) => {
-          const [ordering, id, lastShard, stamp] = cursor
-          // Equal positions in another shard are ordered by the shard name.
-          const includeTie = (after ? stem > lastShard : stem < lastShard) || (inclusive && stem === lastShard)
-          const comparison = (after ? '>' : '<') + (includeTie ? '=' : '')
-          if (options.orderByTime) {
-            if (stamp === undefined) throw new ReaderError(422, '时间顺序游标不完整')
-            conditions.push(`(m.create_time, ${seq}, m.local_id) ${comparison} (?, ?, ?)`)
-            parameters.push(stamp)
-          } else conditions.push(`(${seq}, m.local_id) ${comparison} (?, ?)`)
-          parameters.push(ordering, id)
-        }
-        if (options.after) addCursor(options.after, true)
-        else if (options.before) addCursor(options.before, false)
-        if (options.positions) {
-          addCursor(options.positions.start, true, true)
-          addCursor(options.positions.end, false, true)
-        }
+        addMessageCursors(query, stem, seq, options)
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
         const mediaFields = options.mediaRows ? ['packed_info_data', 'compress_content'].map((column, index) => columns.has(column)
           ? `, CASE WHEN (m.local_type & 4294967295) IN (3,42,43,47,48,49,66) THEN m.${column} END AS ${index === 0 ? 'media_packed' : 'media_alternate'}` : '').join('') : ''
@@ -692,23 +978,21 @@ export class SqlcipherReader {
           FROM "${table}" m ${senderJoin} ${where}
           ORDER BY ${options.orderByTime ? `m.create_time ${order}, ` : ''}${seq} ${order}, m.local_id ${order} LIMIT ?
         `
-        const bindings = [...parameters, target]
+        const bindings = [...projectionBindings, ...parameters, target]
         return readBusinessSql(sql, bindings, () => {
           const statement = db.prepare<Value[], Row>(sql).safeIntegers(true)
-          if (!scan) return statement.all(...bindings)
+          if (byteLimit === undefined) return statement.all(...bindings)
           const result: Row[] = []
           let bytes = 0
           for (const row of statement.iterate(...bindings)) {
             result.push(row)
-            for (const field of [row.message_content, row.message_source]) {
-              bytes += typeof field === 'string' ? Buffer.byteLength(field) : Buffer.isBuffer(field) ? field.byteLength : 0
-            }
-            if (bytes < scan.byteLimit || result.length >= target) continue
+            bytes += bodyBytes(row)
+            if (bytes < byteLimit || result.length >= target) continue
             // Retain one lookahead so a page ending exactly at the byte budget
             // can finish a small session without requesting a second page.
-            if (result.length > 1) {
-              const edge: CursorPosition = [intField(row.sort_seq), intField(row.local_id), stem]
-              if (!boundary || comparePositions(edge, boundary) < 0) boundary = edge
+            if (result.length > options.offset + 1) {
+              const edge = positionOf(row, stem)
+              if (!boundary || inOrder(edge, boundary) < 0) boundary = edge
               break
             }
           }
@@ -721,28 +1005,36 @@ export class SqlcipherReader {
           }))
       })
       for (const row of rows) {
-        const position: CursorPosition = options.orderByTime
-          ? [intField(row.sort_seq), intField(row.local_id), stem, intField(row.create_time)]
-          : [intField(row.sort_seq), intField(row.local_id), stem]
+        const position = positionOf(row, stem)
+        if (batch && comparePositions(position, batch.get(position[1])!) !== 0) {
+          throw new ReaderError(409, '导出期间会话内容发生变化，请重新导出')
+        }
         gathered.push({ row, position })
       }
-      gathered.sort((a, b) => ascending ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
+      gathered.sort((a, b) => inOrder(a.position, b.position))
       if (gathered.length > target) gathered.length = target
     }
     // A byte-limited shard cannot release messages newer than its lookahead,
     // even when another shard returned a full page.
-    const cutoff = boundary && gathered.findIndex(item => comparePositions(item.position, boundary!) >= 0)
-    const pageEnd = Math.min(options.offset + options.limit, cutoff !== undefined && cutoff >= 0 ? cutoff : target)
-    const page = gathered.slice(options.offset, pageEnd)
-    const usernames = page.map(item => stringField(item.row.user_name)).filter(Boolean)
-    const profilesStarted = performance.now()
-    let profiles = new Map<string, Contact>()
-    if (!scan && usernames.length) {
-      try { profiles = this.contacts(usernames, sessionId.endsWith('@chatroom') ? sessionId : undefined) }
-      catch { /* Message text still works without the contact profile. */ }
+    const cutoff = boundary && gathered.findIndex(item => inOrder(item.position, boundary!) >= 0)
+    let pageEnd = Math.min(options.offset + options.limit, cutoff !== undefined && cutoff >= 0 ? cutoff : target)
+    if (options.pageByteLimit !== undefined) {
+      let used = 0
+      for (let index = options.offset; index < Math.min(pageEnd, gathered.length); index++) {
+        used += bodyBytes(gathered[index]!.row)
+        if (used > options.pageByteLimit && index > options.offset) {
+          pageEnd = index
+          break
+        }
+      }
     }
-    options.measure?.('sender_profiles', profilesStarted)
-    const decodeStarted = performance.now()
+    const consumed = gathered.slice(options.offset, pageEnd)
+    const scanOffsets: number[] = []
+    const page = options.acceptPosition ? consumed.filter((item, index) => {
+      if (!options.acceptPosition!(item.position)) return false
+      scanOffsets.push(index)
+      return true
+    }) : consumed
     const quotes = new Map<string, { content: unknown; sender: string } | undefined>()
     const quoteRange = messageDates(options.quoteBounds ?? {})
     const whereQuote = ['m.server_id=?', ...quoteRange.conditions].join(' AND ')
@@ -761,30 +1053,52 @@ export class SqlcipherReader {
       quotes.set(serverId, undefined)
       return undefined
     }
-    const items = page.map(({ row, position }) => {
-      const username = stringField(row.user_name) || null
-      const profile = username && profiles.get(username)
-      const messageId = `${position[2]}:${position[1]}`
+    const decoded = page.map(({ row, position }) => {
       const type = Number(BigInt.asUintN(32, intField(row.local_type)))
       if (options.mediaRows && [3, 42, 43, 47, 48, 49, 66].includes(type)) {
+        const messageId = `${position[2]}:${position[1]}`
         options.mediaRows.set(messageId, { localId: position[1], type, stamp: intField(row.create_time),
           content: row.message_content, alternate: row.media_alternate, packed: row.media_packed })
       }
+      return probe && !probe.owner ? positionProjection
+        : decodeMessage(row.message_content, row.message_source, intField(row.local_type), stringField(row.user_name) || null,
+          lightweight ? undefined : lookupQuote, position[2].startsWith('biz_'))
+    })
+    const quoteAuthors = !lightweight && options.quoteAuthor
+      ? this.#quoteAuthors(sessionId, table, options.quoteBounds ?? options, quoteShards, decoded) : undefined
+    const profilesStarted = performance.now()
+    const usernames = page.map(item => stringField(item.row.user_name)).filter(Boolean)
+    if (quoteAuthors) for (const username of quoteAuthors.values()) usernames.push(username)
+    let profiles = new Map<string, Contact>()
+    if (!lightweight && usernames.length) {
+      try { profiles = this.contacts(usernames, sessionId.endsWith('@chatroom') ? sessionId : undefined) }
+      catch { /* Message text still works without the contact profile. */ }
+    }
+    options.measure?.('sender_profiles', profilesStarted)
+    const decodeStarted = performance.now()
+    if (quoteAuthors && options.quoteAuthor) for (const [quote, username] of quoteAuthors) {
+      const profile = profiles.get(username)
+      if (profile) quote.sender = options.quoteAuthor(profile) || quote.sender
+    }
+    const items = page.map(({ row, position }, index) => {
+      const username = stringField(row.user_name) || null
+      const profile = username && profiles.get(username)
       return {
-        messageId,
+        messageId: `${position[2]}:${position[1]}`,
         timestampMs: Number(row.create_time) * 1000,
         direction: username !== null && username === this.ownerUsername() ? 'out' : 'in',
         sender: profile
           ? { username, display_name: profile.name, avatar_url: profile.avatar_url, original_name: profile.original_name,
               remark: profile.remark, wechat_id: profile.wechat_id, group_nickname: profile.group_nickname }
           : { username, display_name: username },
-        ...decodeMessage(row.message_content, row.message_source, intField(row.local_type), username, scan ? undefined : lookupQuote, position[2].startsWith('biz_')),
+        ...decoded[index]!,
       }
     })
-    if (!scan) this.#nameForwardedSources(items)
+    if (!lightweight) this.#nameForwardedSources(items)
     options.measure?.('shard_query_decode', queryStarted + decodeStarted - profilesStarted)
     return { items, has_more: gathered.length > pageEnd,
-      last: page.at(-1)?.position, positions: page.map(row => row.position) }
+      last: page.at(-1)?.position, positions: page.map(row => row.position),
+      scanLast: consumed.at(-1)?.position, scanned: consumed.length, scanOffsets }
   }
 
   recent(limit: number) {

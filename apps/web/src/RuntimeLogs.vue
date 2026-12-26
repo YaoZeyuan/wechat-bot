@@ -3,19 +3,25 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from './api'
 import TroubleshootingLink from './TroubleshootingLink.vue'
-import { diagnosticPrompt, eventReferences, type RuntimeLogDetail, type RuntimeLogEvent } from './runtimeDiagnostics'
+import {
+  annualEventTiming, annualQueryDetails, annualReadDetails, diagnosticPrompt, eventCount, eventReferences, formatAnnualDuration,
+  type RuntimeLogDetail, type RuntimeLogEvent,
+} from './runtimeDiagnostics'
 
 const router = useRouter()
 const route = useRoute()
 const param = (name: string) => typeof route.query[name] === 'string' ? route.query[name] as string : ''
 const selectedId = computed(() => param('event_id'))
+const live = computed(() => param('live') === '1' && !!param('reference').trim())
 const detailHeading = ref<HTMLElement>()
 const listHeading = ref<HTMLElement>()
 const listQuery = computed(() => {
   const { event_id, ...filters } = route.query
   return filters
 })
-const filterKeys = ['source', 'level', 'module', 'event', 'reference', 'trace_id', 'start', 'end', 'failed_only'] as const
+const textFilters = ['source', 'level', 'module', 'event', 'reference', 'trace_id', 'operation_id'] as const
+const filterKeys = [...textFilters, 'start', 'end', 'failed_only'] as const
+const operationIdPattern = /^[a-f0-9]{32}$/
 const applied = computed(() => {
   const params = new URLSearchParams()
   for (const key of filterKeys) if (param(key)) params.set(key, param(key))
@@ -29,11 +35,14 @@ function localInput(iso: string) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 19)
 }
 function fromUrl() {
-  return { source: param('source'), level: param('level'), module: param('module'), event: param('event'), reference: param('reference'), trace_id: param('trace_id'),
+  return { source: param('source'), level: param('level'), module: param('module'), event: param('event'), reference: param('reference'),
+    trace_id: param('trace_id'), operation_id: param('operation_id'),
     start: localInput(param('start')), end: localInput(param('end')), failures: param('failed_only') === 'true' }
 }
 const form = ref(fromUrl())
 const events = ref<RuntimeLogEvent[]>([])
+const liveRefreshing = computed(() => live.value && !events.value.some(event =>
+  event.event === 'export_job' && ['completed', 'cancelled', 'failed'].includes(event.business_status ?? '')))
 const cursor = ref<string | null>(null)
 const listBusy = ref(false)
 const listError = ref('')
@@ -51,26 +60,61 @@ const payloadTrail = ref<number[]>([])
 let listRequest: AbortController | undefined
 let detailRequest: AbortController | undefined
 let payloadRequest: AbortController | undefined
+let liveTimer: ReturnType<typeof setTimeout> | undefined
+let loadedOlder = false
 
-async function loadList(append = false) {
-  if (append && (listBusy.value || !cursor.value)) return
+function scheduleRefresh() {
+  clearTimeout(liveTimer)
+  if (liveRefreshing.value && !listBusy.value) liveTimer = setTimeout(() => void loadList('latest'), 3000)
+}
+
+async function loadList(mode: 'replace' | 'older' | 'latest' = 'replace') {
+  if (mode !== 'replace' && listBusy.value) return
+  if (mode === 'older' && !cursor.value) return
+  clearTimeout(liveTimer)
   listRequest?.abort()
   const request = listRequest = new AbortController()
   const params = new URLSearchParams(applied.value)
-  if (append && cursor.value) params.set('cursor', cursor.value)
-  else { cursor.value = null; events.value = [] }
+  if (mode === 'older') params.set('cursor', cursor.value!)
+  if (mode === 'replace') {
+    loadedOlder = false
+    cursor.value = null
+    events.value = []
+  }
   listBusy.value = true
-  listError.value = ''
-  recordingError.value = ''
+  if (mode !== 'latest') {
+    listError.value = ''
+    recordingError.value = ''
+  }
   try {
     const page = await api.runtimeLogs(params, request.signal)
     if (request.signal.aborted) return
-    events.value = append ? [...events.value, ...page.items] : page.items
-    cursor.value = page.next_cursor
+    if (mode === 'older') {
+      const seen = new Set(events.value.map(event => event.id))
+      events.value = [...events.value, ...page.items.filter(event => !seen.has(event.id))]
+      loadedOlder = true
+    } else if (mode === 'latest' && loadedOlder) {
+      const seen = new Set(page.items.map(event => event.id))
+      events.value = [...page.items, ...events.value.filter(event => !seen.has(event.id))]
+    } else events.value = page.items
+    if (mode !== 'latest' || !loadedOlder) cursor.value = page.next_cursor
+    listError.value = ''
     recordingError.value = page.recording_error || ''
   } catch (error) {
     if (!request.signal.aborted) listError.value = error instanceof Error ? error.message : '日志读取失败'
-  } finally { if (!request.signal.aborted) listBusy.value = false }
+  } finally {
+    if (!request.signal.aborted) {
+      listBusy.value = false
+      scheduleRefresh()
+    }
+  }
+}
+function refreshLogs() {
+  if (live.value) void loadList('latest')
+  else {
+    void loadList()
+    void loadDetail()
+  }
 }
 async function loadDetail() {
   detailRequest?.abort()
@@ -98,8 +142,12 @@ function applyFilters(reset = false) {
   formError.value = ''
   const query: Record<string, string> = {}
   if (!reset) {
-    const values = form.value
-    for (const key of ['source', 'level', 'module', 'event', 'reference', 'trace_id'] as const) {
+    const values = { ...form.value, operation_id: form.value.operation_id.trim().toLowerCase() }
+    if (values.operation_id) {
+      if (!operationIdPattern.test(values.operation_id)) { formError.value = '请输入完整的 32 位业务操作编号。'; return }
+      values.source = 'business'
+    }
+    for (const key of textFilters) {
       if (values[key].trim()) query[key] = values[key].trim()
     }
     for (const key of ['start', 'end'] as const) {
@@ -108,11 +156,13 @@ function applyFilters(reset = false) {
     if (query.start && query.end && query.start > query.end) { formError.value = '结束时间需晚于或等于开始时间。'; return }
     if (values.failures) query.failed_only = 'true'
   }
-  if (reset) form.value = { source: '', level: '', module: '', event: '', reference: '', trace_id: '', start: '', end: '', failures: false }
-  if (new URLSearchParams(query).toString() === applied.value) void loadList()
+  if (reset) form.value = { source: '', level: '', module: '', event: '', reference: '', trace_id: '', operation_id: '', start: '', end: '', failures: false }
+  if (new URLSearchParams(query).toString() === applied.value) void loadList(live.value ? 'latest' : 'replace')
+  if (live.value && query.reference) query.live = '1'
   void router.push({ path: '/runtime-logs', query })
 }
 watch(applied, () => { form.value = fromUrl(); formError.value = ''; void loadList() }, { immediate: true })
+watch(live, scheduleRefresh)
 watch(selectedId, () => { void loadDetail() }, { immediate: true })
 watch(selectedId, async id => {
   await nextTick()
@@ -120,9 +170,23 @@ watch(selectedId, async id => {
     (id ? detailHeading : listHeading).value?.focus()
   }
 })
-onUnmounted(() => { listRequest?.abort(); detailRequest?.abort(); payloadRequest?.abort() })
+onUnmounted(() => { clearTimeout(liveTimer); listRequest?.abort(); detailRequest?.abort(); payloadRequest?.abort() })
 
 const visibleDetail = computed(() => detail.value?.event.id === selectedId.value ? detail.value : undefined)
+const eventList = computed(() => events.value.map(item => ({ item, timing: annualEventTiming(item) })))
+const detailTiming = computed(() => visibleDetail.value && annualEventTiming(visibleDetail.value.event))
+const selectedSql = computed(() => visibleDetail.value?.event.event.startsWith('sql.query.') ?? false)
+const sqlPair = computed(() => {
+  const event = visibleDetail.value?.event
+  if (!selectedSql.value || !event?.operation_id || !operationIdPattern.test(event.operation_id)) return
+  const query: Record<string, string> = { source: 'business', event: 'sql.query', operation_id: event.operation_id }
+  const reference = event.job_id || param('reference')
+  if (reference) {
+    query.reference = reference
+    if (live.value) query.live = '1'
+  }
+  return { path: '/runtime-logs', query }
+})
 const jsonUrl = computed(() => new URL(api.runtimeLogUrl(selectedId.value), window.location.href).href)
 const payloadUrl = computed(() => jsonUrl.value + '/payload')
 const prompt = computed(() => {
@@ -171,8 +235,8 @@ function formatTime(iso: string | null) {
 <template>
   <main class="console-page runtime-page">
     <header class="console-page-heading">
-      <div><h1>运行日志</h1><p>按事件查看本机服务的运行情况，定位故障发生的步骤。</p></div>
-      <button class="ghost" type="button" :disabled="listBusy" @click="loadList(); loadDetail()">刷新日志</button>
+      <div><h1>运行日志</h1><p>{{ liveRefreshing ? '正在自动更新此任务的日志。' : '按事件查看本机服务的运行情况，定位故障发生的步骤。' }}</p></div>
+      <button class="ghost" type="button" :disabled="listBusy" @click="refreshLogs">刷新日志</button>
     </header>
     <form class="console-panel filters" aria-label="日志筛选" @submit.prevent="applyFilters()">
       <label>来源<select v-model="form.source"><option value="">运行摘要</option><option value="business">业务记录</option></select></label>
@@ -180,10 +244,11 @@ function formatTime(iso: string | null) {
         <option v-for="level in ['debug','info','warning','error','critical']" :key="level" :value="level">{{ level.toUpperCase() }}</option></select></label>
       <div class="filter-actions"><label class="check"><input v-model="form.failures" type="checkbox" />仅看异常</label>
         <button class="primary" type="submit">筛选</button><button type="button" class="ghost" @click="applyFilters(true)">重置</button></div>
-      <details class="advanced" :open="!!(param('module') || param('event') || param('reference') || param('trace_id') || param('start') || param('end'))">
+      <details class="advanced" :open="!!(param('module') || param('event') || param('reference') || param('trace_id') || param('operation_id') || param('start') || param('end'))">
         <summary>更多条件<span>请求链路、模块、事件与时间</span></summary>
         <div class="advanced-fields">
       <label>请求链路 trace_id<input v-model="form.trace_id" placeholder="输入完整 32 位链路编号" maxlength="32" /></label>
+      <label>业务操作 operation_id<input v-model="form.operation_id" placeholder="输入完整 32 位操作编号" maxlength="32" /></label>
       <label>模块<input v-model="form.module" placeholder="例如 ai_chat" maxlength="100" /></label>
       <label>事件名<input v-model="form.event" placeholder="例如 ai_chat_request" maxlength="100" /></label>
       <label>任务 job_id<input v-model="form.reference" placeholder="可选，输入完整任务编号" maxlength="100" /></label>
@@ -196,21 +261,28 @@ function formatTime(iso: string | null) {
     <div class="log-columns" :class="{ 'event-open': selectedId }">
       <section class="console-panel list-panel" aria-labelledby="event-list">
         <div class="section-title"><h2 id="event-list" ref="listHeading" tabindex="-1">事件列表</h2><span v-if="events.length">已载入 {{ events.length }} 条</span></div>
-        <p v-if="listError" class="error" role="alert">{{ listError }} <button type="button" class="ghost" @click="loadList()">重新读取</button>
+        <p v-if="listError" class="error" role="alert">{{ listError }} <button type="button" class="ghost" @click="loadList(live ? 'latest' : 'replace')">重新读取</button>
           <TroubleshootingLink area="runtime-logs" :detail="listError" /></p>
         <p v-if="recordingError" class="error" role="status">近期有业务原文未写入。{{ recordingError }}</p>
         <p v-if="listBusy && !events.length" role="status">正在读取事件…</p>
         <p v-if="!listBusy && !events.length && !listError" class="empty">{{ applied ? '没有符合筛选条件的事件。' : '尚无运行日志。服务记录的事件会出现在这里。' }}</p>
         <ul v-if="events.length" class="event-list">
-          <li v-for="item in events" :key="item.id"><RouterLink :to="eventLink(item.id)" :class="{ selected: selectedId === item.id }" :aria-current="selectedId === item.id ? 'true' : undefined">
+          <li v-for="{ item, timing } in eventList" :key="item.id"><RouterLink :to="eventLink(item.id)" :class="{ selected: selectedId === item.id }" :aria-current="selectedId === item.id ? 'true' : undefined">
             <div class="event-meta"><time :datetime="item.timestamp || undefined">{{ formatTime(item.timestamp) }}</time><span class="severity" :class="{ failed: item.failed }">{{ item.failed ? '异常 · ' : '' }}{{ item.level.toUpperCase() }}</span></div>
             <strong>{{ item.summary }}</strong><small>{{ item.module }} · {{ item.event }}</small>
-            <small v-if="item.step_during_ms != null">单步 {{ item.step_during_ms }} ms<span v-if="item.total_during_ms != null"> · 累计 {{ item.total_during_ms }} ms</span></small>
+            <small v-if="item.event === 'annual_export_query' && item.annual_query">
+              会话 {{ item.annual_query.session_index }} / {{ item.annual_query.session_total }} · 第 {{ item.annual_query.query_index }} 次查询
+            </small>
+            <small v-if="(item.event === 'annual_export_progress' || item.event === 'annual_export_query') && item.count != null">处理数量 {{ eventCount(item) }}</small>
+            <small v-if="timing" :title="timing.ms + ' ms'">
+              {{ timing.label }} {{ timing.value }}<span v-if="item.total_during_ms != null"> · 累计 {{ formatAnnualDuration(item.total_during_ms) }}</span>
+            </small>
+            <small v-else-if="item.step_during_ms != null">单步 {{ item.step_during_ms }} ms<span v-if="item.total_during_ms != null"> · 累计 {{ item.total_during_ms }} ms</span></small>
             <small v-else-if="item.duration_ms != null">{{ item.event === 'http_request' ? 'HTTP 总耗时' : '耗时' }} {{ item.duration_ms }} ms</small>
             <small v-if="item.trace_id">trace_id {{ item.trace_id }}</small>
           </RouterLink></li>
         </ul>
-        <button v-if="cursor && !listError" class="ghost load-more" :disabled="listBusy" @click="loadList(true)">{{ listBusy ? '读取中…' : '加载更早事件' }}</button>
+        <button v-if="cursor && !listError" class="ghost load-more" :disabled="listBusy" @click="loadList('older')">{{ listBusy ? '读取中…' : '加载更早事件' }}</button>
       </section>
       <article class="console-panel detail-panel" aria-labelledby="event-detail">
         <RouterLink v-if="selectedId" class="return-events" :to="{ path: '/runtime-logs', query: listQuery }">‹ 返回事件列表</RouterLink>
@@ -227,6 +299,10 @@ function formatTime(iso: string | null) {
             <textarea aria-label="排障提示词" readonly :value="prompt" rows="6" @focus="($event.target as HTMLTextAreaElement).select()" />
           </details>
           <h3>{{ visibleDetail.event.summary }}</h3>
+          <div v-if="visibleDetail.event.event === 'annual_export_query' && visibleDetail.event.business_status === 'running'" class="query-wait">
+            <p>记录时读取尚未返回，可以查看后续日志，或回到岁末来信取消仍在运行的导出。</p>
+            <RouterLink to="/year-end-letter">返回岁末来信 →</RouterLink>
+          </div>
           <dl class="facts">
             <dt>发生时间</dt><dd>{{ visibleDetail.event.timestamp || '时间未知' }}</dd>
             <dt>阶段</dt><dd>{{ visibleDetail.event.stage }}</dd>
@@ -238,21 +314,30 @@ function formatTime(iso: string | null) {
             <template v-if="visibleDetail.event.error_code"><dt>错误码</dt><dd><code>{{ visibleDetail.event.error_code }}</code></dd></template>
             <template v-if="visibleDetail.event.http_status != null"><dt>HTTP 状态</dt><dd>{{ visibleDetail.event.http_status }}</dd></template>
             <template v-if="visibleDetail.event.business_status"><dt>业务状态</dt><dd>{{ visibleDetail.event.business_status }}</dd></template>
-            <template v-if="visibleDetail.event.count != null"><dt>处理数量</dt><dd>{{ visibleDetail.event.count }}</dd></template>
+            <template v-if="visibleDetail.event.count != null"><dt>处理数量</dt><dd>{{ eventCount(visibleDetail.event) }}</dd></template>
+            <template v-for="metric in annualQueryDetails(visibleDetail.event)" :key="metric.label">
+              <dt>{{ metric.label }}</dt><dd>{{ metric.value }}</dd>
+            </template>
+            <template v-for="metric in annualReadDetails(visibleDetail.event)" :key="metric.label">
+              <dt>{{ metric.label }}</dt><dd>{{ metric.value }}</dd>
+            </template>
             <template v-if="visibleDetail.event.request_bytes != null"><dt>请求正文长度</dt><dd>{{ visibleDetail.event.request_bytes }} 字节</dd></template>
             <template v-if="visibleDetail.event.response_bytes != null"><dt>响应正文长度</dt><dd>{{ visibleDetail.event.response_bytes }} 字节</dd></template>
             <template v-if="visibleDetail.event.duration_ms != null && visibleDetail.event.step_during_ms == null && visibleDetail.event.total_during_ms == null"><dt>耗时</dt><dd>{{ visibleDetail.event.duration_ms }} ms</dd></template>
             <template v-if="visibleDetail.event.step"><dt>读取步骤</dt><dd><code>{{ visibleDetail.event.step }}</code></dd></template>
-            <template v-if="visibleDetail.event.step_during_ms != null"><dt>单步耗时</dt><dd>{{ visibleDetail.event.step_during_ms }} ms</dd></template>
-            <template v-if="visibleDetail.event.total_during_ms != null"><dt>链路累计耗时</dt><dd>{{ visibleDetail.event.total_during_ms }} ms</dd></template>
+            <template v-if="detailTiming"><dt>{{ detailTiming.label }}</dt><dd :title="detailTiming.ms + ' ms'">{{ detailTiming.value }}</dd></template>
+            <template v-else-if="visibleDetail.event.step_during_ms != null"><dt>单步耗时</dt><dd>{{ visibleDetail.event.step_during_ms }} ms</dd></template>
+            <template v-if="visibleDetail.event.total_during_ms != null"><dt>链路累计耗时</dt><dd>{{ detailTiming ? formatAnnualDuration(visibleDetail.event.total_during_ms) : visibleDetail.event.total_during_ms + ' ms' }}</dd></template>
             <template v-for="ref in eventReferences(visibleDetail.event)" :key="ref.label"><dt>{{ ref.label }}</dt><dd><code>{{ ref.value }}</code></dd></template>
           </dl>
           <div class="detail-links"><a :href="jsonUrl" target="_blank" rel="noopener noreferrer">打开只读 JSON ↗</a>
+            <RouterLink v-if="sqlPair" :to="sqlPair">查看同一条 SQL 的请求和结果 →</RouterLink>
             <RouterLink v-if="visibleDetail.event.trace_id || visibleDetail.event.http_request_id" :to="{ path: '/runtime-logs', query: { trace_id: visibleDetail.event.trace_id || visibleDetail.event.http_request_id } }">查看完整链路 →</RouterLink>
             <RouterLink v-if="visibleDetail.event.trace_id || visibleDetail.event.http_request_id" :to="{ path: '/runtime-logs', query: { source: 'business', trace_id: visibleDetail.event.trace_id || visibleDetail.event.http_request_id } }">查看链路业务记录 →</RouterLink>
-            <RouterLink v-if="visibleDetail.event.job_id && !visibleDetail.event.event.startsWith('export_')" :to="{ path: '/sender-history', query: { job: visibleDetail.event.job_id } }">查看发送任务 →</RouterLink></div>
+            <RouterLink v-if="visibleDetail.event.job_id && !selectedSql && !visibleDetail.event.event.startsWith('export_') && !visibleDetail.event.event.startsWith('annual_export_')" :to="{ path: '/sender-history', query: { job: visibleDetail.event.job_id } }">查看发送任务 →</RouterLink></div>
           <section v-if="visibleDetail.event.payload_bytes != null || visibleDetail.event.phase" class="related" aria-label="业务详情">
             <h3>业务详情</h3>
+            <p v-if="selectedSql && visibleDetail.event.payload_bytes != null" class="empty">SQL 原文可能包含聊天内容。</p>
             <p v-if="visibleDetail.event.payload_bytes == null" class="empty">这条记录仅保留摘要。</p>
             <button v-else-if="!payload" type="button" class="ghost" :disabled="payloadBusy" @click="loadPayload()">{{ payloadBusy ? '读取中…' : '查看详情' }}</button>
             <p v-if="payloadError" class="error" role="alert">{{ payloadError }}</p>
@@ -297,6 +382,8 @@ function formatTime(iso: string | null) {
 .severity { color:#516173; }.severity.failed,.error { color:#9b3026; }
 .load-more { margin-top:10px; width:100%; }
 .detail-panel h3 { margin-top:18px; font-size:16px; overflow-wrap:anywhere; }
+.query-wait { margin-top:12px; padding:10px 12px; border-radius:8px; background:var(--console-hover); }
+.query-wait p { margin:0 0 4px; }
 .facts { display:grid; grid-template-columns:max-content minmax(0,1fr); gap:7px 16px; margin:14px 0; }
 .facts dt { color:var(--console-muted); }.facts dd { margin:0; overflow-wrap:anywhere; }
 .detail-links,.related { border-top:1px solid var(--console-border); padding-top:12px; margin-top:14px; }

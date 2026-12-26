@@ -123,7 +123,7 @@ export class McpController {
               content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result,
             } })
           } catch (error) {
-            const message = error instanceof ReaderError ? error.status + ' ' + error.message : '当前查询暂不可用，请核对当前登录账号与工作台服务'
+            const message = error instanceof ReaderError ? error.status + ' ' + error.message : '当前查询暂不可用，请核对工作台读取账号与服务状态'
             rpc(response, id, { result: { isError: true, content: [{ type: 'text', text: message }] } })
           }
           return
@@ -136,6 +136,11 @@ export class McpController {
         const controller = new AbortController()
         const abort = () => controller.abort()
         response.once?.('close', abort)
+        // Searches can yield between pages or wait for a free query slot.
+        // Invalidate the request even if the user switches back before it resumes.
+        const unsubscribe = this.state.onSelectionChanged?.(() => {
+          controller.abort(new ReaderError(409, '当前读取账号已切换，请重新获取账号引用'))
+        })
         try {
           const run = async () => {
             if (!this.queries) return this.history(tool, params.arguments, controller.signal)
@@ -158,18 +163,22 @@ export class McpController {
               { label: '还有下一页', text: result.has_more ? '是' : '否' },
             ],
           }, run) : await run()
-          if (controller.signal.aborted) return
+          controller.signal.throwIfAborted()
           rpc(response, id, {
             result: { content: [{ type: 'text', text: JSON.stringify(page) }], structuredContent: page },
           })
         } catch (error) {
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted) {
+            if (response.destroyed || !(controller.signal.reason instanceof ReaderError)) return
+            error = controller.signal.reason
+          }
           if (!(error instanceof ReaderError)) {
             rpcError(response, id, -32603, '历史查询失败')
             return
           }
           rpc(response, id, { result: { isError: true, content: [{ type: 'text', text: `${error.status} ${error.message}` }] } })
         } finally {
+          unsubscribe?.()
           response.off?.('close', abort)
         }
         return
@@ -189,16 +198,15 @@ export class McpController {
     if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
       throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
     }
-    this.state.currentUser(reference)
-    if (tool.name === 'find_group_members') return findGroupMembers(this.state.selected(reference), group, args)
-    if (tool.name === 'search_group_messages') return searchGroupMessages(this.state.selected(reference), group, args, signal)
-    if (tool.name === 'summarize_group_messages') return summarizeGroupMessages(this.state.selected(reference), group, args, signal)
+    const reader = this.state.selected(reference)
+    if (tool.name === 'find_group_members') return findGroupMembers(reader, group, args)
+    if (tool.name === 'search_group_messages') return searchGroupMessages(reader, group, args, signal)
+    if (tool.name === 'summarize_group_messages') return summarizeGroupMessages(reader, group, args, signal)
     if (tool.name === 'query_group_message' || tool.name === 'query_group_context') {
       const match = typeof args.message_id === 'string' && messageIdPattern.exec(args.message_id)
       if (!match) throw new ReaderError(422, 'message_id 格式无效，请使用列表返回的 messageId')
       const localId = BigInt(match[2]!)
       if (BigInt.asIntN(64, localId) !== localId) throw new ReaderError(422, 'message_id 超出有效范围')
-      const reader = this.state.selected(reference)
       const endSeconds = tool.name === 'query_group_context'
         ? Math.ceil(boundedInt(args.end_ms, '结束时间', 0, MAX_TIMESTAMP) / 1000) : undefined
       const { items: [item], last } = reader.history(group, {
@@ -216,7 +224,7 @@ export class McpController {
       return { ...result, before: adjacent(before, 'before').reverse(), after: adjacent(after, 'after') }
     }
     const length = previewLength(args)
-    const page = queryHistory(this.state.selected(reference), {
+    const page = queryHistory(reader, {
       sessionId: group,
       memberId: tool.name === 'query_group_member_history' ? boundedText(args.member_id, '成员 ID', 256) : undefined,
       start: args.start_ms == null ? undefined : boundedInt(args.start_ms, '开始时间', 0, MAX_TIMESTAMP),

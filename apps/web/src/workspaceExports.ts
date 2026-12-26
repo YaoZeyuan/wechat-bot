@@ -2,6 +2,7 @@ import { readerImageUrl } from './api'
 
 export type ExportRange = 'day' | 'week' | 'month' | 'quarter' | 'halfyear' | 'year' | 'all' | 'custom'
 export type ExportFormat = 'txt' | 'html' | 'markdown'
+export type AnnualPlanningStage = 'starting' | 'anchors' | 'positions' | 'windows' | 'references' | 'counting'
 
 type MomentsImageProgress = {
   phase: 'scanning'
@@ -38,6 +39,10 @@ export interface ChatExport {
   processed_sessions?: number
   total_sessions?: number
   current_session?: string
+  annual_progress?:
+    | { phase: 'planning'; planned_sessions: number; planned_count: number; current_own: number; active_sessions?: number
+        current_stage?: AnnualPlanningStage; current_checked?: number; current_total?: number; current_workers?: number }
+    | { phase: 'writing'; session_count: number; session_total: number; active_sessions?: number }
   missing_media: number
   missing_media_unit?: 'image'
   image_progress?: MomentsImageProgress

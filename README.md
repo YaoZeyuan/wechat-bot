@@ -15,7 +15,7 @@
 - **[我的朋友圈](docs/pages/guide/moments.md)**　按日期浏览自己发布的动态，导出 Markdown 或带图片的离线网页。
 - **[岁末来信](docs/pages/guide/year-end-letter.md)**　在 DSH 中选年份、排除会话。工作台分批阅读本人的发言，按需补查回应和反例，保存笔记与草稿，写成一封私人来信。
 - **[群机器人](docs/pages/guide/group-bot.md)**　核对读取账号、机器人身份和手机微信，按群启用插件并启动监听。接入[手机发送](docs/pages/guide/sender.md)后先做演练。
-- **MCP**　默认地址为 `http://127.0.0.1:8000/mcp`，实际以服务控制页为准。按群或成员查历史默认每条预览 100 字，传 `full_text: true` 可读整页全文，也可用 `query_group_message` 展开单条。[MCP 工具参考与 Apifox 示例](https://wechat-bot.yaozeyuan.online/tech/mcp-tools)
+- **MCP**　默认地址为 `http://127.0.0.1:8000/mcp`，实际以服务控制页为准。调用 `currentUser({})` 获取工作台当前选中的读取账号，只能查询该账号的本机记录，电脑微信退出后也可查阅。按群或成员查历史默认每条预览 100 字，传 `full_text: true` 可读整页全文，也可用 `query_group_message` 展开单条。[MCP 工具参考与 Apifox 示例](https://wechat-bot.yaozeyuan.online/tech/mcp-tools)
 
 只处理有权访问的数据。工作台的数据目录默认为 `%LOCALAPPDATA%\wechat-bot\dsh-workbench`。请保护本机配置、日志和导出文件，仅允许受信任的本机工具查询，勿将端口开放到公网。
 

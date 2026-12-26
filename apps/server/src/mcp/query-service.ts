@@ -120,16 +120,8 @@ export class QueryService implements OnModuleDestroy {
   }
 
   async call(name: string, input: Record<string, unknown>) {
-    if (name === 'currentUser') {
-      try { return this.readers.currentUser() }
-      catch (error) { this.clear(); throw error }
-    }
+    if (name === 'currentUser') return this.readers.currentUser()
     const account = boundedText(input.account_ref, '读取账号', 24)
-    try { this.readers.currentUser(account) }
-    catch (error) {
-      if ([...this.batches.values()].some(b => b.request.account === account)) this.clear()
-      throw error
-    }
     const reader = this.readers.selected(account)
     if (name === 'list_my_conversations') {
       const cursor = boundedInt(input.cursor ?? 0, '会话位置', 0, Number.MAX_SAFE_INTEGER)
@@ -213,15 +205,9 @@ export class QueryService implements OnModuleDestroy {
     this.reserve(overhead)
     const abort = new AbortController()
     const pool = attached ? undefined : new LetterScanPool(this.readers, { workers: 2 })
-    let checked = performance.now()
     const check = () => {
       abort.signal.throwIfAborted()
       this.readers.selected(spec.account)
-      if (performance.now() - checked >= 5000) {
-        try { this.readers.currentUser(spec.account) }
-        catch (error) { abort.abort(error); throw error }
-        checked = performance.now()
-      }
     }
     const lastMatches = new Map<string, string>()
     const steps = tasks.map(({ spec: q, state, items }) => async (signal: AbortSignal) => {

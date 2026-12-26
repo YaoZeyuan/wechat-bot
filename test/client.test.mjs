@@ -13,10 +13,19 @@ function text(node) {
 
 function button(tree, label) {
   for (const node of tree?.children ?? []) {
-    if (node?.type === 'button' && text(node) === label) return node
+    if (node?.type === 'button' && (text(node) === label || node.props['aria-label'] === label)) return node
     const found = button(node, label)
     if (found) return found
   }
+}
+
+function startService(tree) {
+  const power = button(tree, '启动服务')
+  assert.equal(power.props.type, 'submit')
+  assert.equal(power.props.disabled, false)
+  let prevented = false
+  find(tree, node => node?.type === 'form').props.onSubmit({ preventDefault() { prevented = true } })
+  assert.equal(prevented, true)
 }
 
 function find(tree, match) {
@@ -214,11 +223,16 @@ test('the same tab opens the workbench on startup and restores its settings on s
   assert.equal(button(renderer.view(), '启动服务').props.disabled, true)
   await turn()
   const initial = renderer.view()
-  assert.match(text(initial), /聊天记录.*我的朋友圈.*设置.*服务控制/)
-  assert.equal(find(initial, node => node?.type === 'span' && text(node) === '聊天记录').props['aria-disabled'], true)
-  assert.doesNotMatch(text(initial), /验证点|文件列表|打开内嵌工作台/)
+  assert.equal(find(initial, node => node?.type === 'nav'), undefined)
+  assert.equal(find(initial, node => node?.type === 'iframe'), undefined)
+  assert.match(find(initial, node => node?.type === 'img').props.src, /^data:image\/svg\+xml;base64,/)
+  assert.equal(text(find(initial, node => node?.type === 'form')), '微信工作台监听端口')
+  const power = button(initial, '启动服务')
+  assert.equal(power.props.title, '启动服务')
+  assert.ok(find(power, node => node?.type === 'svg'))
   assert.equal(requests.length, 1)
-  button(initial, '启动服务').props.onClick()
+  startService(initial)
+  assert.equal(button(renderer.view(), '启动服务').props.disabled, true)
   await turn()
   assert.equal(requests[1].path, '/wechat-workbench/start')
   assert.equal(requests[1].options.method, 'POST')
@@ -311,7 +325,29 @@ test('Agent bridge accepts only the workbench frame, binds the tab session and c
   assert.deepEqual(responses.at(-1)[0].result, { runId, status: 'saved' })
 })
 
-test('the stopped and failed panels can open and refresh logs without launching a second service', async t => {
+test('the launch form validates the port and submits a custom port once', async t => {
+  const ports = []
+  const renderer = session(async (path, options) => {
+    if (path.endsWith('/start')) ports.push(JSON.parse(options.body).port)
+    return Response.json(stopped)
+  })
+  t.after(renderer.dispose)
+  renderer.view()
+  await turn()
+  const port = find(renderer.view(), node => node?.type === 'input')
+  port.props.onChange({ currentTarget: { value: '65536' } })
+  startService(renderer.view())
+  assert.match(text(renderer.view()), /0–65535/)
+  assert.deepEqual(ports, [])
+  port.props.onChange({ currentTarget: { value: '0' } })
+  const form = renderer.view()
+  startService(form)
+  startService(form)
+  await turn()
+  assert.deepEqual(ports, [0])
+})
+
+test('a failed launch offers diagnostics and can return to the power button', async t => {
   const requests = []
   const failed = { ...stopped, status: 'failed', error: '端口 8000 已被占用' }
   let snapshot = stopped
@@ -331,17 +367,18 @@ test('the stopped and failed panels can open and refresh logs without launching 
   const initial = renderer.view()
   assert.equal(button(initial, '启动服务').props.disabled, false)
   assert.equal(find(initial, node => node?.type === 'input').props.value, '8000')
-  button(initial, '运行日志').props.onClick()
+  assert.equal(button(initial, '查看运行日志'), undefined)
+  startService(initial)
+  await turn()
+  const failure = renderer.view()
+  assert.match(text(failure), /启动或运行失败/)
+  assert.match(text(failure), /端口 8000 已被占用/)
+  button(failure, '查看运行日志').props.onClick()
   renderer.view()
   await turn()
   assert.match(text(renderer.view()), /暂无运行日志/)
-  button(renderer.view(), '返回服务控制').props.onClick()
-  button(renderer.view(), '启动服务').props.onClick()
-  await turn()
   logs = [{ source: 'plugin', timestamp: '2026-12-20T10:00:00.000Z', level: 'error', message: failed.error }]
-  const failure = renderer.view()
-  assert.match(text(failure), /启动或运行失败/)
-  button(failure, '查看运行日志').props.onClick()
+  button(renderer.view(), '刷新日志').props.onClick()
   renderer.view()
   await turn()
   assert.match(text(renderer.view()), /工作台插件错误端口 8000 已被占用/)
@@ -350,7 +387,7 @@ test('the stopped and failed panels can open and refresh logs without launching 
   renderer.view()
   await turn()
   assert.match(text(renderer.view()), /本机服务错误监听端口失败 · EADDRINUSE/)
-  button(renderer.view(), '服务控制').props.onClick()
+  button(renderer.view(), '返回启动面板').props.onClick()
   assert.equal(button(renderer.view(), '启动服务').props.disabled, false)
   assert.equal(requests.filter(path => path.endsWith('/start')).length, 1)
 })
@@ -366,7 +403,7 @@ test('status and log request failures leave the panel diagnostics and log locati
   const failure = renderer.view()
   assert.match(text(failure), /状态暂不可读/)
   assert.equal(button(failure, '启动服务').props.disabled, true)
-  button(failure, '运行日志').props.onClick()
+  button(failure, '查看运行日志').props.onClick()
   renderer.view()
   await turn()
   const panel = renderer.view()

@@ -93,6 +93,102 @@ test('Pino persists a failed step and an aborted HTTP request on the same trace 
   assert.equal(reopened.find(row => row.event === 'http_request').failed, true)
 })
 
+test('task logs keep debug wait records alongside ordinary progress', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wechat-bot-export-log-'))
+  const logs = new RuntimeLogService(dir)
+  t.after(async () => {
+    await logs.onApplicationShutdown()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const event = { module: '岁末来信导出', event: 'annual_export_progress', status: 'running', jobId: 'fixture-export' }
+  logs.lifecycle({ ...event, stage: '查询本人发言' })
+  logs.lifecycle({ ...event, stage: '仍在等待 · 定位对话窗口', level: 'debug', durationMs: 15_004,
+    count: 24, totalCount: 120 })
+  logs.lifecycle({ ...event, jobId: 'other-export', stage: '查询本人发言' })
+  const buffered = await logs.events({ reference: event.jobId })
+  assert.equal(buffered.length, 2)
+  assert.equal(buffered.find(entry => entry.level === 'debug')?.total_count, 120)
+  await logs.onApplicationShutdown()
+  const task = await logs.events({ reference: event.jobId })
+  assert.equal(task.length, 2)
+  assert.deepEqual(task.map(entry => entry.id), buffered.map(entry => entry.id))
+  assert.equal(task.find(entry => entry.stage === '查询本人发言')?.level, 'info')
+  const wait = task.find(entry => entry.level === 'debug')
+  assert.equal(wait?.step_during_ms, 15_004)
+  assert.equal(wait?.business_status, 'running')
+  assert.equal(wait?.count, 24)
+  assert.equal(wait?.total_count, 120)
+})
+
+test('slow annual reads retain the operation, batch and progress before the log flushes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wechat-bot-annual-query-log-'))
+  const logs = new RuntimeLogService(dir)
+  t.after(async () => {
+    await logs.onApplicationShutdown()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const item = { module: '岁末来信导出', event: 'annual_export_query', stage: '查询群聊前文 · 长时间未返回',
+    jobId: 'fixture-job', level: 'warning', status: 'running', durationMs: 62_000, count: 2, totalCount: 17,
+    annualQuery: { operation: 'window_neighbors', session_index: 1, session_total: 2, query_index: 6, limit: 30,
+      query: 'fixture-private-sql' } }
+  logs.lifecycle(item)
+  const [entry] = await logs.events({ reference: item.jobId })
+  assert.equal(entry.level, 'warning')
+  assert.equal(entry.failed, false)
+  assert.equal(entry.step_during_ms, 62_000)
+  assert.equal(entry.count, 2)
+  assert.equal(entry.total_count, 17)
+  assert.equal(entry.annual_query.operation, 'window_neighbors')
+  assert.equal(entry.annual_query.query_index, 6)
+  assert.equal(entry.annual_query.limit, 30)
+  assert.equal(Object.hasOwn(entry.annual_query, 'query'), false)
+})
+
+test('annual SQL requests and responses share an operation, and their raw fields are bounded', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wechat-bot-annual-sql-log-'))
+  const logs = new RuntimeLogService(dir)
+  t.after(async () => {
+    await logs.onApplicationShutdown()
+    await rm(dir, { recursive: true, force: true })
+  })
+  const trace = 'a'.repeat(32)
+  const task = 'b'.repeat(32)
+  const started = Date.now()
+  logs.annualSql(trace, task, 'session-2.windows-12', started, {
+    phase: 'request', sequence: 1, database: 'message/message_0.db',
+    sql: 'SELECT create_time FROM sample WHERE local_id=?', bindings: '[12]',
+  })
+  const [request] = await logs.events({ reference: task })
+  assert.equal(request.event, 'sql.query.request')
+  assert.match(logs.payload(request, 0, 65536).text, /分库\nmessage\/message_0.db\n\nSQL\nSELECT.*\?\n\n绑定参数\n\[12\]/)
+
+  logs.annualSql(trace, task, 'session-2.windows-12', started, {
+    phase: 'result', sequence: 1, durationMs: 182.2, rows: 3, partial: true,
+    result: '甲'.repeat(1500) + '中'.repeat(30) + '🙂'.repeat(495),
+  })
+  logs.annualSql(trace, task, 'session-2.windows-1', started, {
+    phase: 'error', sequence: 1, durationMs: 2.5, errorCode: 'SQLITE_BUSY',
+  })
+  const rows = await logs.events({ reference: task, operationId: request.operation_id })
+  assert.equal(rows.length, 2)
+  const result = rows.find(row => row.event === 'sql.query.result')
+  assert.equal(result.step_during_ms, 182.2)
+  assert.equal(result.count, 3)
+  assert.equal(result.operation_id, request.operation_id)
+  const payload = logs.payload(result, 0, 65536).text
+  assert.match(payload, /已读取 3 行（调用方提前结束读取）/)
+  assert.equal(payload.split('原始返回\n')[1], '甲'.repeat(1500) + '.....' + '🙂'.repeat(495))
+  await logs.onApplicationShutdown()
+  const reopened = new RuntimeLogService(dir)
+  try {
+    assert.equal((await reopened.events({ reference: task, operationId: request.operation_id })).length, 2)
+    assert.equal(reopened.payload(result, 0, 65536).text, payload)
+  } finally {
+    await reopened.onApplicationShutdown()
+  }
+  assert.deepEqual(await readFile(logs.writer.path).catch(error => error.code), 'ENOENT')
+})
+
 test('business detail is buffered separately from Pino and remains readable after restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'wechat-bot-business-log-'))
   const logs = new RuntimeLogService(dir)
