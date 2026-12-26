@@ -19,7 +19,7 @@ const last = computed(() => events.value.at(-1)?.seq)
 const jsonl = computed(() => lines(events.value))
 const kinds: Record<string, string> = {
   plan: '计划', scene: '场景', theme: '主题', withdrawn: '已撤回', draft: '草稿',
-  revise: '修订', final: '成信', read: '阅读', review: '复查',
+  revise: '修订', final: '成信', read: '精读', merge: '汇总', review: '复查',
 }
 const lifetime = new AbortController()
 let request: AbortController | undefined

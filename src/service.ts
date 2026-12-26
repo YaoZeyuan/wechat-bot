@@ -28,7 +28,8 @@ interface WorkbenchOptions {
   startupMs?: number
   shutdownMs?: number
   agentReply?: (base: string, input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
-  letterReply?: (input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
+  letterReply?: (input: Record<string, unknown>, signal: AbortSignal,
+    onProgress: (event: { type: string; label: string; data: unknown }) => void, base: string) => Promise<string>
 }
 
 interface OwnedChild {
@@ -252,10 +253,10 @@ export class WorkbenchService {
   #launch(entry: string, requestedPort: number, lease: DatabaseSync): OwnedChild {
     const { webDist, dataDir, pluginsDir, execPath } = this.#options
     const nativeSave = new NativeSaveBridge()
-    const agent = new AgentIpcBridge(async (input, signal) => {
+    const agent = new AgentIpcBridge(async (input, signal, onProgress) => {
       const base = this.#snapshot.status === 'running' && this.#child === child ? this.#snapshot.url : undefined
       if (input.kind === 'year-end-letter' && base && this.#options.letterReply) {
-        return this.#options.letterReply(input, signal)
+        return this.#options.letterReply(input, signal, onProgress, base)
       }
       if (!base || !this.#options.agentReply) throw new Error('DSH 工作台 Agent 尚未就绪')
       return this.#options.agentReply(base, input, signal)

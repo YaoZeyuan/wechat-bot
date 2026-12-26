@@ -36,12 +36,22 @@ function brokerError() {
   return new ReaderError(502, '未能从 DSH Agent 获取答复')
 }
 
+type Report = (event: { type: string; label: string; data: unknown }) => void
 export class AgentIpcClient {
+  readonly #progress = new Map<string, Report>()
   readonly #pending = new Map<string, (result: unknown) => void>()
 
   constructor(private readonly transport: Transport) {}
 
   readonly #receive = (value?: unknown) => {
+    if (record(value) && value.type === 'wechat-bot:agent-progress' && typeof value.id === 'string') {
+      const event = value.event
+      if (record(event) && typeof event.type === 'string' && typeof event.label === 'string') {
+        try { this.#progress.get(value.id)?.({ type: event.type, label: event.label, data: event.data }) }
+        catch { /* The regular commit will report a storage error. */ }
+      }
+      return
+    }
     if (record(value) && value.type === 'wechat-bot:agent-result' && typeof value.id === 'string') {
       this.#pending.get(value.id)?.(value.reply)
     }
@@ -51,14 +61,15 @@ export class AgentIpcClient {
     for (const complete of this.#pending.values()) complete(null)
   }
 
-  readonly request = async (input: AgentRequest, cancellation: AbortSignal) => {
+  readonly request = async (input: AgentRequest, cancellation: AbortSignal, progress?: Report) => {
     cancellation.throwIfAborted()
     if (!this.transport.connected || !this.transport.send) throw brokerError()
     const id = randomBytes(16).toString('hex')
-    const signal = AbortSignal.any([cancellation, AbortSignal.timeout(timeoutMs)])
+    const signal = AbortSignal.any([cancellation, AbortSignal.timeout('kind' in input && input.kind === 'year-end-letter' && input.phase !== 'model' ? 610_000 : timeoutMs)])
     return new Promise<string>((resolve, reject) => {
       const cleanup = () => {
         this.#pending.delete(id)
+        this.#progress.delete(id)
         signal.removeEventListener('abort', abort)
         if (!this.#pending.size) {
           this.transport.off('message', this.#receive)
@@ -86,6 +97,7 @@ export class AgentIpcClient {
         else resolve(normalizeSenderText(reply).trim())
       }
       this.#pending.set(id, complete)
+      if (progress) this.#progress.set(id, progress)
       signal.addEventListener('abort', abort, { once: true })
       try {
         this.transport.send!({ type: 'wechat-bot:agent-request', id, input }, error => {
@@ -99,9 +111,9 @@ export class AgentIpcClient {
 }
 
 const client = new AgentIpcClient(process)
-export async function requestLetterStep(input: Record<string, unknown>, signal: AbortSignal) {
+export async function requestLetterStep(input: Record<string, unknown>, signal: AbortSignal, progress?: Report) {
   if (!process.env.WECHAT_BOT_DSH_PARENT_PID) throw brokerError()
-  return client.request({ ...input, kind: 'year-end-letter' }, signal)
+  return client.request({ ...input, kind: 'year-end-letter' }, signal, progress)
 }
 export const requestDesktopAgent: RequestAgent = async (input, signal) => {
   if (!process.env.WECHAT_BOT_DSH_PARENT_PID) throw brokerError()

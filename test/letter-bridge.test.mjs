@@ -115,7 +115,9 @@ test('the public MCP route rejects letter actions and private cross-session tool
   }
   const { result } = await call('tools/list')
   assert.ok(result.tools.length)
-  assert.ok(result.tools.every(t => t.name.includes('group')))
+  assert.deepEqual(result.tools.filter(t => !t.name.includes('group')).map(t => t.name), [
+    'currentUser', 'list_my_conversations', 'submit_queries', 'get_query_progress', 'get_query_result',
+  ])
   for (const name of ['letter', 'start_letter', 'year_end_letter', 'read_my_message_batch', 'read_notes', 'save_note']) {
     assert.equal((await call('tools/call', { name, arguments: input })).error.code, -32602)
   }

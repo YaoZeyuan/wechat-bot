@@ -1,4 +1,5 @@
-type GenerateReply = (input: Record<string, unknown>, signal: AbortSignal) => Promise<string>
+type GenerateReply = (input: Record<string, unknown>, signal: AbortSignal,
+  report: (event: { type: string; label: string; data: unknown }) => void) => Promise<string>
 
 // The host only accepts these messages from its own forked workbench process.
 export class AgentIpcBridge {
@@ -25,7 +26,11 @@ export class AgentIpcBridge {
                          send: (message: object) => void) {
     const type = 'wechat-bot:agent-result'
     try {
-      const reply = await this.generate(input, controller.signal)
+      const reply = await this.generate(input, controller.signal, event => {
+        if (input.kind === 'year-end-letter' && !controller.signal.aborted) {
+          send({ type: 'wechat-bot:agent-progress', id, event })
+        }
+      })
       if (!controller.signal.aborted) send({ type, id, reply })
     } catch (error) {
       if (!controller.signal.aborted) send({ type, id,

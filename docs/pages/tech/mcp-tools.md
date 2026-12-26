@@ -1,11 +1,16 @@
 ---
-description: 在 Apifox 里试调微信工作台的只读 MCP 工具。查找成员、筛选和统计群消息、展开单条全文，附请求、响应、参数与排错示例。
+description: 在 Apifox 里试调微信工作台的十二项 MCP 工具。核对登录账号、跨单聊和群聊查本人发言、查进度与原话，按群找成员、消息和上下文。
 ---
 
 # MCP 工具参考
 
 | 想解决的问题 | 选择工具 | 返回内容 |
 | --- | --- | --- |
+| 电脑微信当前登录的是工作台选择的账号吗？ | [核对账号](#currentUser) | 当前账号引用和昵称 |
+| 要查的单聊和群聊分别叫什么？ | [列出我的会话](#list_my_conversations) | 可查询会话的 ID、名称和类型 |
+| 我在哪些会话谈过改期？ | [提交一批查询](#submit_queries) | 批次编号、查询进度 |
+| 这一批还要等多久？ | [查看进度](#get_query_progress) | 本批完成数、执行数、排队数和本机服务的查询负载 |
+| 每月提过几次？我当时的原话是什么？ | [取汇总或明细](#get_query_result) | 每项统计和样例，或一个子查询的分页明细 |
 | 聚餐时间是大家怎么商量出来的？ | [查群消息](#query_group_history) | 群内各人的发言，保留对话顺序 |
 | 一位群友昨天提过哪些具体安排？ | [查成员发言](#query_group_member_history) | 这个人在本群的发言 |
 | 预览末尾还有什么要求？ | [读单条全文](#query_group_message) | 一条消息的正文、发言人、时间和类型 |
@@ -50,7 +55,222 @@ description: 在 Apifox 里试调微信工作台的只读 MCP 工具。查找成
 ```
 :::
 
-每项工具都要传当前读取账号的 `account_ref` 和一个群的 `group_id`。时间使用 Unix 毫秒，包含起点、排除终点。各节的参数表与可展开的输入、返回结构来自服务端的工具定义。若用 Agent 日志对照，请先区分[公开参数与模型内部编号](./mcp#scope)。
+在电脑微信登录工作台正在读取的账号。所有工具都会核对当前登录状态。先调用 `currentUser`，把返回的 `account_ref` 传给其他工具。下方各时间范围均使用 Unix 毫秒，包含起点、排除终点。示例 ID 为虚构值。实际调用时从上一步的 `result.structuredContent` 取值替换。
+
+## 核对登录账号 {#currentUser}
+
+**`currentUser`** 使用空参数对象，每次开始查询、切换账号或登录失效后先调一次。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "me",
+  "method": "tools/call",
+  "params": { "name": "currentUser", "arguments": {} }
+}
+```
+
+示例结果中的 `nickname` 便于核对。后续调用用 24 位小写十六进制的 `account_ref`。
+
+```json
+{ "account_ref": "0123456789abcdef01234567", "nickname": "小夏" }
+```
+
+本机程序无需额外令牌。电脑微信退出登录、切换了账号，或工作台无法确认当前登录时，检查响应中的 `result.isError` 和 `result.content[0].text`，再到「账号与读取」核对。[本机连接与账号范围](./mcp#scope)也适用于原来的七项群聊工具。
+
+## 列出我的会话 {#list_my_conversations}
+
+**`list_my_conversations`** 要求 `account_ref`。可选的整数 `cursor` 从 0 起，每页最多 500 个本机会话。下一页把 `next_cursor` 原样传给 `cursor`，返回中省略该字段时结束。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "rooms",
+  "method": "tools/call",
+  "params": {
+    "name": "list_my_conversations",
+    "arguments": { "account_ref": "0123456789abcdef01234567", "cursor": 0 }
+  }
+}
+```
+
+单聊的 `kind` 是 `private`，群聊是 `group`。把选定的 `items[].id` 原样用作下一个工具的 `session_id`。会话目录按本机记录生成，具体时段里有没有本人发言要看查询结果。
+
+```json
+{
+  "account_ref": "0123456789abcdef01234567",
+  "items": [
+    { "id": "fixture-friend", "name": "小林", "kind": "private" },
+    { "id": "test-room@chatroom", "name": "测试群", "kind": "group" }
+  ]
+}
+```
+
+## 批量查询本人发言 {#submit_queries}
+
+**`submit_queries`** 接收多项条件，每项查询一个会话。以下请求查询本人在北京时间 2024 年 3 月提到「改期」或「延期」的发言。开始和结束时间为 `[start_ms, end_ms)`，范围可按项单独填写。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "submit",
+  "method": "tools/call",
+  "params": {
+    "name": "submit_queries",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "request_id": "fixture.march.01",
+      "queries": [
+        {
+          "id": "q0", "session_id": "fixture-friend",
+          "start_ms": 1709222400000, "end_ms": 1711900800000,
+          "terms": ["改期", "延期"]
+        },
+        {
+          "id": "q1", "session_id": "test-room@chatroom",
+          "start_ms": 1709222400000, "end_ms": 1711900800000,
+          "terms": ["改期", "延期"]
+        }
+      ]
+    }
+  }
+}
+```
+
+| 字段 | 必填性 | 用法 |
+| --- | --- | --- |
+| `account_ref` | 必填 | 沿用本轮 `currentUser` 的值 |
+| `request_id` | 必填 | 调用方指定。批次仍可读取时，同一账号用相同编号和查询内容重发会得到同一个批次。若同一编号对应的内容不同，返回 `409` |
+| `queries` | 必填 | 每批 1 至 5,000 项。`/mcp` 整个 HTTP 请求体最多 **2 MiB**，过大时拆分请求，各用新的编号 |
+| `queries[].id` | 必填 | 批内唯一。它和 `request_id` 均为 1 至 96 位，可用英文字母、数字、点、短横线、下划线、冒号 |
+| `queries[].session_id` | 必填 | 取自会话列表。按同一会话拆时间段时，每项都要有单独的查询编号 |
+| `queries[].start_ms`、`queries[].end_ms` | 必填 | 非负整数毫秒，结束必须晚于开始 |
+| `queries[].terms` | 可选 | 最多 10 个短语，每个 1 至 100 字符。忽略大小写，正文包含任意一项即命中。省略或传空数组会查范围内本人的全部可读发言 |
+| `task_id` | 可选 | 一般客户端省略。传入有效的来信范围编号时，查询限定在对应账号、获准会话和时间内的本机材料。范围失效时返回 `403` |
+
+提交返回 `batch_id` 和 `progress`，结构与下一节一致。保留服务返回的 32 位小写十六进制 `batch_id` 供后续读取。JSON-RPC 顶层 `id` 用于配对单次请求和响应。
+
+### 批次编号能用多久
+
+查询队列、进度和结果只在本机服务内存中保存。服务重启或切换读取账号后，旧批次失效。已完成的批次闲置 30 分钟后清理。缓存上限为 128 MiB，容量不足时优先回收已完成且最久未访问的批次。
+
+如果读取进度或结果时收到「批次已失效」的 `404`，重新调用 `currentUser` 核对账号，确认会话范围后用原查询条件重新提交。用新返回的 `batch_id` 从第一页开始读取。
+
+## 查看批次进度 {#get_query_progress}
+
+**`get_query_progress`** 要求 `account_ref` 和 `batch_id`。上一步提交后就能查。建议每隔几秒轮询一次。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "progress",
+  "method": "tools/call",
+  "params": {
+    "name": "get_query_progress",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "batch_id": "0123456789abcdef0123456789abcdef"
+    }
+  }
+}
+```
+
+假设本次两项查询里已有一项完成，另一项在排队。还有其他本机程序在查询，全局共排了八项。
+
+```json
+{
+  "batch_id": "0123456789abcdef0123456789abcdef",
+  "progress": {
+    "total": 2, "succeeded": 1, "running": 0, "queued": 1, "failed": 0, "cancelled": 0,
+    "active": 10, "queueDepth": 8, "limit": 10
+  }
+}
+```
+
+- **本批**　`total` 是子查询总数，等于 `queued`、`running`、`succeeded`、`failed`、`cancelled` 之和。子查询内部会分页，一项查完才计入成功。检查进度本身不占查询名额。
+- **本机服务**　所有调用方共用 `limit` 个并发名额，当前上限为 10。`active` 是本机正在执行的查询数，`queueDepth` 是所有调用方的排队总数，已包含本批排队的部分。
+
+看到本批 `running` 和 `queued` 都为零即可取结果。本机其他程序可能仍在排队。若收到「查询仍在执行」的 `409`，稍候再查本批进度。
+
+## 取汇总和明细 {#get_query_result}
+
+**`get_query_result`** 要求 `account_ref` 和 `batch_id`。按需添加 `query_id` 和 `cursor`。同一工具有两种翻页方式。
+
+| 传入条件 | `results` 返回什么 | 每页上限 |
+| --- | --- | --- |
+| 省略 `query_id` | 按提交顺序返回子查询汇总，每项最多 4 条样例，每条正文截取开头 300 个 UTF-16 代码单元 | 100 项子查询 |
+| 传 `query_id` | 只返回该项，在 `results[0].items` 中逐页取原话，省去样例的正文截取 | 500 条命中记录 |
+
+两种方式首次均可省略 `cursor` 或传 `0`。收到数字 `next_cursor` 时，在同一模式下传回 `cursor`。汇总和单项明细各自从头开始翻，切换到另一项时也要重置游标。返回内容较长时一页可能更短，以 `next_cursor` 是否存在为准。
+
+**先看汇总**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "summary",
+  "method": "tools/call",
+  "params": {
+    "name": "get_query_result",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "batch_id": "0123456789abcdef0123456789abcdef"
+    }
+  }
+}
+```
+
+合成结果中，单聊和群聊各找到一条。表内 `id` 对应提交时的子查询编号。
+
+```json
+{
+  "batch_id": "0123456789abcdef0123456789abcdef",
+  "progress": {
+    "total": 2, "succeeded": 2, "running": 0, "queued": 0, "failed": 0, "cancelled": 0,
+    "active": 0, "queueDepth": 0, "limit": 10
+  },
+  "results": [
+    {
+      "id": "q0", "status": "completed", "total": 1, "months": { "2024-03": 1 },
+      "unknown": 0, "placeholders": 0, "scanned": 16,
+      "items": [{ "ref": "M00000000000001", "time": 1710000000000, "text": "可以改期，我周六有空。" }]
+    },
+    {
+      "id": "q1", "status": "completed", "total": 1, "months": { "2024-03": 1 },
+      "unknown": 0, "placeholders": 0, "scanned": 20,
+      "items": [{ "ref": "M00000000000002", "time": 1710000300000, "text": "我也同意延期。" }]
+    }
+  ]
+}
+```
+
+**再读 `q0` 的原话**
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": "detail",
+  "method": "tools/call",
+  "params": {
+    "name": "get_query_result",
+    "arguments": {
+      "account_ref": "0123456789abcdef01234567",
+      "batch_id": "0123456789abcdef0123456789abcdef",
+      "query_id": "q0", "cursor": 0
+    }
+  }
+}
+```
+
+| 返回字段 | 统计口径 |
+| --- | --- |
+| `status`、`error` | 先确认每项是 `completed`。失败的子查询可能已有部分材料，查看错误原因，单独重提失败项 |
+| `total`、`months` | 该项的本人命中消息数和按本地年月的计数。重叠时段可能反复命中同一条，跨项相加前要先核对范围 |
+| `items[].ref`、`time`、`text` | 命中片段的引用编号、Unix 毫秒和文字。长消息可能分段，明细条数与原消息计数可能不同。用时间和原话回到工作台核对 |
+| `unknown`、`placeholders` | 读取时不能确定作者的记录数、确认本人发出但缺可读正文的记录数。两者都不算本人原话命中 |
+| `scanned` | 本项检查过的候选数。即使加了短语筛选，扫描量也可能大于命中量 |
+
+七项群聊工具都要传 `account_ref` 和 `group_id`。以下参数表和可展开的输入与返回结构来自群聊工具定义。若用 Agent 日志对照，请先区分[公开参数与模型内部编号](./mcp#scope)。
 
 ::: tip 已有接入方如何继续读取完整正文
 两个历史工具现在默认每条预览 **100 个 Unicode 码点**。若原客户端假定每条都是全文，请显式传 `"full_text": true` 并省略 `preview_chars`。只需核对某一句时，先看 `text_truncated`，为 `true` 时按该条的 `messageId` 取全文。预览仅截取 `text`，工作台的聊天记录页仍按原规则显示正文。

@@ -6,6 +6,18 @@ export type LetterPreview = {
   model: string; until: number; scopeToken: string
   sessions: Array<{ id: string; name: string; kind: 'group' | 'private' }>
 }
+export type LetterQueue = {
+  total: number; queued: number; running: number; succeeded: number; failed: number; cancelled: number
+  active: number; queueDepth: number; limit: number
+}
+export type LetterReadingProgress = {
+  total: number; completed: number; active: number; queued: number; failed: number
+  limit: number; max: number; retryAfterMs?: number
+}
+export type SessionCoverage = {
+  name: string; status: 'pending' | 'running' | 'completed' | 'failed'
+  unknown: number; placeholders: number; indexed: number; error?: string
+}
 export type LetterTask = {
   id: string
   year: number
@@ -25,7 +37,10 @@ export type LetterTask = {
   currentSession?: number
   selectedCount?: number
   elapsedMs?: number
-  budgetMs?: number
+  queue?: LetterQueue
+  lookup?: LetterQueue
+  reading?: LetterReadingProgress
+  recentRate?: number
   sampled?: boolean
   localFallback?: boolean
   months: number[]
@@ -50,6 +65,7 @@ export type LetterEvent = Entry & (
   | { type: 'note'; data: LetterNote }
   | { type: 'trace'; data: unknown }
   | { type: 'source'; data: LetterSource }
+  | { type: 'coverage'; data: SessionCoverage }
 )
 export type LetterPage = { task: LetterTask; events: LetterEvent[]; hasPrevious: boolean; hasMore: boolean }
 type TaskId = { id: string }
@@ -58,7 +74,7 @@ type Actions = {
   sample: [LetterScope, { sample: unknown }]
   start: [LetterScope & { model: string }, TaskId]
   list: [Record<string, never>, { items: LetterTask[] }]
-  detail: [TaskId & { after?: number; before?: number; limit?: number; type: LetterEvent['type']; ref?: string }, LetterPage]
+  detail: [TaskId & { after?: number; before?: number; limit?: number; type: LetterEvent['type']; ref?: string; status?: 'failed' }, LetterPage]
   resume: [TaskId, TaskId]
   pause: [TaskId, TaskId]
   export: [TaskId & { file: Blob }, { status: 'saved' | 'requested' | 'cancelled' }]

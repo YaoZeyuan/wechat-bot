@@ -171,17 +171,18 @@ watch(year, fetchPreview, { immediate: true, flush: 'sync' })
         <dt>已排除</dt><dd>{{ omitted.size }} 个会话</dd>
         <dt>DSH 模型</dt><dd>{{ preview?.model || '等待确认' }}</dd>
       </dl>
-      <p>本机会从你的发言中挑选材料，降低活跃大群的权重，尽量保留少见但关键的对话。模型会结合昵称、备注、联系人描述和群资料，按需查看他人的回应与引用。使用远程模型时，这些内容将交给对应服务处理。</p>
+      <p>工作台会在本机查完所选会话，再从你的发言中挑选关键对话。选材时会兼顾不同月份和低频会话，减少大群中重复消息的影响。</p>
+      <p>模型会收到精选发言、昵称、备注、联系人描述和群资料，也可能回查其他发言、回应与引用。使用远程模型时，这些内容将交给对应服务处理。</p>
       <button class="link" :disabled="!canSample" @click="showSample"><ConsoleIcon name="search" />{{ pending === 'sample' ? '正在读取…' : '预览本次输入样例' }}</button>
       <pre v-if="sample" tabindex="0">{{ sample }}</pre>
       <p v-if="sampleError" class="error" role="alert">{{ sampleError }}</p>
       <div class="confirm">
-        <p>累计运行上限为 1 小时，暂停期间停表。接近时限时会自动缩减阅读和改稿，必要时由本机用已保存的原话整理一封短笺。</p>
+        <p>开始后可以离开页面，请保持 DSH 和工作台服务运行。遇到读取失败时，任务会停下来等你补查。</p>
         <label class="consent"><input v-model="confirmed" type="checkbox" :disabled="!chosen || pending === 'start'">
           我已核对 {{ year }} 年的 {{ chosen }} 个会话，同意交给上述模型写信
         </label>
         <a-button type="primary" :loading="pending === 'start'" :disabled="!canStart" @click="begin">开始写信</a-button>
-        <p class="muted">{{ busy ? '已有任务正在写作，请稍后再开始。' : '可以先离开页面，稍后回来查看。意外中断时，从写信记录中继续。' }}</p>
+        <p class="muted">{{ busy ? '已有任务正在写作，请稍后再开始。' : '只有你能在此页面发起写信。服务重启后，可从写信记录继续。' }}</p>
       </div>
     </section>
   </div>

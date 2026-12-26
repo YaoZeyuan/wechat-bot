@@ -122,7 +122,7 @@ export async function selectReading(store: LetterStore, job: Job, max: number,
   }
   check()
   if (!chosen.size) {
-    const row = store.quote(job, first) ?? store.batch(job, first)[0]
+    const row = store.firstOriginal(job, first) ?? store.batch(job, first)[0]
     if (!row) throw new Error('找不到可供阅读的原消息')
     chosen.set(row.ref, first)
     count = 1

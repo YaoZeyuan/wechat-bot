@@ -3,7 +3,8 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
 const vue = require('vue')
-const { parse } = require('vue/compiler-sfc')
+const { parse, compileScript } = require('vue/compiler-sfc')
+const { renderToString } = require('vue/server-renderer')
 const ts = require('typescript')
 
 function load(file, imports, window, result = 'exports') {
@@ -145,12 +146,12 @@ test('a rapid year change discards the previous sample, page and consent, then i
 test('letter progress separates local candidates, selected material and model reading across sessions and pauses', async t => {
   const task = vue.reactive({
     id, status: 'running', scopeCount: 44, scannedSessions: 7, currentSession: 8, scanned: 12578,
-    indexed: 702, read: 0, elapsedMs: 754000, budgetMs: 3600000,
+    indexed: 702, read: 0, elapsedMs: 754000,
   })
   const page = component(t, 'LetterReading.vue', { accountRef: account, task }, async () => ({ task }),
-    '{duration,scanning,currentSession,progress,fallback}')
+    '{duration,scanning,currentSession,progress,oldLetter}')
   assert.equal(page.duration(task.elapsedMs), '00:12:34')
-  assert.equal(page.duration(task.budgetMs), '01:00:00')
+  assert.equal(page.duration(378754000), '105:12:34')
   assert.equal(page.currentSession.value, 8)
   assert.equal(page.progress.value.done, 7)
   assert.equal(page.progress.value.total, 44)
@@ -162,14 +163,108 @@ test('letter progress separates local candidates, selected material and model re
   assert.equal(page.progress.value.total, 161)
   assert.equal(page.currentSession.value, undefined)
   task.status = 'completed'
-  task.localFallback = true
-  assert.equal(page.fallback.value, true)
+  assert.equal(page.oldLetter.value, true)
   await tick()
-  const older = { ...task, selectedCount: undefined, sampled: undefined, localFallback: undefined }
+  const older = { ...task, selectedCount: undefined, sampled: undefined, localFallback: true }
   const previous = component(t, 'LetterReading.vue', { accountRef: account, task: older }, async () => ({ task: older }),
-    '{progress,fallback}')
+    '{progress,oldLetter,completed}')
   assert.equal(previous.progress.value.total, 702)
-  assert.equal(!!previous.fallback.value, false)
+  assert.equal(previous.oldLetter.value, true)
+  await tick()
+  assert.equal(previous.completed.value.id, id)
+})
+
+test('V2 uses the writing task queue for progress even when other local callers use the same service', async t => {
+  const calls = []
+  const queue = { total: 25, succeeded: 4, failed: 0, cancelled: 0, running: 10, queued: 11,
+    active: 10, queueDepth: 19, limit: 10 }
+  const task = vue.reactive({ id, scopeCount: 25, indexed: 1300, elapsedMs: 3800000, read: 0, status: 'running', queue })
+  const page = component(t, 'LetterReading.vue', { accountRef: account, task }, async (...args) => {
+    calls.push(args)
+    return { id }
+  }, '{progress,currentSession,scanning,recheck,resumeText,control,oldLetter,duration}', { emit() {} })
+  assert.equal(page.duration(task.elapsedMs), '01:03:20')
+  assert.equal(page.scanning.value, true)
+  assert.equal(page.progress.value.done, 4)
+  assert.equal(page.progress.value.total, 25)
+  assert.equal(page.currentSession.value, undefined)
+  assert.equal(page.recheck.value, false)
+  task.status = 'failed'
+  Object.assign(task.queue, { succeeded: 23, running: 0, queued: 0, failed: 2, active: 5, queueDepth: 0 })
+  assert.equal(page.progress.value.done, 23)
+  assert.equal(page.recheck.value, true)
+  assert.match(page.resumeText.value, /补查/)
+  await page.control('resume')
+  assert.deepEqual(calls[0].slice(0, 3), [account, 'resume', { id }])
+  Object.assign(task.queue, { succeeded: 25, failed: 0 })
+  Object.assign(task, { status: 'running', selectedCount: 190, read: 32 })
+  assert.equal(page.recheck.value, false)
+  assert.equal(page.progress.value.done, 32)
+  assert.equal(page.progress.value.total, 190)
+  task.status = 'completed'
+  assert.equal(page.oldLetter.value, false)
+})
+
+test('parallel reading shows batch retries and model limits separately from MCP queries and earlier letters', async () => {
+  const filename = path.resolve(__dirname, '../src/LetterReading.vue')
+  const { descriptor } = parse(fs.readFileSync(filename, 'utf8'), { filename })
+  const script = compileScript(descriptor, { id: 'letter-progress', inlineTemplate: true })
+  const { outputText } = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  })
+  const compiled = {}
+  const deps = { vue, './letterBridge': { dateTime: String, letterStatus: { running: '运行中' } } }
+  new Function('require', 'exports', outputText)(name => deps[name] || (() => null), compiled)
+  const task = {
+    id, status: 'running', stage: '分批精读', months: [], gaps: [], scopeCount: 44, excludedCount: 0, scanned: 300,
+    read: 106, indexed: 160, selectedCount: 142, batches: 20, totalBatches: 36,
+    queue: { total: 44, succeeded: 44, failed: 0, running: 0, queued: 0, active: 9, limit: 10, queueDepth: 11 },
+    lookup: { total: 17, succeeded: 6, running: 8, queued: 3, failed: 0 },
+    reading: { total: 36, completed: 20, active: 4, queued: 11, failed: 1, limit: 5, max: 10, retryAfterMs: 1201 },
+  }
+  async function render() {
+    const app = vue.createSSRApp(compiled.default, { accountRef: account, task })
+    app.component('a-button', () => null)
+    return (await renderToString(app)).replace(/<[^>]+>/g, '').replace(/\s+/g, ' ')
+  }
+  const text = await render()
+  assert.match(text, /模型精读.*已完成 20 \/ 36 批.*进行中 4.*等待 11.*待重试 1/)
+  assert.match(text, /当前并发上限 5 批.*最大并发 10 批.*模型限流，约 2 秒后重试/)
+  assert.match(text, /模型补查.*完成 6 \/ 17.*执行中 8.*排队 3/)
+  assert.match(text, /本机 MCP 查询.*执行中 9 \/ 10.*排队 11/)
+  assert.doesNotMatch(text, /已读批次/)
+  task.status = 'paused'
+  assert.doesNotMatch(await render(), /秒后重试/)
+  task.status = 'running'
+  task.stage = '全年汇总'
+  Object.assign(task.reading, { completed: 36, active: 0, queued: 0, failed: 0, retryAfterMs: 0 })
+  assert.match(await render(), /全年汇总.*已完成 36 \/ 36 批/)
+  delete task.reading
+  assert.match(await render(), /已读批次 20 \/ 36/)
+})
+
+test('coverage pages keep the account and selected letter, and failure filter resets the cursor and aborts stale replies', async t => {
+  const requests = []
+  const request = (_, __, data, signal) => new Promise(resolve => requests.push({ data, signal, resolve }))
+  const page = component(t, 'LetterCoverage.vue', { accountRef: account, task: { id } }, request,
+    '{onlyFailed,after,rows,load,more}')
+  assert.deepEqual(requests[0].data, { id, type: 'coverage', after: 0, limit: 30 })
+  requests[0].resolve({ events: [{ type: 'coverage', seq: 77, data: { name: '例子' } }], hasMore: true })
+  await tick()
+  assert.equal(page.rows.value[0].seq, 77)
+  assert.equal(page.more.value, true)
+  const older = page.load([0, 77])
+  page.onlyFailed.value = true
+  await tick()
+  assert.equal(requests[1].signal.aborted, true)
+  assert.deepEqual(requests[2].data, { id, type: 'coverage', after: 0, limit: 30, status: 'failed' })
+  requests[2].resolve({ events: [{ type: 'coverage', seq: 27, data: { status: 'failed', name: '补查样例', error: '文件不可读' } }], hasMore: false })
+  await tick()
+  requests[1].resolve({ events: [{ type: 'coverage', seq: 82, data: { name: '旧查询' } }], hasMore: true })
+  await older
+  assert.equal(page.rows.value.length, 1)
+  assert.equal(page.rows.value[0].name, '补查样例')
+  assert.equal(page.more.value, false)
 })
 
 test('select all and clear act across filtered pages and both invalidate the sample and consent', async t => {
@@ -206,6 +301,23 @@ test('select all and clear act across filtered pages and both invalidate the sam
   assert.equal(page.chosen.value, 3000)
   assert.equal(page.sample.value, '')
   assert.equal(page.canStart.value, false)
+})
+
+test('the current letter is initially selected and its progress is one click away from an old letter', async t => {
+  const mine = vue.ref({ account_ref: account })
+  const items = [{ id: 'old', status: 'completed' }, { id, status: 'running' }]
+  const page = component(t, 'YearEndLetter.vue', {}, async () => ({ items }),
+    '{current,active,refresh,showProgress}', {
+      './readerContext': { selectedReaderAccount: mine, readerContextError: vue.ref('') },
+    })
+  await tick()
+  assert.equal(page.current.value.id, id)
+  page.active.value = 'old'
+  await page.refresh()
+  assert.equal(page.current.value.id, 'old')
+  page.showProgress()
+  await tick()
+  assert.equal(page.current.value.id, id)
 })
 
 test('switching the selected account clears the prior letter immediately and ignores late data', async t => {

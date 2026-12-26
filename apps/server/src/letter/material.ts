@@ -35,6 +35,10 @@ function digest(...fields: Array<string | number>) {
   return createHash('sha256').update(JSON.stringify(fields)).digest('hex')
 }
 
+export function roomRef(account: string, taskId: string, id: string) {
+  return 'C' + digest(account, taskId, id).slice(0, 14)
+}
+
 function localTime(timestamp: number) {
   const date = new Date(timestamp)
   const offset = -date.getTimezoneOffset()
@@ -210,7 +214,7 @@ export class LetterMaterial {
     const notes = descriptions(this.reader, [...ids].filter(id => id !== this.owner && !id.endsWith('@chatroom')))
     const contact = profiles.get(session.id)
     const conversation = {
-      ref: this.id('C', session.id), kind: session.kind,
+      ref: roomRef(this.reader.accountRef, this.scope.taskId, session.id), kind: session.kind,
       ...(group ? { title: brief(contact?.original_name || (session.name === session.id ? undefined : session.name)),
         currentRemark: brief(contact?.remark) } : { peer: this.person(session.id) }),
     }

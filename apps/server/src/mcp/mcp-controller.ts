@@ -2,6 +2,8 @@ import { Controller, Get, Inject, Optional, Post, Req, Res } from '@nestjs/commo
 import type { Request, Response } from 'express'
 import { MAX_CURSOR, MAX_TIMESTAMP, MCP_PAGE_SIZE, queryHistory } from '../reader/history-query.js'
 import { DEFAULT_PREVIEW, messageIdPattern, tools } from './tools.js'
+import { queryTools } from './query-tools.js'
+import { QueryService } from './query-service.js'
 import { ReaderState } from '../reader/reader-state.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
@@ -46,6 +48,7 @@ export class McpController {
   constructor(
     @Inject(ReaderState) private readonly state: ReaderState,
     @Optional() @Inject(RuntimeLogService) private readonly logs?: RuntimeLogService,
+    @Optional() @Inject(QueryService) private readonly queries?: QueryService,
   ) {}
 
   @Get()
@@ -104,9 +107,27 @@ export class McpController {
         rpc(response, id, { result: {} })
         return
       case 'tools/list':
-        rpc(response, id, { result: { tools } })
+        rpc(response, id, { result: { tools: [...tools, ...queryTools] } })
         return
       case 'tools/call': {
+        const query = queryTools.find(candidate => candidate.name === params.name)
+        if (query) {
+          try {
+            const args = params.arguments ?? {}
+            const schema = query.inputSchema
+            if (!record(args) || Object.keys(args).some(k => !Object.hasOwn(schema.properties, k))
+                || schema.required.some(k => !Object.hasOwn(args, k))) throw new ReaderError(422, '请核对查询参数')
+            if (!this.queries) throw new ReaderError(503, '后台查询服务尚未就绪')
+            const result = await this.queries.call(query.name, args)
+            rpc(response, id, { result: {
+              content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result,
+            } })
+          } catch (error) {
+            const message = error instanceof ReaderError ? error.status + ' ' + error.message : '当前查询暂不可用，请核对当前登录账号与工作台服务'
+            rpc(response, id, { result: { isError: true, content: [{ type: 'text', text: message }] } })
+          }
+          return
+        }
         const tool = tools.find(candidate => candidate.name === params.name)
         if (!tool) {
           rpcError(response, id, -32602, '未知的工具名称')
@@ -116,7 +137,14 @@ export class McpController {
         const abort = () => controller.abort()
         response.once?.('close', abort)
         try {
-          const run = async () => this.history(tool, params.arguments, controller.signal)
+          const run = async () => {
+            if (!this.queries) return this.history(tool, params.arguments, controller.signal)
+            let result!: Awaited<ReturnType<typeof this.history>>
+            await this.queries.queue.submit([async signal => {
+              result = await this.history(tool, params.arguments, signal)
+            }], controller.signal).done
+            return result
+          }
           const page = this.logs ? await this.logs.businessOperation({
             operation: `mcp.${tool.name}`, source: 'mcp',
             request: [{ label: '工具名称', text: tool.name }],
@@ -161,6 +189,7 @@ export class McpController {
     if (group.length < 10 || !group.endsWith('@chatroom') || !/^[a-f0-9]{24}$/.test(reference)) {
       throw new ReaderError(422, '群 ID 或账号引用不符合工具输入约束')
     }
+    this.state.currentUser(reference)
     if (tool.name === 'find_group_members') return findGroupMembers(this.state.selected(reference), group, args)
     if (tool.name === 'search_group_messages') return searchGroupMessages(this.state.selected(reference), group, args, signal)
     if (tool.name === 'summarize_group_messages') return summarizeGroupMessages(this.state.selected(reference), group, args, signal)

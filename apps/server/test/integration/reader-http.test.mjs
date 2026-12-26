@@ -251,7 +251,7 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.equal((await rpc(base, 'ping', {}, { 'MCP-Protocol-Version': 'other' })).status, 400)
   assert.equal((await fetch(`${base}/mcp`, { method: 'POST', body: '{}' })).status, 415)
   assert.equal((await fetch(`${base}/mcp`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: '0'.repeat(64 * 1024 + 1),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '0'.repeat(2 * 1024 * 1024 + 1),
   })).status, 413)
   const initial = await (await fetch(`${base}/api/reader/local-accounts`)).json()
   assert.deepEqual(initial.items, [])
@@ -345,6 +345,7 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   assert.deepEqual(list.result.tools.map(tool => tool.name), [
     'query_group_history', 'query_group_member_history', 'query_group_message', 'query_group_context',
     'find_group_members', 'search_group_messages', 'summarize_group_messages',
+    'currentUser', 'list_my_conversations', 'submit_queries', 'get_query_progress', 'get_query_result',
   ])
   for (const tool of list.result.tools.slice(0, 2)) {
     assert.equal(tool.inputSchema.properties.preview_chars.default, 100)
@@ -353,7 +354,18 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
   }
   assert.deepEqual(list.result.tools[2].inputSchema.required, ['account_ref', 'group_id', 'message_id'])
   assert.deepEqual(list.result.tools[2].outputSchema.required, ['account_ref', 'item'])
+  // The fixture represents a logged-in desktop account without a live WeChat process.
+  t.mock.method(ReaderState.prototype, 'currentUser', function(ref) {
+    return { account_ref: this.selected(ref).accountRef, nickname: 'fixture' }
+  })
   const query = { account_ref: selected.account_ref, group_id: group, limit: 1 }
+  const local = async (name, args = {}) => (await (await rpc(base, 'tools/call', { name, arguments: args })).json()).result
+  const profile = (await local('currentUser')).structuredContent
+  assert.deepEqual(profile, { account_ref: selected.account_ref, nickname: 'fixture' })
+  assert.equal((await local('currentUser', { account_ref: selected.account_ref })).isError, true)
+  assert.equal((await local('list_my_conversations', { account_ref: 'f'.repeat(24) })).isError, true)
+  const listMine = (await local('list_my_conversations', { account_ref: profile.account_ref })).structuredContent
+  assert.ok(listMine.items.some(row => row.id === group))
   const firstResponse = await rpc(base, 'tools/call', { name: 'query_group_history', arguments: query })
   const first = (await firstResponse.json()).result.structuredContent
   assert.equal(first.items[0].messageId, 'message_0:9007199254740997')

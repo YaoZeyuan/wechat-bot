@@ -7,6 +7,7 @@ import { SqlcipherReader, closeAllMessageConnections } from './sqlcipher-reader.
 import { ReaderError, record } from '../shared/input.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
 import { collectDatabasePages, discoverLocalAccounts, findKeyManifest, storagePath, type LocalAccount } from './accounts/local-key-files.js'
+import { activeWechatAccounts } from './accounts/windows-wechat-activity.js'
 import type { KeyRefreshResult, KeyWorkerInput } from './accounts/wechat-keys-worker.js'
 
 type StoredAccount = {
@@ -254,6 +255,19 @@ export class ReaderState {
   workerCredentials(expectedRef?: string) {
     const item = this.#selectedAccount(expectedRef)
     return { account: item.account, databasePath: item.databasePath, manifestPath: join(this.#keyDir, item.manifestFile) }
+  }
+
+  // Selection can point at offline history. A local MCP call must never
+  // fall back to it when the desktop login is gone or has changed.
+  currentUser(expectedRef?: string) {
+    const item = this.#selectedAccount(expectedRef)
+    const active = activeWechatAccounts(collectDatabasePages([
+      { account: item.account, database_path: item.databasePath },
+    ]))
+    if (!active.has(item.databasePath)) {
+      throw new ReaderError(409, '无法确认电脑微信已登录当前读取账号，请核对微信登录和工作台读取账号')
+    }
+    return { account_ref: item.accountRef, nickname: this.#details(item).nickname }
   }
 
   selected(expectedRef?: string) {

@@ -3,6 +3,7 @@ import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { dateTime, errorText, letterStatus, requestLetter, type LetterTask } from './letterBridge'
 import LetterJournal from './LetterJournal.vue'
 import LetterSources from './LetterSources.vue'
+import LetterCoverage from './LetterCoverage.vue'
 
 const props = defineProps<{ accountRef: string; task: LetterTask }>()
 const emit = defineEmits<{ refresh: [] }>()
@@ -14,18 +15,29 @@ const loading = ref(false)
 const completed = shallowRef<LetterTask>()
 const life = new AbortController()
 const amounts = computed(() => Object.entries(props.task.coverage ?? {}).sort(([a], [b]) => a.localeCompare(b)))
-const scanning = computed(() => props.task.scannedSessions < props.task.scopeCount
-  && !props.task.selectedCount && !props.task.sampled && props.task.status !== 'completed')
+const coverageOpen = ref(false)
+const scanning = computed(() => {
+  const { queue, scannedSessions, scopeCount, selectedCount, sampled, status } = props.task
+  if (status === 'completed') return false
+  if (queue) return queue.succeeded < queue.total
+  return scannedSessions < scopeCount && !selectedCount && !sampled
+})
+const recheck = computed(() => !!props.task.queue?.failed && props.task.status !== 'completed')
+const resumeText = computed(() => recheck.value ? '补查失败会话并继续' : '从上次进度继续')
 const selectedTotal = computed(() => props.task.selectedCount ?? props.task.indexed)
+const retrySeconds = computed(() => {
+  const wait = props.task.reading?.retryAfterMs ?? 0
+  return props.task.status === 'running' && wait > 0 ? Math.ceil(wait / 1000) : 0
+})
 const progress = computed(() => scanning.value
-  ? { done: props.task.scannedSessions, total: props.task.scopeCount, label: '本机已检查会话' }
+  ? { done: props.task.queue?.succeeded ?? props.task.scannedSessions, total: props.task.queue?.total ?? props.task.scopeCount, label: '已查完会话' }
   : { done: props.task.read, total: selectedTotal.value, label: '模型已读本人发言' })
 const currentSession = computed(() => {
   const { currentSession, scopeCount, scannedSessions, status } = props.task
-  if (!scanning.value || status !== 'running') return
+  if (!scanning.value || props.task.queue || status !== 'running') return
   return Math.min(scopeCount, currentSession ?? scannedSessions + 1)
 })
-const fallback = computed(() => props.task.localFallback || completed.value?.localFallback)
+const oldLetter = computed(() => props.task.status === 'completed' && !props.task.queue)
 function duration(ms: number) {
   const seconds = Math.floor(ms / 1000)
   return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
@@ -68,37 +80,78 @@ watch(() => props.task.status, status => {
 <template>
   <section class="console-panel progress">
     <div class="state">
-      <h2>{{ task.year }} 年的{{ fallback ? '本机短笺' : '信' }}</h2>
+      <h2>{{ task.year }} 年的信</h2>
       <span class="badge" :class="task.status === 'failed' ? 'warn' : 'ok'">{{ letterStatus[task.status] }}</span>
       <span>{{ task.stage }}</span>
       <a-button v-if="task.status === 'running'" :loading="pending" @click="control('pause')">暂停</a-button>
-      <a-button v-else-if="task.status !== 'completed'" type="primary" :loading="pending" @click="control('resume')">从上次进度继续</a-button>
+      <a-button v-else-if="task.status !== 'completed'" type="primary" :loading="pending" @click="control('resume')">{{ resumeText }}</a-button>
     </div>
     <p class="muted">{{ task.model }} · {{ dateTime(task.startedAt) }} 启动 · {{ dateTime(task.updatedAt) }} 更新</p>
     <p v-if="task.error" class="error" role="alert">{{ task.error }}</p>
-    <p v-if="task.status === 'paused' || task.status === 'failed'" class="muted">进度已保存在本机。继续后会接着处理，暂停期间不计入运行时间。</p>
+    <p v-if="recheck && task.status !== 'running'" class="attention" role="status">还有 {{ count(task.queue!.failed) }} 个会话待补查。展开下方「资料覆盖和缺口」查看原因，继续后将保留已查完的会话，补查成功后再写信。</p>
+    <p v-else-if="task.status === 'paused' || task.status === 'failed'" class="muted">进度已保存在本机。请核对电脑微信读取账号和 DSH 模型，从上次进度继续。</p>
     <p v-if="failure" class="error" role="alert">{{ failure }} <button v-if="task.status === 'completed'" class="link" @click="loadLetter">重读来信</button></p>
     <div class="stats">
-      <span v-if="task.elapsedMs != null && task.budgetMs">累计运行 <strong>{{ duration(task.elapsedMs) }} / {{ duration(task.budgetMs) }}</strong></span>
-      <span>本机已扫描候选 <strong>{{ count(task.scanned) }} 条</strong></span>
+      <span v-if="task.elapsedMs != null">累计运行 <strong>{{ duration(task.elapsedMs) }}</strong></span>
+      <span v-if="task.status === 'running' && task.recentRate != null && scanning">最近读取 <strong>{{ task.recentRate.toLocaleString('zh-CN', { maximumFractionDigits: 1 }) }} 条/秒</strong></span>
+      <span>已查候选记录 <strong>{{ count(task.scanned) }} 条</strong></span>
       <span>已识别本人发言 <strong>{{ count(task.indexed) }} 条</strong></span>
     </div>
-    <div class="stats material">
-      <span>{{ progress.label }} <strong>{{ count(progress.done) }} / {{ count(progress.total) }}</strong></span>
+    <div v-if="task.reading" class="queue" role="status">
+      <div class="stats">
+        <b>模型精读</b>
+        <span>已完成 <strong>{{ count(task.reading.completed) }} / {{ count(task.reading.total) }} 批</strong></span>
+        <span>进行中 <strong>{{ count(task.reading.active) }}</strong></span>
+        <span>等待 <strong>{{ count(task.reading.queued) }}</strong></span>
+        <span :class="{ attention: task.reading.failed }">待重试 <strong>{{ count(task.reading.failed) }}</strong></span>
+      </div>
+      <div class="stats">
+        <span>当前并发上限 <strong>{{ count(task.reading.limit) }} 批</strong></span>
+        <span>最大并发 <strong>{{ count(task.reading.max) }} 批</strong></span>
+        <span v-if="retrySeconds" class="attention">模型限流，约 {{ count(retrySeconds) }} 秒后重试</span>
+      </div>
+    </div>
+    <div v-if="task.lookup" class="queue" role="status" aria-live="polite">
+      <div class="stats">
+        <b>模型补查</b>
+        <span>完成 <strong>{{ count(task.lookup.succeeded) }} / {{ count(task.lookup.total) }}</strong></span>
+        <span>执行中 <strong>{{ count(task.lookup.running) }}</strong></span>
+        <span>排队 <strong>{{ count(task.lookup.queued) }}</strong></span>
+        <span v-if="task.lookup.failed">失败 <strong>{{ count(task.lookup.failed) }}</strong></span>
+      </div>
+    </div>
+    <div v-if="task.queue" class="queue">
+      <div class="stats">
+        <b>本次会话</b>
+        <span>已查完 <strong>{{ count(task.queue.succeeded) }} / {{ count(task.queue.total) }}</strong></span>
+        <span>检查中 <strong>{{ count(task.queue.running) }}</strong></span>
+        <span>排队 <strong>{{ count(task.queue.queued) }}</strong></span>
+        <span :class="{ error: task.queue.failed }">失败 <strong>{{ count(task.queue.failed) }}</strong></span>
+        <span v-if="task.queue.cancelled">本轮已取消 <strong>{{ count(task.queue.cancelled) }}</strong></span>
+      </div>
+      <div class="stats">
+        <b>本机 MCP 查询</b>
+        <span>执行中 <strong>{{ count(task.queue.active) }} / {{ count(task.queue.limit) }}</strong></span>
+        <span>排队 <strong>{{ count(task.queue.queueDepth) }}</strong></span>
+      </div>
+    </div>
+    <div v-if="!scanning || !task.queue" class="stats material">
       <span v-if="currentSession">正在检查第 {{ count(currentSession) }} 个会话</span>
       <span v-if="!scanning && task.selectedCount != null">本机入选 <strong>{{ count(task.selectedCount) }} 条</strong></span>
-      <span v-if="!scanning && task.totalBatches">已读批次 <strong>{{ count(task.batches) }} / {{ count(task.totalBatches) }}</strong></span>
+      <span>{{ progress.label }} <strong>{{ count(progress.done) }} / {{ count(progress.total) }}</strong></span>
+      <span v-if="!scanning && !task.reading && task.totalBatches">已读批次 <strong>{{ count(task.batches) }} / {{ count(task.totalBatches) }}</strong></span>
     </div>
     <progress v-if="progress.total" :max="progress.total" :value="progress.done" :aria-label="progress.label" />
-    <p v-if="fallback" class="fallback" role="status">本机短笺 · 模型未能按时成稿，本机用已保存的聊天原话整理了这份短笺。</p>
-    <p v-else-if="task.budgetMs && task.status === 'running'" class="muted">暂停期间不计时。接近时限时会自动缩减阅读和改稿，必要时由本机用已保存的材料整理短笺。</p>
-    <details class="coverage">
+    <p v-if="scanning" class="muted">进度条按查到最后一页的会话计数。大群还在翻页时，已查候选记录会先增加。</p>
+    <p v-if="oldLetter" class="muted">旧版记录只保留了汇总数据。若要重新查完所选会话，点「写一封新信」并重新核对范围和模型。这封信和原来的运行轨迹仍可回看。</p>
+    <details class="coverage" @toggle="coverageOpen = ($event.target as HTMLDetailsElement).open">
       <summary>资料覆盖和缺口 · {{ task.months.length }} 个月有记录<span v-if="task.sampled"> · 精选阅读</span><span v-if="task.gaps.length"> · {{ task.gaps.length }} 项提示</span></summary>
-      <p class="muted">纳入 {{ count(task.scopeCount) }} 个会话，排除 {{ count(task.excludedCount) }} 个。已检查 {{ count(task.scannedSessions) }} 个会话。以下按月列出本机已识别的本人发言。</p>
-      <p v-if="task.sampled" class="muted">写信时精选了部分发言。活跃大群的权重降低，尽量保留只出现过几次的重要对话。月表包含未入选的记录。</p>
+      <p class="muted">纳入 {{ count(task.scopeCount) }} 个会话，排除 {{ count(task.excludedCount) }} 个。已查完 {{ count(task.queue?.succeeded ?? task.scannedSessions) }} 个会话。</p>
+      <p class="muted">按月统计本机已识别的本人发言，包括未入选的记录。身份不明的记录单独统计。本人发出的媒体缺少可读正文时，保留类型和位置。</p>
       <dl><div v-for="[month, n] in amounts" :key="month"><dt>{{ month }}</dt><dd>{{ count(n) }} 条</dd></div></dl>
       <ul v-if="task.gaps.length"><li v-for="(gap, i) in task.gaps" :key="i">{{ gap }}</li></ul>
-      <p v-else class="muted">当前已处理范围内暂无缺口记录。</p>
+      <p v-else-if="!scanning" class="muted">当前已处理范围内暂无缺口记录。</p>
+      <LetterCoverage v-if="coverageOpen && task.queue" :account-ref="accountRef" :task="task" />
     </details>
   </section>
   <section class="console-panel content" aria-label="写信记录">
@@ -131,7 +184,12 @@ h2 { margin: 0; }
 .stats { color: var(--console-muted); font-size: 13px; column-gap: 28px; margin-top: 16px; }
 .stats strong { color: var(--console-ink); font-weight: 600; margin-left: 4px; font-variant-numeric: tabular-nums; }
 .material { margin-top: 6px; }
-.fallback { background: var(--console-canvas); padding: 10px 12px; border-left: 3px solid var(--console-accent); font-size: 13px; }
+.queue { margin: 14px 0; padding: 10px 12px; background: var(--console-canvas); border-radius: 7px; }
+.queue .stats { margin: 0; column-gap: 16px; }
+.queue .stats + .stats { margin-top: 6px; }
+.queue b { font-weight: 600; min-width: 6em; color: var(--console-ink); }
+.queue .error strong, .queue .attention strong { color: inherit; }
+.attention { color: #854f0b; }
 progress { display: block; width: 100%; height: 7px; border: none; accent-color: var(--console-accent); margin-top: 9px; }
 .coverage { margin-top: 14px; font-size: 13px; }
 .coverage ul { color: #854f0b; padding-inline-start: 22px; }

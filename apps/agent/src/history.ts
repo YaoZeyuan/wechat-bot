@@ -28,7 +28,7 @@ function jsonChars(value: unknown) {
   return count
 }
 
-function mcpClient(base: string, signal: AbortSignal) {
+export function mcpClient(base: string, signal: AbortSignal) {
   const endpoint = new URL('/mcp', base)
   if (endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' || endpoint.username || endpoint.password) {
     throw new Error('工作台 MCP 地址无效')
@@ -53,7 +53,7 @@ function mcpClient(base: string, signal: AbortSignal) {
     return reply.result
   }
   return {
-    async definitions(): Promise<ToolDefinition[]> {
+    async definitions(required: string[] = [history, memberHistory, detail], optional: string[] = [findMembers, search, summarize, context]): Promise<ToolDefinition[]> {
       const hello = await rpc('initialize', {
         protocolVersion: version, capabilities: {}, clientInfo: { name: 'wechat-bot-agent', version: '1.0' },
       })
@@ -61,12 +61,12 @@ function mcpClient(base: string, signal: AbortSignal) {
       version = hello.protocolVersion
       await rpc('notifications/initialized', {})
       const { tools } = await rpc('tools/list', {})
-      const existing = [history, memberHistory, detail].map(name => {
+      const existing = required.map(name => {
         const tool = tools?.find((item: ToolDefinition) => item.name === name)
         if (!tool) throw new Error(`工作台缺少工具 ${name}，请更新工作台服务`)
         return tool
       })
-      return [...existing, ...[findMembers, search, summarize, context].flatMap(name => {
+      return [...existing, ...optional.flatMap(name => {
         const tool = tools?.find((item: ToolDefinition) => item.name === name)
         return tool ? [tool] : []
       })]

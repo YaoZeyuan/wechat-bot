@@ -4,26 +4,40 @@ import { join } from 'node:path'
 import type { LetterMessage, LetterMaterial } from './material.js'
 
 export type Scope = ConstructorParameters<typeof LetterMaterial>[1]
-export type Phase = 'scan' | 'plan' | 'read' | 'review' | 'draft' | 'revise' | 'final'
+export type Phase = 'scan' | 'plan' | 'read' | 'merge' | 'review' | 'draft' | 'revise' | 'final'
 export type Summary = {
   id: string; year: number; model: string; stage: string; startedAt: number; updatedAt: number
   status: 'running' | 'paused' | 'completed' | 'failed'; error?: string
   scopeCount: number; excludedCount: number; batches: number; read: number; months: number[]
   gaps: string[]; coverage: Record<string, number>; letter?: string; refs?: string[]
   scanned: number; indexed: number; totalBatches: number; scannedSessions: number
+  queue?: import('../mcp/query-queue.js').Progress
+  reading?: import('./reading-pool.js').ReadingProgress
+  lookup?: import('../mcp/query-queue.js').Progress
   selectedCount?: number; elapsedMs?: number; budgetMs?: number; sampled?: boolean
   currentSession?: number; localFallback?: boolean; recentRate?: number
 }
 export type Note = { kind: string; title: string; text: string; refs: string[]; next?: string }
 export type Page = { items: LetterMessage[]; next?: string }
+export interface Checkpoint {
+  ref: string
+  noteRefs: string[]
+  followUp?: Job['followUp']
+}
+
 export type Job = {
   summary: Summary; scope: Scope; account: string
   phase: Phase; cursor?: string; session: number; nextBatch: number; noteNumber: number
   followUp?: { searches?: { terms: string[]; month?: number }[]; expand?: string[]; openNotes?: string[] }
   plan?: string; handoff?: string; draft?: string
+  reports?: Record<number, Checkpoint>
+  readAttempts?: Record<number, number>
+  readFailures?: number[]
+  groups?: Checkpoint[]
+  merged?: string
   review?: string; readingChars: number; unknown: number; placeholders: number
   rotation?: Array<{ session: number; cursor: string }>
-  stopReading?: boolean; turnMs?: number; consecutiveTimeouts?: number
+  consecutiveTimeouts?: number
   sessionPages?: number; rateStart?: number; rateCount?: number
   maxVisited?: number
 }
@@ -60,14 +74,32 @@ export class LetterStore {
       );
       CREATE INDEX IF NOT EXISTS letter_batch ON material(job,batch);
       CREATE INDEX IF NOT EXISTS letter_month ON material(job,month,session,stamp);
+      CREATE TABLE IF NOT EXISTS letter_rooms(
+        job TEXT NOT NULL, position INTEGER NOT NULL, state TEXT NOT NULL, cursor TEXT,
+        unknown INTEGER NOT NULL DEFAULT 0, placeholders INTEGER NOT NULL DEFAULT 0,
+        indexed INTEGER NOT NULL DEFAULT 0, error TEXT, PRIMARY KEY(job, position)
+      );
+      CREATE INDEX IF NOT EXISTS letter_room_state ON letter_rooms(job,state,position);
+      CREATE INDEX IF NOT EXISTS letter_session ON material(job,session,stamp);
       CREATE INDEX IF NOT EXISTS letter_selection ON material(job,month);
     `)
     const interrupted = this.db.prepare("SELECT id,account FROM letters WHERE json_extract(summary,'$.status')='running'").all()
     for (const row of interrupted) {
       const job = this.get(String(row.account), String(row.id))!
       job.summary.status = 'paused'
+      this.stopReaders(job)
       this.commit(job, () => this.log(job, '工作台曾中断，可从已保存进度继续', { phase: job.phase }))
     }
+  }
+
+  stopReaders(job: Job) {
+    const { reading } = job.summary
+    if (!reading) return
+    reading.completed = job.summary.batches
+    reading.failed = job.readFailures?.length ?? 0
+    reading.queued = Math.max(0, reading.total - reading.completed - reading.failed)
+    reading.active = 0
+    delete reading.retryAfterMs
   }
 
   list(account: string): Summary[] {
@@ -140,6 +172,19 @@ export class LetterStore {
     return { events, hasMore: backward ? adjacent : more, hasPrevious: backward ? more : adjacent }
   }
 
+  roomPage(job: Job, after: number, limit: number, failed: boolean) {
+    const rows = this.db.prepare(`SELECT * FROM letter_rooms WHERE job=? AND position>=?
+      ${failed ? "AND state='failed'" : ''} ORDER BY position LIMIT ?`).all(job.summary.id, after, limit + 1)
+    const events = rows.slice(0, limit).map(row => {
+      const index = Number(row.position)
+      return { seq: index + 1, type: 'coverage', label: '会话整理进度', time: job.summary.updatedAt, data: {
+        name: job.scope.sessions[index]!.name, status: row.state, unknown: Number(row.unknown),
+        placeholders: Number(row.placeholders), indexed: Number(row.indexed), error: row.error ?? undefined,
+      } }
+    })
+    return { events, hasPrevious: after > 0, hasMore: rows.length > limit }
+  }
+
   saveNote(job: Job, data: Note) {
     const ref = 'N' + (++job.noteNumber)
     this.log(job, data.title, data, 'note', ref)
@@ -153,10 +198,21 @@ export class LetterStore {
     if (row) return { ...JSON.parse(String(row.data)), ref }
   }
 
-  drafts(job: Job): Note[] {
-    return this.db.prepare(`SELECT data FROM events WHERE job=? AND type='note'
-      AND json_extract(data,'$.kind') IN ('revise','draft') ORDER BY seq DESC LIMIT 2`)
-      .all(job.summary.id).map(row => JSON.parse(String(row.data)))
+  // Serial checkpoints saved their handoffs and individual notes before
+  // moving nextBatch. Import the same evidence instead of paying to read it again.
+  priorBatches(job: Job) {
+    const completed: Record<number, Checkpoint> = {}
+    let number = 0
+    let collecting = false
+    for (const row of this.db.prepare(`SELECT ref,json_extract(data,'$.kind') AS kind
+      FROM events WHERE job=? AND type='note' ORDER BY seq`).iterate(job.summary.id)) {
+      if (row.kind === 'read') {
+        collecting = true
+        completed[++number] = { ref: String(row.ref), noteRefs: [] }
+      } else if (row.kind === 'review') collecting = false
+      else if (collecting) completed[number]!.noteRefs.push(String(row.ref))
+    }
+    return completed
   }
 
   directory(job: Job, filter?: string) {
@@ -206,16 +262,11 @@ export class LetterStore {
       .all(job.summary.id, batch).map(row => JSON.parse(String(row.data)))
   }
 
-  // Choose a complete first-person quote even if the first few rooms had only media.
-  quote(job: Job, first = 0, month?: string): LetterMessage | undefined {
-    const query = this.db.prepare(`SELECT data FROM material WHERE job=? AND batch>=?
-      ${month ? 'AND month=?' : ''}
-      AND length(trim(body)) BETWEEN 1 AND 180 AND json_extract(data,'$.mine')=1
-      AND json_extract(data,'$.source') IN ('原话','引用回复正文')
-      AND json_extract(data,'$.parts') IS NULL AND NOT coalesce(json_extract(data,'$.truncated'),0)
-      ORDER BY batch>0 DESC, length(trim(body))>=6 DESC, stamp LIMIT 1`)
-    const row = query.get(job.summary.id, first, ...month ? [month] : [])
-    if (row) return JSON.parse(String(row.data))
+  firstOriginal(job: Job, first: number) {
+    const row = this.db.prepare(`SELECT data FROM material WHERE job=? AND batch>=?
+      AND length(trim(body))>0 AND json_extract(data,'$.source')='原话'
+      ORDER BY stamp LIMIT 1`).get(job.summary.id, first)
+    if (row) return JSON.parse(String(row.data)) as LetterMessage
   }
 
   // Spread samples over conversations before allowing a busy chat to take a second slot.

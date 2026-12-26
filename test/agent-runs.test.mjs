@@ -45,7 +45,7 @@ async function fixture(t, records, picture) {
         last: [BigInt(offset + items.length), 1n, 'message_0'] }
     },
   }
-  const mcp = new McpController({ selected: () => reader })
+  const mcp = new McpController({ currentUser: () => ({ account_ref: reader.accountRef }), selected: () => reader })
   const server = createServer(async (req, res) => {
     if (req.url.startsWith('/api/reader/recent/image?')) {
       const params = new URL(req.url, 'http://127.0.0.1').searchParams

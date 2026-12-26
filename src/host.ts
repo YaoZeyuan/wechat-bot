@@ -227,8 +227,8 @@ export function apply(ctx: Context, config: Config = {}) {
   const runs = new AgentRuns(ctx, join(dataDir, 'skills'))
   const service = new WorkbenchService({
     ...workbenchRuntime(pluginDirectory, runtimeDir), dataDir,
-    letterReply: async (input, signal) => input.phase === 'model'
-      ? letterModelName(ctx) : letterModel(ctx, input, signal),
+    letterReply: async (input, signal, onProgress, base) => input.phase === 'model'
+      ? letterModelName(ctx) : letterModel(ctx, input, signal, { base, onProgress }),
     agentReply: (base, input, signal) => runs.reply(base, input, signal),
   })
   ctx.provide('wechatWorkbench', { status: () => service.status() })

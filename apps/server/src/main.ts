@@ -107,7 +107,8 @@ export async function startServer(settings = environmentSettings(), { forceClose
       } else next()
     })
   }
-  app.use('/mcp', express.raw({ type: 'application/json', limit: 64 * 1024 }))
+  // One year can include thousands of conversation filters in a single submission.
+  app.use('/mcp', express.raw({ type: 'application/json', limit: 2 * 1024 * 1024 }))
   const rawAsset = express.raw({ type: () => true, limit: MAX_SENDER_ASSET })
   const senderJson = express.json({ limit: '6mb' })
   const apiJson = express.json({ limit: '1mb' })
