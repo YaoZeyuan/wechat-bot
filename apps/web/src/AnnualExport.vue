@@ -1,0 +1,192 @@
+<script setup lang="ts">
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { getAnnualPreview, startAnnualExport, startAnnualPreview, type AnnualPreview, type AnnualRange } from './annualExport'
+import AnnualExportJobs from './AnnualExportJobs.vue'
+import type { ChatExport } from './workspaceExports'
+
+const props = defineProps<{ accountRef: string }>()
+const currentYear = Number(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric' }).format())
+const range = ref<AnnualRange>(currentYear)
+const preview = shallowRef<AnnualPreview>()
+const selected = ref(new Set<string>())
+const search = ref('')
+const onlySelected = ref(false)
+const page = ref(0)
+const previewError = ref('')
+const submitError = ref('')
+const submitting = ref(false)
+const submitted = shallowRef<ChatExport>()
+const pageSize = 25
+const format = new Intl.NumberFormat('zh-CN')
+const sessions = computed(() => preview.value?.sessions ?? [])
+const matching = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  return sessions.value.filter(item => (!onlySelected.value || selected.value.has(item.id)) &&
+    (!keyword || item.name.toLowerCase().includes(keyword) || item.id.toLowerCase().includes(keyword)))
+})
+const pages = computed(() => Math.max(1, Math.ceil(matching.value.length / pageSize)))
+const visible = computed(() => matching.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
+const pending = computed(() => !previewError.value && preview.value?.status !== 'completed' && preview.value?.status !== 'failed')
+const canSubmit = computed(() => !!selected.value.size && preview.value?.status === 'completed' && !submitting.value)
+let scan: AbortController | undefined
+let timer: ReturnType<typeof setTimeout> | undefined
+let submission: AbortController | undefined
+
+function stopPreview() {
+  scan?.abort()
+  clearTimeout(timer)
+}
+
+function selectTop() {
+  selected.value = new Set(sessions.value.filter(item => item.count > 0).slice(0, 50).map(item => item.id))
+}
+
+function choose(id: string, checked: boolean) {
+  if (checked) selected.value.add(id)
+  else selected.value.delete(id)
+}
+
+async function refreshPreview() {
+  stopPreview()
+  const controller = scan = new AbortController()
+  const { signal } = controller
+  const account = props.accountRef
+  preview.value = undefined
+  previewError.value = submitError.value = ''
+  search.value = ''
+  onlySelected.value = false
+  page.value = 0
+  selected.value.clear()
+
+  async function read(id?: string) {
+    try {
+      const result = id ? await getAnnualPreview(account, id, signal) : await startAnnualPreview(account, range.value, signal)
+      if (signal.aborted) return
+      preview.value = result
+      if (result.status === 'completed') selectTop()
+      else if (result.status === 'failed') previewError.value = result.error || '无法统计会话发言。'
+      else timer = setTimeout(() => void read(result.id), 1000)
+    } catch (error) {
+      if (!signal.aborted) previewError.value = error instanceof Error ? error.message : String(error)
+    }
+  }
+  await read()
+}
+
+async function submit() {
+  if (!canSubmit.value || !preview.value) return
+  const controller = submission = new AbortController()
+  submitting.value = true
+  submitError.value = ''
+  try {
+    const ids = sessions.value.filter(row => selected.value.has(row.id)).map(row => row.id)
+    const result = await startAnnualExport(props.accountRef, preview.value.id, ids, controller.signal)
+    if (!controller.signal.aborted) submitted.value = result
+  } catch (error) {
+    if (!controller.signal.aborted) submitError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (!controller.signal.aborted) submitting.value = false
+  }
+}
+
+watch([search, onlySelected], () => { page.value = 0 }, { flush: 'sync' })
+watch(pages, count => { page.value = Math.min(page.value, count - 1) }, { flush: 'sync' })
+watch(() => props.accountRef, () => {
+  submission?.abort()
+  submitted.value = undefined
+  submitting.value = false
+}, { flush: 'sync' })
+watch([() => props.accountRef, range], refreshPreview, { immediate: true, flush: 'sync' })
+onUnmounted(() => { stopPreview(); submission?.abort() })
+</script>
+
+<template>
+  <div class="annual-layout">
+    <section class="console-panel" aria-labelledby="annual-scope">
+      <div class="line">
+        <h2 id="annual-scope">选择会话</h2>
+        <select v-model="range" aria-label="导出时间范围" :disabled="submitting">
+          <option v-for="n in currentYear - 2010" :key="n" :value="currentYear - n + 1">{{ currentYear - n + 1 }} 年</option>
+          <option value="last365">最近 365 天</option>
+        </select>
+      </div>
+      <p class="muted">按北京时间统计所选范围内的本人发言。默认勾选本人发言数最多的 50 个会话。</p>
+      <p v-if="preview?.scope" class="muted">{{ preview.scope }}</p>
+      <template v-if="pending">
+        <p class="progress-label" role="status">{{ preview?.status === 'running' ? '正在统计本人发言' : '等待统计本人发言' }}
+          <span v-if="preview?.total"> · 已查 {{ format.format(preview.checked) }} / {{ format.format(preview.total) }} 个会话</span>
+        </p>
+        <progress v-if="preview?.total" :max="preview.total" :value="preview.checked" aria-label="统计会话进度" />
+      </template>
+      <p v-else-if="previewError" class="error" role="alert">{{ previewError }}
+        <button class="link" type="button" @click="refreshPreview">重新统计</button>
+      </p>
+      <p v-else-if="!sessions.length" class="muted">这段时间没有查到可导出的会话。
+        <button class="link" type="button" @click="refreshPreview">重新统计</button>
+      </p>
+      <fieldset v-else :disabled="submitting">
+        <div class="line controls">
+          <span aria-live="polite">已选 <strong>{{ format.format(selected.size) }}</strong> / {{ format.format(sessions.length) }} 个会话</span>
+          <span class="line">
+            <button class="link" type="button" @click="refreshPreview">重新统计</button>
+            <button class="link" type="button" @click="selectTop">重选前 50 个</button>
+            <button class="link" type="button" :disabled="!selected.size" @click="selected.clear()">清空</button>
+          </span>
+        </div>
+        <div class="line filter">
+          <input v-model="search" type="search" placeholder="查找会话名或 ID" aria-label="查找会话名或 ID">
+          <label><input v-model="onlySelected" type="checkbox"> 仅看已选</label>
+        </div>
+        <div class="line table-heading" aria-hidden="true">
+          <span>会话 · {{ format.format(matching.length) }} 个</span><span>本人发言数 ↓</span>
+        </div>
+        <div class="sessions">
+          <label v-for="item in visible" :key="item.id" class="session">
+            <input type="checkbox" :checked="selected.has(item.id)" :disabled="!item.count"
+              @change="choose(item.id, ($event.target as HTMLInputElement).checked)">
+            <span class="conversation">{{ item.name || item.id }}<small>{{ item.kind === 'group' ? '群聊' : '单聊' }} · {{ item.id }}</small></span>
+            <strong>{{ format.format(item.count) }}</strong>
+          </label>
+          <p v-if="!visible.length" class="muted">没有符合条件的会话。</p>
+        </div>
+        <div v-if="pages > 1" class="line pagination">
+          <button class="link" type="button" :disabled="page === 0" @click="page--">上一页</button>
+          <span>第 {{ page + 1 }} / {{ pages }} 页</span>
+          <button class="link" type="button" :disabled="page >= pages - 1" @click="page++">下一页</button>
+        </div>
+      </fieldset>
+      <div class="submit">
+        <p class="muted">从每个会话的最后一次本人发言向前取对话，补入引用原文及上下文。本人发言数用于排序，导出的消息数以实际写入为准。</p>
+        <a-button type="primary" :loading="submitting" :disabled="!canSubmit" @click="submit">导出 TXT</a-button>
+        <p v-if="submitError" class="error" role="alert">{{ submitError }}</p>
+      </div>
+    </section>
+    <AnnualExportJobs :key="accountRef" :account-ref="accountRef" :submitted="submitted" />
+  </div>
+</template>
+
+<style scoped>
+.annual-layout { display: grid; gap: 16px; align-items: start; }
+@container (min-width: 740px) {
+  .annual-layout { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+}
+h2 { margin: 0; }
+.line { display: flex; align-items: center; justify-content: space-between; gap: 6px 12px; flex-wrap: wrap; }
+fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+.filter { margin-block: 12px; }
+.filter input[type=search] { min-width: 120px; flex: 1; }
+select, input[type=search] { color: inherit; font: inherit; padding: 7px 10px; border: 1px solid var(--console-border); background: var(--console-surface, white); border-radius: 6px; }
+.filter label, .table-heading, .pagination { color: var(--console-muted); font-size: 13px; }
+.table-heading { padding: 0 6px 7px; }
+.sessions { border-block: 1px solid var(--console-border); }
+.session { min-width: 0; display: flex; gap: 12px; align-items: center; padding: 8px 6px; cursor: pointer; }
+.session:hover { background: var(--console-hover); }
+.session + .session { border-top: 1px solid var(--console-hover); }
+.conversation { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.conversation small { display: block; font-size: 11px; color: var(--console-muted); }
+input[type=checkbox] { accent-color: var(--console-accent); }
+.session strong, .progress-label, .pagination { font-variant-numeric: tabular-nums; }
+.pagination { margin-top: 12px; }
+.submit { margin-top: 18px; }
+progress { width: 100%; accent-color: var(--console-accent); }
+</style>

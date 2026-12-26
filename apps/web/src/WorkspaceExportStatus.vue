@@ -54,6 +54,7 @@ async function cancel() {
           {{ percentage === 100 ? '正在打包 ZIP' : '正在整理动态与图片' }} · 已处理 {{ count }}<template v-if="total !== undefined"> / {{ total }}</template> 条动态
         </template>
         <template v-else-if="total === undefined && moments">已处理 {{ count }} 条动态</template>
+        <template v-else-if="job.format === 'folder'">已写入 {{ count }} 条消息</template>
         <template v-else-if="total === undefined">正在统计消息总数</template>
         <template v-else>
           已处理 {{ count }} / {{ total }} {{ unit }} · {{ percentage }}%
@@ -92,12 +93,13 @@ async function cancel() {
     </p>
     <a-button v-if="canCancelChatExport(job)" html-type="button" size="small" :loading="cancelling" @click="cancel">取消导出</a-button>
     <template v-if="job.status === 'completed'">
-      <a v-if="!isDshWorkbench" :href="exportDownloadUrl(job, accountRef)" download>下载 {{ fileType.label }}</a>
+      <WorkspaceExportSave v-if="job.format === 'folder'" :job-id="job.id" :account-ref="accountRef" :format="job.format" />
+      <a v-else-if="!isDshWorkbench" :href="exportDownloadUrl(job, accountRef)" download>下载 {{ fileType.label }}</a>
       <WorkspaceExportSave v-else-if="hasDshFileSave || !showDownloadGuidance"
         :job-id="job.id" :account-ref="accountRef" :format="job.format" />
       <p v-else class="download-guidance">{{ dshExportGuidance }}</p>
       <p v-if="momentsHtml">解压后打开 total.html 浏览全部动态。</p>
-      <p v-else-if="job.format === 'html'">解压后打开 index.html 即可离线浏览。</p>
+      <p v-else-if="job.format === 'html' && job.kind !== 'annual'">解压后打开 index.html 即可离线浏览。</p>
     </template>
   </div>
   <a-alert v-if="cancelError" type="error" role="alert">{{ cancelError }}

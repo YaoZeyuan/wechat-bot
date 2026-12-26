@@ -1,7 +1,7 @@
 import { shallowReactive } from 'vue'
-import { requestDshFileSave } from './dshWorkbench'
+import { requestDshFileSave, type DshSaveResult } from './dshWorkbench'
 
-type SaveProgress = { status: 'pending' | 'saved' | 'cancelled' } | { status: 'failed'; detail: string }
+type SaveProgress = DshSaveResult | { status: 'pending' } | { status: 'failed'; detail: string }
 
 const recentSaves = shallowReactive(new Map<string, SaveProgress>())
 
@@ -21,7 +21,7 @@ export async function saveWorkspaceFile(id: string, accountRef: string) {
   }
   recentSaves.set(key, { status: 'pending' })
   try {
-    recentSaves.set(key, { status: await requestDshFileSave(id, accountRef) })
+    recentSaves.set(key, await requestDshFileSave(id, accountRef))
   } catch (error) {
     recentSaves.set(key, {
       status: 'failed',

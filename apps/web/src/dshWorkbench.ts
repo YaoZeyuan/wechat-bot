@@ -45,7 +45,9 @@ export function initializeDshWorkbench() {
   }
 }
 
-export async function requestDshFileSave(id: string, accountRef: string): Promise<'saved' | 'cancelled'> {
+export type DshSaveResult = { status: 'saved'; path?: string } | { status: 'cancelled' }
+
+export async function requestDshFileSave(id: string, accountRef: string): Promise<DshSaveResult> {
   if (!saveGrant) throw new Error('当前页面无法打开 DSH 保存窗口。')
   if (!/^[a-f0-9]{32}$/.test(id) || !/^[a-f0-9]{24}$/.test(accountRef)) throw new Error('导出任务信息不完整。')
   const response = await fetch('/api/reader/exports/native-save', {
@@ -55,7 +57,10 @@ export async function requestDshFileSave(id: string, accountRef: string): Promis
     body: JSON.stringify({ id, account_ref: accountRef }),
   })
   const result = await response.json().catch(() => null)
-  if (response.ok && (result?.status === 'saved' || result?.status === 'cancelled')) return result.status
+  if (response.ok && result?.status === 'saved') {
+    return typeof result.path === 'string' && result.path ? { status: 'saved', path: result.path } : { status: 'saved' }
+  }
+  if (response.ok && result?.status === 'cancelled') return { status: 'cancelled' }
   throw new Error(typeof result?.detail === 'string' ? result.detail : '暂时无法打开 DSH 保存窗口。')
 }
 

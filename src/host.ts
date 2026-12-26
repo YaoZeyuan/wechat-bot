@@ -3,7 +3,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findExport, sendExport } from './download.js'
+import { findExport, findFolderExport, sendExport } from './download.js'
+import { copyExportFolder, isSaveDirectory } from './folder-save.js'
 import { WorkbenchService } from './service.js'
 import { AgentRuns } from '../dist/agent/runs.js'
 import { letterModel, letterModelName } from '../dist/agent/letter.js'
@@ -80,18 +81,19 @@ async function readControl(request: IncomingMessage, maxBytes = MAX_BODY_BYTES):
 }
 
 async function nativeSaveControl(action: string, service: Service, request: IncomingMessage, response: ServerResponse) {
-  const body = await readControl(request)
+  const body = await readControl(request, action === 'result' ? 16 * 1024 : MAX_BODY_BYTES)
   const bridge = service.nativeSave?.()
   if (action === 'claim') {
-    const pending = bridge?.claim()
     const url = service.status().url
+    const pending = url && bridge?.claim()
     if (!bridge || !pending || !url) return json(response, 200, { request: null })
     const controller = new AbortController()
     const close = () => controller.abort()
     response.once('close', close)
     try {
-      const { item } = await findExport(url, pending.id, controller.signal)
+      const { account, item } = await findExport(url, pending.id, controller.signal)
       if (service.nativeSave?.() === bridge && bridge.isClaimed(pending.requestId)) {
+        bridge.bind(pending.requestId, item.format === 'folder' ? account : undefined)
         return json(response, 200, { request: { requestId: pending.requestId, item } })
       }
       bridge.finish(pending.requestId, 'cancelled')
@@ -105,12 +107,42 @@ async function nativeSaveControl(action: string, service: Service, request: Inco
   }
   if (!bridge) throw httpError(409, '请先启动微信工作台')
   if (action === 'session') return json(response, 200, { grant: bridge.grant, url: service.status().url })
-  const { requestId, status } = body
+  const { requestId, status, directory, reason } = body
   if (typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId)
     || (status !== 'saved' && status !== 'cancelled' && status !== 'failed')) {
     throw httpError(400, '无效的文件保存结果')
   }
-  if (!bridge.finish(requestId, status)) throw httpError(404, '文件保存请求已结束')
+  if (directory === undefined) {
+    if (!bridge.finishSelection(requestId, status, status === 'failed' && reason === 'directory-unavailable' ? reason : undefined)) {
+      throw httpError(404, '文件保存请求已结束')
+    }
+    return json(response, 200, { ok: true })
+  }
+  if (status !== 'saved' || !isSaveDirectory(directory)) throw httpError(400, '无效的保存目录')
+  const folder = bridge.beginFolderCopy(requestId)
+  if (!folder) throw httpError(404, '文件夹保存请求已结束')
+  const controller = new AbortController()
+  const close = () => controller.abort()
+  const url = service.status().url
+  const check = () => {
+    if (!url || service.status().url !== url || service.nativeSave?.() !== bridge
+        || !bridge.isClaimed(requestId) || controller.signal.aborted) {
+      throw httpError(409, '文件夹保存请求已取消')
+    }
+  }
+  response.once('close', close)
+  if (response.destroyed) close()
+  try {
+    check()
+    const source = await findFolderExport(url!, folder.account, folder.id, bridge.grant, controller.signal)
+    const path = await copyExportFolder(source, directory, check)
+    bridge.finish(requestId, 'saved', { path })
+  } catch {
+    bridge.finish(requestId, 'failed')
+  } finally {
+    response.off('close', close)
+  }
+  if (response.destroyed) return
   return json(response, 200, { ok: true })
 }
 

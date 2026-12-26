@@ -303,30 +303,38 @@ test('select all and clear act across filtered pages and both invalidate the sam
   assert.equal(page.canStart.value, false)
 })
 
-test('the current letter is initially selected and its progress is one click away from an old letter', async t => {
+test('annual export opens first and historical letter requests only start when opening the archive', async t => {
   const mine = vue.ref({ account_ref: account })
   const items = [{ id: 'old', status: 'completed' }, { id, status: 'running' }]
-  const page = component(t, 'YearEndLetter.vue', {}, async () => ({ items }),
-    '{current,active,refresh,showProgress}', {
+  const actions = []
+  const page = component(t, 'YearEndLetter.vue', {}, async (_, action) => { actions.push(action); return { items } },
+    '{current,active,refresh,view}', {
       './readerContext': { selectedReaderAccount: mine, readerContextError: vue.ref('') },
     })
   await tick()
+  assert.equal(page.view.value, 'annual')
+  assert.deepEqual(actions, [])
+  page.view.value = 'archive'
+  await tick()
+  assert.deepEqual(actions, ['list'])
   assert.equal(page.current.value.id, id)
   page.active.value = 'old'
   await page.refresh()
   assert.equal(page.current.value.id, 'old')
-  page.showProgress()
+  page.view.value = 'annual'
+  await page.refresh()
   await tick()
-  assert.equal(page.current.value.id, id)
+  assert.deepEqual(actions, ['list', 'list'])
 })
 
 test('switching the selected account clears the prior letter immediately and ignores late data', async t => {
   const mine = vue.ref({ account_ref: account })
   const replies = []
   const request = async () => new Promise(resolve => replies.push(resolve))
-  const page = component(t, 'YearEndLetter.vue', {}, request, '{current,tasks}', {
+  const page = component(t, 'YearEndLetter.vue', {}, request, '{current,tasks,view}', {
     './readerContext': { selectedReaderAccount: mine, readerContextError: vue.ref('') },
   })
+  page.view.value = 'archive'
   mine.value = { account_ref: 'd'.repeat(24) }
   replies[1]({ items: [{ id, status: 'completed' }] })
   await tick()
@@ -336,6 +344,147 @@ test('switching the selected account clears the prior letter immediately and ign
   mine.value = null
   assert.equal(page.current.value, undefined)
   assert.equal(page.tasks.value.length, 0)
+})
+
+test('historical letter controls cannot start or pause a model turn', async t => {
+  const calls = []
+  const page = component(t, 'LetterReading.vue', { accountRef: account, task: { id, status: 'paused' }, readOnly: true },
+    async (...args) => calls.push(args), '{control}')
+  await page.control('resume')
+  await page.control('pause')
+  assert.deepEqual(calls, [])
+})
+
+test('annual export submits the exact preview and selected session list to the local endpoints', async () => {
+  const calls = []
+  const api = load('annualExport.ts', {
+    './workspaceExports': {
+      async exportResponse(url, options) {
+        calls.push({ url, options })
+        return { json: async () => ({ id }) }
+      },
+    },
+  })
+  const { signal } = new AbortController()
+  await api.startAnnualPreview(account, 2026, signal)
+  await api.startAnnualPreview(account, 'last365', signal)
+  await api.getAnnualPreview(account, id, signal)
+  await api.startAnnualExport(account, id, ['alice', 'example@chatroom'], signal)
+  assert.deepEqual(calls.map(({ url, options }) => [url, options.method, options.body && JSON.parse(options.body), options.signal]), [
+    ['annual/preview', 'POST', { account_ref: account, year: 2026 }, signal],
+    ['annual/preview', 'POST', { account_ref: account, range: 'last365' }, signal],
+    ['annual/preview/' + id + '?account_ref=' + account, undefined, undefined, signal],
+    ['annual', 'POST', { account_ref: account, preview_id: id, session_ids: ['alice', 'example@chatroom'] }, signal],
+  ])
+})
+
+test('annual session ranking defaults to the first 50 and keeps selections across filtering and pages until range changes', async t => {
+  const scans = []
+  const exports = []
+  const sessions = Array.from({ length: 63 }, (_, i) => ({
+    id: 'sample-' + i, name: '会话 ' + i, kind: i % 2 ? 'private' : 'group', count: 63 - i,
+  }))
+  const props = vue.reactive({ accountRef: account })
+  const stub = {
+    startAnnualPreview: (account, range, signal) => new Promise(resolve => scans.push({ account, range, signal, resolve })),
+    startAnnualExport: async (...args) => { exports.push(args); return { id: 'finished' } },
+  }
+  const page = component(t, 'AnnualExport.vue', props, undefined,
+    '{currentYear,range,preview,search,onlySelected,page,visible,selected,selectTop,choose,submit,submitted}', { './annualExport': stub })
+  assert.equal(scans[0].range, page.currentYear)
+  scans[0].resolve({ id, status: 'completed', sessions })
+  await tick()
+  assert.deepEqual([...page.selected.value], sessions.slice(0, 50).map(item => item.id))
+  page.page.value = 2
+  assert.equal(page.visible.value[0].id, 'sample-50')
+  page.choose('sample-50', true)
+  page.search.value = '会话 2'
+  assert.equal(page.page.value, 0)
+  assert.equal(page.visible.value[0].id, 'sample-2')
+  page.choose('sample-2', false)
+  page.onlySelected.value = true
+  assert.ok(!page.visible.value.some(item => item.id === 'sample-2'))
+  assert.equal(page.selected.value.has('sample-50'), true)
+  await page.submit()
+  const scope = sessions.slice(0, 51).filter(item => item.id !== 'sample-2').map(item => item.id)
+  assert.deepEqual(exports[0].slice(0, 3), [account, id, scope])
+  assert.equal(page.submitted.value.id, 'finished')
+  page.selectTop()
+  assert.equal(page.selected.value.has('sample-50'), false)
+  assert.equal(page.selected.value.has('sample-2'), true)
+  page.range.value = page.currentYear - 1
+  assert.equal(page.selected.value.size, 0)
+  assert.equal(page.search.value, '')
+  assert.equal(page.onlySelected.value, false)
+  page.range.value = 'last365'
+  assert.equal(scans[1].signal.aborted, true)
+  scans[2].resolve({ status: 'completed', id: 'last', sessions: sessions.slice(-2) })
+  scans[1].resolve({ status: 'completed', id: 'stale', sessions })
+  await tick()
+  assert.equal(page.preview.value.id, 'last')
+  assert.equal(page.selected.value.size, 2)
+  props.accountRef = 'c'.repeat(24)
+  assert.equal(scans[2].signal.aborted, true)
+  assert.equal(scans[3].account, props.accountRef)
+  assert.equal(page.submitted.value, undefined)
+  assert.equal(page.selected.value.size, 0)
+})
+
+test('the annual preview polls while counting, preserves the status and defaults after the final page', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const responses = [{ id, status: 'running', checked: 3, total: 51 }, {
+    id, status: 'completed', checked: 51, total: 51,
+    sessions: [{ id: 'room', name: '测试群', kind: 'group', count: 3 }],
+  }]
+  const requests = []
+  const stub = {
+    startAnnualPreview: async () => ({ id, status: 'running', checked: 0, total: 0 }),
+    getAnnualPreview: async (...args) => { requests.push(args); return responses.shift() },
+  }
+  const page = component(t, 'AnnualExport.vue', { accountRef: account }, undefined,
+    '{preview,pending,canSubmit,selected}', { './annualExport': stub })
+  await tick()
+  assert.equal(page.pending.value, true)
+  assert.equal(page.canSubmit.value, false)
+  t.mock.timers.tick(1000)
+  await tick()
+  assert.deepEqual(requests[0].slice(0, 2), [account, id])
+  assert.equal(page.preview.value.checked, 3)
+  assert.equal(page.canSubmit.value, false)
+  t.mock.timers.tick(1000)
+  await tick()
+  assert.equal(page.pending.value, false)
+  assert.equal(page.canSubmit.value, true)
+  assert.deepEqual([...page.selected.value], ['room'])
+})
+
+test('annual progress selects the new job, ignores other export kinds and updates a cancellation', async t => {
+  const queries = []
+  const cancelled = []
+  const jobs = vue.reactive({ accountRef: account, submitted: undefined })
+  const stub = {
+    listChatExports: (account, signal) => new Promise(resolve => queries.push({ account, signal, resolve })),
+    isChatExportPending: () => false,
+    canCancelChatExport: job => job.status === 'running',
+    cancelChatExport: async (id, account) => { cancelled.push([id, account]); return { id, kind: 'annual', status: 'cancelled', count: 1000 } },
+  }
+  const page = component(t, 'AnnualExportJobs.vue', jobs, undefined,
+    '{current,jobs,cancel}', { './workspaceExports': stub })
+  const finished = { id: 'first', kind: 'annual', status: 'completed', count: 50 }
+  queries[0].resolve([{ id: 'chat', kind: 'chat' }, finished])
+  await tick()
+  assert.deepEqual(page.jobs.value.map(item => item.id), ['first'])
+  jobs.submitted = { id, kind: 'annual', status: 'running', processed_sessions: 10, total_sessions: 50, count: 1000 }
+  await tick()
+  assert.equal(page.current.value.count, 1000)
+  assert.equal(page.current.value.id, id)
+  await page.cancel()
+  assert.equal(queries[1].signal.aborted, true)
+  assert.deepEqual(cancelled, [[id, account]])
+  assert.equal(page.current.value.status, 'cancelled')
+  queries[1].resolve([finished, jobs.submitted])
+  await tick()
+  assert.equal(page.current.value.status, 'cancelled')
 })
 
 test('journal opens at the newest entries and preserves an expanded page while writing', async t => {

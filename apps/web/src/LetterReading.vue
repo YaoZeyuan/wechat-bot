@@ -5,7 +5,7 @@ import LetterJournal from './LetterJournal.vue'
 import LetterSources from './LetterSources.vue'
 import LetterCoverage from './LetterCoverage.vue'
 
-const props = defineProps<{ accountRef: string; task: LetterTask }>()
+const props = defineProps<{ accountRef: string; task: LetterTask; readOnly?: boolean }>()
 const emit = defineEmits<{ refresh: [] }>()
 const selected = ref<'trace' | 'note' | 'letter'>(props.task.status === 'completed' ? 'letter' : 'trace')
 const tabs = { letter: '信', note: '笔记与草稿', trace: '运行轨迹' } as const
@@ -47,7 +47,7 @@ const count = (n: number) => n.toLocaleString('zh-CN')
 
 onUnmounted(() => life.abort())
 async function control(action: 'pause' | 'resume') {
-  if (pending.value) return
+  if (pending.value || props.readOnly) return
   pending.value = true
   failure.value = ''
   try {
@@ -83,12 +83,15 @@ watch(() => props.task.status, status => {
       <h2>{{ task.year }} 年的信</h2>
       <span class="badge" :class="task.status === 'failed' ? 'warn' : 'ok'">{{ letterStatus[task.status] }}</span>
       <span>{{ task.stage }}</span>
-      <a-button v-if="task.status === 'running'" :loading="pending" @click="control('pause')">暂停</a-button>
-      <a-button v-else-if="task.status !== 'completed'" type="primary" :loading="pending" @click="control('resume')">{{ resumeText }}</a-button>
+      <template v-if="!readOnly">
+        <a-button v-if="task.status === 'running'" :loading="pending" @click="control('pause')">暂停</a-button>
+        <a-button v-else-if="task.status !== 'completed'" type="primary" :loading="pending" @click="control('resume')">{{ resumeText }}</a-button>
+      </template>
     </div>
     <p class="muted">{{ task.model }} · {{ dateTime(task.startedAt) }} 启动 · {{ dateTime(task.updatedAt) }} 更新</p>
     <p v-if="task.error" class="error" role="alert">{{ task.error }}</p>
-    <p v-if="recheck && task.status !== 'running'" class="attention" role="status">还有 {{ count(task.queue!.failed) }} 个会话待补查。展开下方「资料覆盖和缺口」查看原因，继续后将保留已查完的会话，补查成功后再写信。</p>
+    <p v-if="readOnly && (task.status === 'paused' || task.status === 'failed')" class="muted">可查阅已保存的笔记、执行记录和资料缺口。</p>
+    <p v-else-if="recheck && task.status !== 'running'" class="attention" role="status">还有 {{ count(task.queue!.failed) }} 个会话待补查。展开下方「资料覆盖和缺口」查看原因，继续后将保留已查完的会话，补查成功后再写信。</p>
     <p v-else-if="task.status === 'paused' || task.status === 'failed'" class="muted">进度已保存在本机。请核对电脑微信读取账号和 DSH 模型，从上次进度继续。</p>
     <p v-if="failure" class="error" role="alert">{{ failure }} <button v-if="task.status === 'completed'" class="link" @click="loadLetter">重读来信</button></p>
     <div class="stats">
@@ -143,7 +146,7 @@ watch(() => props.task.status, status => {
     </div>
     <progress v-if="progress.total" :max="progress.total" :value="progress.done" :aria-label="progress.label" />
     <p v-if="scanning" class="muted">进度条按查到最后一页的会话计数。大群还在翻页时，已查候选记录会先增加。</p>
-    <p v-if="oldLetter" class="muted">旧版记录只保留了汇总数据。若要重新查完所选会话，点「写一封新信」并重新核对范围和模型。这封信和原来的运行轨迹仍可回看。</p>
+    <p v-if="oldLetter" class="muted">这封旧信的资料覆盖只保留了汇总数据。信稿和原来的运行轨迹仍可回看。</p>
     <details class="coverage" @toggle="coverageOpen = ($event.target as HTMLDetailsElement).open">
       <summary>资料覆盖和缺口 · {{ task.months.length }} 个月有记录<span v-if="task.sampled"> · 精选阅读</span><span v-if="task.gaps.length"> · {{ task.gaps.length }} 项提示</span></summary>
       <p class="muted">纳入 {{ count(task.scopeCount) }} 个会话，排除 {{ count(task.excludedCount) }} 个。已查完 {{ count(task.queue?.succeeded ?? task.scannedSessions) }} 个会话。</p>

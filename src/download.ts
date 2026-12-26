@@ -1,4 +1,5 @@
 import { get, type IncomingMessage, type ServerResponse } from 'node:http'
+import { basename, dirname, isAbsolute } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 
 const META_TIMEOUT_MS = 8_000
@@ -13,13 +14,14 @@ const FILE_TYPES = {
 } as const
 
 type ExportFormat = keyof typeof FILE_TYPES
-type ExportItem = {
+type FileExportItem = {
   id: string
   title: string
   format: ExportFormat
   extension: typeof FILE_TYPES[ExportFormat]['extension']
   filename?: string
 }
+type ExportItem = FileExportItem | { id: string; title: string; format: 'folder' }
 
 function unavailable(status: number, message: string) {
   return Object.assign(new Error(message), { status })
@@ -35,11 +37,11 @@ function object(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-async function workbenchGet(origin: string, path: string, signal: AbortSignal) {
+async function workbenchGet(origin: string, path: string, signal: AbortSignal, headers?: Record<string, string>) {
   try {
     return await new Promise<IncomingMessage>((resolve, reject) => {
       const request = get(new URL(path, origin), {
-        agent: false, signal, headers: { 'Accept-Encoding': 'identity' },
+        agent: false, signal, headers: { 'Accept-Encoding': 'identity', ...headers },
       }, resolve)
       request.once('error', reject)
     })
@@ -51,9 +53,9 @@ async function workbenchGet(origin: string, path: string, signal: AbortSignal) {
   }
 }
 
-async function readMetadata(origin: string, path: string, signal?: AbortSignal): Promise<unknown> {
+async function readMetadata(origin: string, path: string, signal?: AbortSignal, headers?: Record<string, string>): Promise<unknown> {
   const timeout = AbortSignal.timeout(META_TIMEOUT_MS)
-  const upstream = await workbenchGet(origin, path, signal ? AbortSignal.any([signal, timeout]) : timeout)
+  const upstream = await workbenchGet(origin, path, signal ? AbortSignal.any([signal, timeout]) : timeout, headers)
   if (upstream.statusCode !== 200 || !upstream.headers['content-type']?.startsWith('application/json')) {
     upstream.destroy()
     if (upstream.statusCode === 404) throw unavailable(404, '找不到当前账号的导出任务。')
@@ -87,19 +89,23 @@ async function selectedAccount(origin: string, signal?: AbortSignal) {
   return undefined
 }
 
-function exportPath(account: string, jobId: string, extension?: ExportItem['extension']) {
+function exportPath(account: string, jobId: string, extension?: FileExportItem['extension'] | 'folder') {
   const file = extension === undefined ? '' : '/' + extension
   return '/api/reader/exports/chat/' + jobId + file + '?' + new URLSearchParams({ account_ref: account })
 }
 
 function completedItem(value: unknown): ExportItem | undefined {
   if (!object(value) || typeof value.id !== 'string' || !JOB.test(value.id)
-      || value.status !== 'completed' || typeof value.format !== 'string' || !Object.hasOwn(FILE_TYPES, value.format)) {
+      || value.status !== 'completed' || typeof value.format !== 'string') {
     return undefined
   }
+  const title = typeof value.session_name === 'string' ? value.session_name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
+  if (value.format === 'folder' && value.kind === 'annual') {
+    return { id: value.id, title: title.slice(0, 120) || '岁末来信聊天文本', format: 'folder' }
+  }
+  if (!Object.hasOwn(FILE_TYPES, value.format)) return undefined
   const format = value.format as ExportFormat
   const { extension } = FILE_TYPES[format]
-  const title = typeof value.session_name === 'string' ? value.session_name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : ''
   const name = value.download_name
   const hasName = format === 'csv' || (value.kind === 'moments' && (format === 'html' || format === 'markdown'))
   const filename = hasName && typeof name === 'string' && name.length <= 255 && name.length > extension.length + 1
@@ -117,6 +123,24 @@ export async function findExport(origin: string, id: string, signal?: AbortSigna
   return { account, item }
 }
 
+export async function findFolderExport(origin: string, account: string, id: string, grant: string, signal: AbortSignal) {
+  const base = workbenchOrigin(origin)
+  if (!JOB.test(id) || account !== await selectedAccount(base, signal)) {
+    throw unavailable(409, '当前读取账号已变更，请刷新导出列表。')
+  }
+  const source = await readMetadata(base, exportPath(account, id, 'folder'), signal, { 'X-Wechat-Workbench-Grant': grant })
+  if (!object(source) || source.id !== id || typeof source.path !== 'string' || !isAbsolute(source.path)
+      || basename(source.path) !== 'wechat-annual' || !new RegExp('^\\d{8}-' + id + '$').test(basename(dirname(source.path)))
+      || basename(dirname(dirname(source.path))) !== 'exports') {
+    throw unavailable(502, '无法读取微信工作台的导出文件夹。')
+  }
+  if (typeof source.filename !== 'string' || !/^岁末来信聊天文本-[^<>:"/\\|?*\p{Cc}]{1,100}$/u.test(source.filename)
+      || /[. ]$/.test(source.filename)) {
+    throw unavailable(502, '微信工作台返回了无效的导出文件夹名称。')
+  }
+  return { path: source.path, filename: source.filename }
+}
+
 export async function sendExport(origin: string, id: string, request: IncomingMessage, response: ServerResponse): Promise<void> {
   if (request.method !== 'GET') throw unavailable(405, '请使用下载入口领取导出文件。')
   const base = workbenchOrigin(origin)
@@ -126,6 +150,7 @@ export async function sendExport(origin: string, id: string, request: IncomingMe
   if (response.destroyed) cancel()
   try {
     const { account, item } = await findExport(base, id, controller.signal)
+    if (item.format === 'folder') throw unavailable(404, '请通过 DSH 保存导出文件夹。')
 
     const timer = setTimeout(() => controller.abort(new DOMException('Download headers timed out', 'TimeoutError')), META_TIMEOUT_MS)
     timer.unref()

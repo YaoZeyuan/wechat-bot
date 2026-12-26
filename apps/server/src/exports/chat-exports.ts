@@ -1,17 +1,18 @@
 import {
-  Body, Controller, Get, Headers, HttpCode, Inject, Injectable, Param, Post, Query, Res,
+  Body, Controller, Get, Header, Headers, HttpCode, Inject, Injectable, Param, Post, Query, Res,
   type OnApplicationShutdown,
 } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker } from 'node:worker_threads'
 import type { Response } from 'express'
 import { ReaderState } from '../reader/reader-state.js'
 import { serverSettings, type ServerSettings } from '../shared/server-settings.js'
-import { boundedText, ReaderError, record } from '../shared/input.js'
+import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
 import type { ChatExportStep, ChatWorkerInput } from './chat-export-worker.js'
+import type { AnnualBounds, AnnualSession, AnnualWorkerInput } from './annual-export-worker.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { requestNativeSave, requireNativeSaveGrant } from './native-save.js'
 
@@ -24,10 +25,15 @@ type Job = {
   startSeconds?: number; endSeconds?: number; error?: string; path?: string; request_id?: string
   first_date?: string; last_date?: string
   image_progress?: object
-} & ({ kind: 'chat' | 'moments'; format: Format } | { kind: 'roster'; format: 'csv'; download_name: string })
+  processed_sessions?: number; total_sessions?: number; current_session?: string
+  annual_bounds?: AnnualBounds; annual_sessions?: AnnualSession[]
+} & ({ kind: 'chat' | 'moments'; format: Format }
+  | { kind: 'annual'; format: 'folder' | 'html' }
+  | { kind: 'roster'; format: 'csv'; download_name: string })
 type WorkerResult = {
   type: 'progress' | 'complete' | 'error'; count?: number; total_count?: number; missing_media?: number; image_progress?: object
   first_date?: string; last_date?: string; message?: string
+  processed_sessions?: number; total_sessions?: number; current_session?: string
 }
 const CHAT_EXPORT_STEPS: Record<ChatExportStep['step'], string> = {
   prepare: '准备导出工作线程',
@@ -46,7 +52,8 @@ const MOMENTS_PHASES = {
 const ROOT = 'exports'
 const DATE = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 const units = { day: 0, week: 0, month: 1, quarter: 3, halfyear: 6, year: 12 } as const
-const FILES: Record<Job['format'], { mime: string; extension: string }> = {
+type FileFormat = Exclude<Job['format'], 'folder'>
+const FILES: Record<FileFormat, { mime: string; extension: string }> = {
   txt: { mime: 'text/plain; charset=utf-8', extension: 'txt' },
   html: { mime: 'application/zip', extension: 'zip' },
   markdown: { mime: 'text/markdown; charset=utf-8', extension: 'md' },
@@ -104,10 +111,41 @@ export function exportScope(request: Record<string, unknown>, moments: boolean, 
   }
 }
 
+type AnnualPreview = {
+  id: string; account: string; scope: string; bounds: AnnualBounds; started: number
+  status: 'queued' | 'running' | 'completed' | 'failed'
+  checked: number; total: number; sessions?: AnnualSession[]; error?: string
+}
+type AnnualPreviewResult =
+  | { type: 'progress'; checked: number; total: number }
+  | { type: 'complete'; sessions: AnnualSession[]; checked: number; total: number }
+  | { type: 'error'; message?: string }
+
+export function annualExportScope(input: Record<string, unknown>, now = Date.now()) {
+  const today = DATE.format(now)
+  const day = date(today)
+  const lastYear = Number(today.slice(0, 4))
+  const rolling = input.range === 'last365'
+  if (input.range != null && !rolling) throw new ReaderError(422, '请核对年度导出范围')
+  const year = rolling ? undefined : boundedInt(input.year ?? lastYear, '年份', 2011, lastYear)
+  const firstDay = year == null ? day - 364 * 86_400_000 : Date.UTC(year, 0, 1)
+  const lastDay = year == null || year === lastYear ? day : Date.UTC(year, 11, 31)
+  const start = firstDay - 8 * 3_600_000
+  const end = Math.min(lastDay + 16 * 3_600_000, Math.floor(now / 1000) * 1000 + 1000)
+  const dateLabel = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+  return { bounds: { start, end }, scope: '北京时间 ' + dateLabel(firstDay) + ' 至 ' + dateLabel(lastDay) }
+}
+
+function visiblePreview(preview: AnnualPreview) {
+  const { id, status, checked, total, sessions, error, scope } = preview
+  return { id, status, checked, total, sessions, error, scope }
+}
+
 function visibleJob(job: Job, owner?: () => string) {
-  const { account_ref, startSeconds, endSeconds, ...result } = job
+  const { account_ref, startSeconds, endSeconds, annual_bounds, annual_sessions, path, ...result } = job
   const name = owner && momentsDownloadName(job, owner)
-  return { ...result, ...(name ? { download_name: name } : {}), can_cancel: job.status === 'queued' || job.status === 'running' }
+  return { ...result, ...(path && job.format !== 'folder' ? { path } : {}),
+    ...(name ? { download_name: name } : {}), can_cancel: job.status === 'queued' || job.status === 'running' }
 }
 
 function allowedChild(root: string, path: string) {
@@ -138,7 +176,7 @@ function momentsDownloadName(job: Job, owner: () => string) {
   return `${owner()}-朋友圈记录-${dates}-共${job.count}条.${FILES[job.format].extension}`
 }
 
-function filenameHeader(name: string, kind: Job['kind'], format: Job['format']) {
+function filenameHeader(name: string, kind: Job['kind'], format: FileFormat) {
   const extension = FILES[format].extension
   const encoded = encodeURIComponent(name).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16))
   return `attachment; filename="wechat-${kind}.${extension}"; filename*=UTF-8''${encoded}`
@@ -153,6 +191,8 @@ export class ChatExportService implements OnApplicationShutdown {
   readonly #root: string
   #database?: DatabaseSync
   #active?: { worker: Worker; id: string }
+  readonly #annualPreviews = new Map<string, AnnualPreview>()
+  #annualCounting?: { worker: Worker; task: AnnualPreview }
   #scheduled = false
   #closed = false
 
@@ -180,10 +220,13 @@ export class ChatExportService implements OnApplicationShutdown {
         const job = JSON.parse(String(row.metadata)) as Job
         if (job.status === 'queued') continue
         const artifact = this.output(job)
-        const recovered: Job = job.status === 'running' && existsSync(artifact)
-          ? { ...job, path: artifact, status: 'completed' }
+        const present = job.format === 'folder' ? this.annualFolder(artifact) !== undefined : existsSync(artifact)
+        const recovered: Job = job.status === 'running' && present
+          ? { ...job, path: artifact, status: 'completed',
+            ...(job.format === 'folder' ? { total_count: job.count, processed_sessions: job.total_sessions, current_session: undefined } : {}) }
           : { ...job, status: job.status === 'cancelling' ? 'cancelled' : 'failed', error: '上次导出中断，可重新发起。' }
         this.save(recovered)
+        if (job.format === 'folder') this.cleanStaging(job, artifact)
         this.logStep(job, '恢复上次导出', { status: recovered.status, count: job.count })
       }
       if (prior.some(row => (JSON.parse(String(row.metadata)) as Job).status === 'queued')) this.schedule()
@@ -198,9 +241,38 @@ export class ChatExportService implements OnApplicationShutdown {
   private output(job: Job) {
     const day = job.created_at.slice(0, 10).replaceAll('-', '')
     if (!/^\d{8}$/.test(day)) throw new ReaderError(503, '导出任务日期无效')
-    const archive = job.kind === 'roster' ? 'roster.csv' : job.kind === 'chat' ? (job.format === 'html' ? 'wechat-chat.zip' : 'chat.txt')
+    const archive = job.kind === 'annual' ? (job.format === 'folder' ? 'wechat-annual' : 'wechat-annual.zip')
+      : job.kind === 'roster' ? 'roster.csv' : job.kind === 'chat' ? (job.format === 'html' ? 'wechat-chat.zip' : 'chat.txt')
       : job.format === 'html' ? 'wechat-moments.zip' : 'moments.md'
     return join(this.#root, day + '-' + jobId(job.id), archive)
+  }
+
+  private annualFolder(expected: string) {
+    try {
+      const root = realpathSync(this.#root)
+      const canonical = join(root, basename(dirname(expected)), basename(expected))
+      const index = join(canonical, '导出索引.txt')
+      if (realpathSync(expected) === canonical && statSync(canonical).isDirectory()
+          && realpathSync(index) === index && statSync(index).isFile()) return canonical
+    } catch { /* A complete index and its directory are both required. */ }
+  }
+
+  private cleanStaging(job: Job, target: string) {
+    const folder = dirname(target)
+    try {
+      const root = realpathSync(this.#root)
+      const canonical = realpathSync(folder)
+      if (!allowedChild(root, canonical) || canonical !== join(root, basename(folder))) return
+      const partial = join(canonical, basename(target) + '.partial')
+      const stat = lstatSync(partial, { throwIfNoEntry: false })
+      if (stat) rmSync(partial, { recursive: job.format === 'folder' && stat.isDirectory() && !stat.isSymbolicLink(), force: true })
+      const scratch = join(canonical, '.partial-files')
+      if (job.format !== 'folder' && existsSync(scratch) && realpathSync(scratch) === scratch) {
+        rmSync(scratch, { recursive: true, force: true })
+      }
+    } catch (error) {
+      this.logStep(job, '清理导出临时文件', { error })
+    }
   }
 
   private save(job: Job) {
@@ -211,7 +283,7 @@ export class ChatExportService implements OnApplicationShutdown {
 
   private transition(job: Job, status: Exclude<ExportStatus, 'cancelling'>) {
     this.save({ ...job, status })
-    this.logs.exportJob(job.request_id, job.id, job.kind, status, job.created_at)
+    this.logs.exportJob(job.request_id, job.id, job.kind === 'annual' ? 'chat' : job.kind, status, job.created_at)
   }
 
   private logStep(job: Job, stage: string, step: {
@@ -220,7 +292,7 @@ export class ChatExportService implements OnApplicationShutdown {
     if (!job.request_id) return
     const duration = step.durationMs ?? (step.startedAt === undefined ? undefined : performance.now() - step.startedAt)
     this.logs.lifecycle({
-      ...step, module: job.kind === 'roster' ? '名单导出' : job.kind === 'moments' ? '朋友圈导出' : '聊天导出',
+      ...step, module: job.kind === 'roster' ? '名单导出' : job.kind === 'moments' ? '朋友圈导出' : job.kind === 'annual' ? '岁末来信导出' : '聊天导出',
       event: 'export_step', stage, jobId: job.id, traceId: job.request_id,
       durationMs: duration, totalDurationMs: Math.max(duration ?? 0, Date.now() - Date.parse(job.created_at)),
     })
@@ -230,11 +302,16 @@ export class ChatExportService implements OnApplicationShutdown {
     const startedAt = performance.now()
     let moved = false
     try {
+      if (job.format === 'folder' && (!this.annualFolder(partial) || existsSync(target))) {
+        throw new ReaderError(409, '年度导出目录未准备好，请重新发起。')
+      }
       renameSync(partial, target)
       moved = true
       this.transition({ ...job, path: target, count: result.count ?? job.count,
         total_count: result.count ?? job.count, missing_media: result.missing_media ?? 0,
-        first_date: result.first_date, last_date: result.last_date }, 'completed')
+        first_date: result.first_date, last_date: result.last_date,
+        total_sessions: result.total_sessions ?? job.total_sessions, processed_sessions: result.processed_sessions ?? job.processed_sessions,
+        current_session: undefined }, 'completed')
       this.logStep(job, '发布导出文件', { startedAt, count: result.count })
     } catch (error) {
       this.logStep(job, '发布导出文件', { startedAt, error })
@@ -247,6 +324,101 @@ export class ChatExportService implements OnApplicationShutdown {
     const row = this.index().prepare('SELECT metadata, account_ref FROM jobs WHERE id=?').get(jobId(id))
     if (!row || (account !== undefined && row.account_ref !== account)) throw new ReaderError(404, '导出任务不存在')
     return JSON.parse(String(row.metadata)) as Job
+  }
+
+  annualPreview(reference: unknown, id: string) {
+    const ref = accountRef(reference)
+    this.readers.selected(ref)
+    const task = this.#annualPreviews.get(jobId(id))
+    if (!task || task.account !== ref || Date.now() - task.started >= 30 * 60_000) {
+      throw new ReaderError(404, '年度会话清单已失效，请重新统计')
+    }
+    return visiblePreview(task)
+  }
+
+  previewAnnual(body: unknown) {
+    if (!record(body)) throw new ReaderError(422, '导出参数无效')
+    if (this.#closed) throw new ReaderError(503, '服务正在退出')
+    const ref = accountRef(body.account_ref)
+    this.readers.currentUser(ref)
+    const input = { ...this.readers.workerCredentials(ref), ...annualExportScope(body), mode: 'preview' }
+    const started = Date.now()
+    const previous = this.#annualCounting
+    if (previous) {
+      previous.task.status = 'failed'
+      previous.task.error = '已按新范围重新统计'
+      this.#annualCounting = undefined
+      void previous.worker.terminate()
+    }
+    const sorted = [...this.#annualPreviews.values()].sort((a, b) => b.started - a.started)
+    for (const [index, task] of sorted.entries()) {
+      if (index >= 7 || started - task.started >= 30 * 60_000) this.#annualPreviews.delete(task.id)
+    }
+    const task: AnnualPreview = { id: randomUUID().replaceAll('-', ''), account: ref, started,
+      bounds: input.bounds, scope: input.scope, status: 'running', checked: 0, total: 0 }
+    this.#annualPreviews.set(task.id, task)
+    try {
+      const worker = new Worker(new URL('./annual-export-worker.js', import.meta.url), { workerData: input })
+      this.#annualCounting = { worker, task }
+      worker.on('message', (message: AnnualPreviewResult) => {
+        if (this.#annualCounting?.worker !== worker || task.status !== 'running') return
+        if (message.type === 'error') {
+          task.status = 'failed'
+          task.error = message.message || '统计会话失败，请核对电脑微信和工作台读取账号'
+        } else {
+          task.checked = message.checked
+          task.total = message.total
+          if (message.type === 'complete') {
+            task.sessions = message.sessions.filter(item => item.count > 0).sort((a, b) =>
+              b.count - a.count || a.name.localeCompare(b.name, 'zh-Hans') || a.id.localeCompare(b.id))
+            task.status = 'completed'
+          }
+        }
+      })
+      const failed = () => {
+        if (task.status !== 'running') return
+        task.status = 'failed'
+        task.error = '会话统计中断，请重新统计'
+      }
+      worker.on('error', failed)
+      worker.on('exit', () => {
+        if (this.#annualCounting?.worker === worker) this.#annualCounting = undefined
+        failed()
+      })
+    } catch {
+      task.status = 'failed'
+      task.error = '未能启动会话统计，请重新统计'
+    }
+    return visiblePreview(task)
+  }
+
+  createAnnual(body: unknown, traceId?: string) {
+    if (!record(body)) throw new ReaderError(422, '导出参数无效')
+    if (this.#closed) throw new ReaderError(503, '服务正在退出')
+    const ref = accountRef(body.account_ref)
+    this.readers.currentUser(ref)
+    const preview = this.annualPreview(ref, boundedText(body.preview_id, '会话清单编号', 32))
+    if (preview.status !== 'completed' || !preview.sessions) throw new ReaderError(409, '请等会话统计完再导出')
+    if (!Array.isArray(body.session_ids) || !body.session_ids.length || body.session_ids.length > preview.sessions.length) {
+      throw new ReaderError(422, '请选中需要导出的会话')
+    }
+    const selected = new Set(body.session_ids.map(id => boundedText(id, '会话 ID', 256)))
+    const sessions = preview.sessions.filter(session => selected.has(session.id))
+    if (sessions.length !== selected.size) throw new ReaderError(409, '会话与本次统计范围不一致，请重新选取')
+    if (Number(this.index().prepare(`SELECT count(*) AS n FROM jobs WHERE ${ACTIVE}`).get()?.n) >= 10) {
+      throw new ReaderError(429, '导出队列已满，请稍后再试')
+    }
+    const task = this.#annualPreviews.get(preview.id)!
+    const now = new Date(Date.now() + 8 * 3_600_000).toISOString().replace('Z', '+08:00')
+    const job: Job = {
+      id: randomUUID().replaceAll('-', ''), account_ref: ref, kind: 'annual', format: 'folder',
+      session_id: '', session_name: '岁末来信聊天文本', scope: task.scope, created_at: now, request_id: traceId,
+      status: 'queued', count: 0, total_count: null, missing_media: 0, processed_sessions: 0, total_sessions: sessions.length,
+      annual_bounds: task.bounds, annual_sessions: sessions,
+    }
+    this.transition(job, 'queued')
+    this.schedule()
+    return visibleJob(job)
   }
 
   create(kind: 'chat' | 'moments', body: unknown, traceId?: string) {
@@ -344,6 +516,7 @@ export class ChatExportService implements OnApplicationShutdown {
     const account = accountRef(reference)
     const reader = this.readers.selected(account)
     const job = this.get(id, account)
+    if (job.format === 'folder') throw new ReaderError(404, '请通过 DSH 复制导出文件夹')
     const info = FILES[job.format]
     if (!info || extension !== info.extension || job.status !== 'completed' || !job.path) {
       throw new ReaderError(404, '导出文件不可用')
@@ -358,16 +531,31 @@ export class ChatExportService implements OnApplicationShutdown {
     } catch {
       throw new ReaderError(404, '导出文件已移走或不可读取')
     }
-    let filename = job.kind === 'roster' ? job.download_name : momentsDownloadName(job, () => this.momentsOwnerName(account))
+    const range = exportDates(job) ?? '全部记录'
+    let filename = job.kind === 'annual' ? '岁末来信聊天文本-' + range + '.zip'
+      : job.kind === 'roster' ? job.download_name : momentsDownloadName(job, () => this.momentsOwnerName(account))
     if (filename === undefined) {
       const owner = validName(reader.conversation(reader.account).original_name || reader.account) || '当前账号'
       const title = validName(job.session_name) || '聊天记录'
-      const range = exportDates(job) ?? '全部记录'
       filename = `${owner}-${title}-${range}-${job.created_at.slice(0, 10)}.${info.extension}`
     }
-    res.set({ 'Content-Type': info.mime, 'Content-Disposition': filenameHeader(filename, job.kind, job.format),
+    res.set({ 'Content-Type': info.mime, 'Content-Disposition': filenameHeader(filename, job.kind === 'annual' ? 'chat' : job.kind, job.format),
       'Cache-Control': 'no-store' })
     return res.sendFile(file)
+  }
+
+  folderSource(reference: unknown, id: string) {
+    const account = accountRef(reference)
+    this.readers.selected(account)
+    const job = this.get(id, account)
+    if (job.kind !== 'annual' || job.format !== 'folder' || job.status !== 'completed' || !job.path) {
+      throw new ReaderError(404, '导出文件夹不可用')
+    }
+    const expected = this.output(job)
+    const path = job.path === expected ? this.annualFolder(expected) : undefined
+    if (!path) throw new ReaderError(404, '导出文件夹已移走或不可读取')
+    const filename = '岁末来信聊天文本-' + (exportDates(job) ?? job.created_at.slice(0, 10))
+    return { id: job.id, path, filename }
   }
 
   private momentsOwnerName(account: string) {
@@ -393,25 +581,40 @@ export class ChatExportService implements OnApplicationShutdown {
   private startNext() {
     const row = this.index().prepare("SELECT metadata FROM jobs WHERE status='queued' ORDER BY created_at,id LIMIT 1").get()
     if (!row) return
-    const job = JSON.parse(String(row.metadata)) as Job
+    let job = JSON.parse(String(row.metadata)) as Job
+    // A queued legacy task has never published a ZIP. Keep its scope and produce a folder.
+    if (job.kind === 'annual' && job.format === 'html') job = { ...job, format: 'folder' }
     const started = performance.now()
     try {
       if (job.kind === 'roster') throw new ReaderError(503, '名单导出中断，可重新发起。')
       const target = this.output(job)
       const folder = join(target, '..')
       mkdirSync(folder, { recursive: true })
-      if (!allowedChild(realpathSync(this.#root), realpathSync(folder))) throw new ReaderError(503, '导出目录无效')
+      const root = realpathSync(this.#root)
+      const canonical = realpathSync(folder)
+      if (!allowedChild(root, canonical) || (job.format === 'folder' && canonical !== join(root, basename(folder)))) {
+        throw new ReaderError(503, '导出目录无效')
+      }
       const scratch = join(folder, '.partial-files')
       const partial = target + '.partial'
       const credentials = this.readers.workerCredentials(job.account_ref)
-      const input: Omit<ChatWorkerInput, 'format'> & { format: Format; dataDir: string } = {
-        ...credentials, sessionId: job.session_id, title: job.session_name, scope: job.scope,
-        format: job.format, scratch, target: partial, dataDir: this.settings.dataDir,
-        startSeconds: job.startSeconds, endSeconds: job.endSeconds,
+      const annual = job.kind === 'annual'
+      let workerData: AnnualWorkerInput | (Omit<ChatWorkerInput, 'format'> & { format: Format })
+      if (job.kind === 'annual') {
+        this.readers.currentUser(job.account_ref)
+        if (!job.annual_bounds || !job.annual_sessions?.length) throw new ReaderError(503, '年度导出任务缺少范围，请重新发起')
+        workerData = { ...credentials, mode: 'export', bounds: job.annual_bounds, sessions: job.annual_sessions,
+          target: partial, scope: job.scope }
+      } else {
+        workerData = {
+          ...credentials, sessionId: job.session_id, title: job.session_name, scope: job.scope,
+          format: job.format, scratch, target: partial, dataDir: this.settings.dataDir,
+          startSeconds: job.startSeconds, endSeconds: job.endSeconds,
+        }
       }
       this.transition(job, 'running')
-      const script = job.kind === 'moments' ? './moments-export-worker.js' : './chat-export-worker.js'
-      const worker = new Worker(new URL(script, import.meta.url), { workerData: input })
+      const script = annual ? './annual-export-worker.js' : job.kind === 'moments' ? './moments-export-worker.js' : './chat-export-worker.js'
+      const worker = new Worker(new URL(script, import.meta.url), { workerData })
       this.#active = { worker, id: job.id }
       let result: WorkerResult | undefined
       let momentsPhase: keyof typeof MOMENTS_PHASES = 'scanning'
@@ -450,7 +653,9 @@ export class ChatExportService implements OnApplicationShutdown {
         try {
           const live = this.get(job.id)
           if (live.status === 'running') this.save({ ...live, count: message.count ?? live.count,
-            total_count: message.total_count ?? live.total_count, image_progress: message.image_progress })
+            total_count: message.total_count ?? live.total_count, image_progress: message.image_progress,
+            processed_sessions: message.processed_sessions ?? live.processed_sessions,
+            total_sessions: message.total_sessions ?? live.total_sessions, current_session: message.current_session })
         } catch (error) {
           this.logStep(job, '保存导出进度', { error })
           void worker.terminate()
@@ -472,14 +677,10 @@ export class ChatExportService implements OnApplicationShutdown {
           } else {
             this.transition({ ...live, error: result?.message || '导出任务中断，可重新发起。' }, 'failed')
           }
-          const canonical = realpathSync(folder)
-          if (allowedChild(realpathSync(this.#root), canonical) && canonical === folder) {
-            rmSync(partial, { force: true })
-            if (existsSync(scratch) && realpathSync(scratch) === scratch) rmSync(scratch, { recursive: true, force: true })
-          }
         } catch (error) {
           this.logStep(job, '结束导出与清理临时文件', { error })
         } finally {
+          this.cleanStaging(job, target)
           this.#active = undefined
           this.schedule()
         }
@@ -493,6 +694,8 @@ export class ChatExportService implements OnApplicationShutdown {
 
   async onApplicationShutdown() {
     this.#closed = true
+    if (this.#annualCounting) await this.#annualCounting.worker.terminate()
+    this.#annualPreviews.clear()
     if (this.#active) await this.#active.worker.terminate()
     this.#database?.close()
   }
@@ -514,6 +717,23 @@ export class ChatExportController {
     return this.exports.create('moments', payload, String(response.getHeader('X-Trace-ID') ?? ''))
   }
 
+  @Post('annual/preview')
+  @HttpCode(202)
+  previewAnnual(@Body() payload: unknown) {
+    return this.exports.previewAnnual(payload)
+  }
+
+  @Get('annual/preview/:id')
+  annualPreview(@Param('id') id: string, @Query('account_ref') ref: unknown) {
+    return this.exports.annualPreview(ref, id)
+  }
+
+  @Post('annual')
+  @HttpCode(202)
+  createAnnual(@Body() payload: unknown, @Res({ passthrough: true }) response: Response) {
+    return this.exports.createAnnual(payload, String(response.getHeader('X-Trace-ID') ?? ''))
+  }
+
   @Post('native-save')
   @HttpCode(200)
   async nativeSave(@Body() payload: unknown, @Headers('x-wechat-workbench-grant') grant: unknown,
@@ -525,7 +745,8 @@ export class ChatExportController {
     requireNativeSaveGrant(grant)
     if (!record(payload)) throw new ReaderError(422, '导出参数无效')
     const id = jobId(boundedText(payload.id, '导出任务 ID', 32))
-    if (this.exports.detail(payload.account_ref, id).status !== 'completed') {
+    const job = this.exports.detail(payload.account_ref, id)
+    if (job.status !== 'completed') {
       throw new ReaderError(409, '请等待导出完成再保存文件。')
     }
     const lifecycle = new AbortController()
@@ -533,7 +754,7 @@ export class ChatExportController {
     if (response.destroyed) closed()
     response.once('close', closed)
     try {
-      return await requestNativeSave(id, lifecycle.signal)
+      return await requestNativeSave(id, lifecycle.signal, job.format === 'folder')
     } finally {
       response.off('close', closed)
     }
@@ -544,6 +765,13 @@ export class ChatExportController {
 
   @Get('chat/:id')
   detail(@Param('id') id: string, @Query('account_ref') ref: unknown) { return this.exports.detail(ref, id) }
+
+  @Get('chat/:id/folder')
+  @Header('Cache-Control', 'no-store')
+  folder(@Param('id') id: string, @Query('account_ref') ref: unknown, @Headers('x-wechat-workbench-grant') grant: unknown) {
+    requireNativeSaveGrant(grant)
+    return this.exports.folderSource(ref, id)
+  }
 
   @Post('chat/:id/cancel')
   @HttpCode(200)

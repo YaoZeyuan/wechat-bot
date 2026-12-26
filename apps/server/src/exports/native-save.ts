@@ -1,10 +1,11 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { isAbsolute } from 'node:path'
 import { ReaderError, record } from '../shared/input.js'
 
 const SAVE_TIMEOUT_MS = 5 * 60_000
 const GRANT_PATTERN = /^[A-Za-z0-9_-]{32,128}$/
 
-type SaveResult = { status: 'saved' | 'cancelled' }
+type SaveResult = { status: 'saved'; path?: string } | { status: 'cancelled' }
 let pending = false
 
 export function requireNativeSaveGrant(grant: unknown) {
@@ -16,7 +17,7 @@ export function requireNativeSaveGrant(grant: unknown) {
   }
 }
 
-export function requestNativeSave(id: string, signal: AbortSignal): Promise<SaveResult> {
+export function requestNativeSave(id: string, signal: AbortSignal, folder = false): Promise<SaveResult> {
   const send = process.send?.bind(process)
   if (!send || !process.connected) throw new ReaderError(503, 'DSH 文件保存暂不可用。')
   if (pending) throw new ReaderError(409, '另一个文件正在保存，请完成后重试。')
@@ -54,15 +55,29 @@ export function requestNativeSave(id: string, signal: AbortSignal): Promise<Save
     function onResult(message: unknown) {
       if (!record(message) || message.type !== 'wechat-native-save-result' || message.requestId !== requestId) return
       switch (message.status) {
-        case 'saved':
+        case 'saved': {
+          if (!folder) {
+            finish({ status: 'saved' })
+            break
+          }
+          const path = message.path
+          if (typeof path !== 'string' || path.length > 4096 || /[\u0000-\u001f\u007f]/.test(path) || !isAbsolute(path)) {
+            finish(new ReaderError(502, 'DSH 未返回复制后的文件夹位置。'))
+            break
+          }
+          finish({ status: 'saved', path })
+          break
+        }
         case 'cancelled':
-          finish({ status: message.status })
+          finish({ status: 'cancelled' })
           break
         case 'busy':
           finish(new ReaderError(409, '另一个文件正在保存，请完成后重试。'))
           break
         case 'failed':
-          finish(new ReaderError(502, 'DSH 暂时无法保存该文件，请从文件列表重试。'))
+          finish(new ReaderError(502, folder
+            ? message.reason === 'directory-unavailable' ? '当前 DSH 版本不支持选择保存目录。' : 'DSH 暂时无法复制文件夹，请从导出记录重试。'
+            : 'DSH 暂时无法保存该文件，请从文件列表重试。'))
           break
       }
     }

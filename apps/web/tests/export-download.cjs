@@ -4,6 +4,8 @@ const path = require('node:path')
 const { test } = require('node:test')
 const ts = require('typescript')
 const vue = require('vue')
+const { parse, compileScript } = require('vue/compiler-sfc')
+const { renderToString } = require('vue/server-renderer')
 
 function load(name, deps, globals) {
   const source = readFileSync(path.join(__dirname, '../src', name + '.ts'), 'utf8')
@@ -71,22 +73,25 @@ test('DSH launch grant is removed from the address and retained only in the curr
   assert.equal(embedded.isDshWorkbench, true)
   assert.equal(embedded.hasDshFileSave, true)
   assert.equal(address.href, 'http://127.0.0.1:8000/history?session=fixture')
+  let saveResult = { status: 'saved' }
   const reload = load('dshWorkbench', {}, { URL, window, fetch: async (...request) => {
     requests.push(request)
-    return Response.json({ status: 'saved' })
+    return Response.json(saveResult)
   } })
   reload.initializeDshWorkbench()
   assert.equal(reload.isDshWorkbench, true)
   assert.equal(reload.hasDshFileSave, true)
   const id = 'b'.repeat(32)
   const account = 'a'.repeat(24)
-  assert.equal(await reload.requestDshFileSave(id, account), 'saved')
+  assert.deepEqual(await reload.requestDshFileSave(id, account), { status: 'saved' })
   const [[path, options]] = requests
   assert.equal(path, '/api/reader/exports/native-save')
   assert.equal(options.method, 'POST')
   assert.equal(options.headers['X-Wechat-Workbench-Grant'], grant)
   assert.equal(options.redirect, 'error')
   assert.deepEqual(JSON.parse(options.body), { id, account_ref: account })
+  saveResult = { status: 'saved', path: 'D:/测试导出/岁末来信' }
+  assert.deepEqual(await reload.requestDshFileSave(id, account), saveResult)
   const browser = load('dshWorkbench', {}, { URL, window: { ...window, sessionStorage: { getItem: () => null } } })
   browser.initializeDshWorkbench()
   assert.equal(browser.isDshWorkbench, false)
@@ -206,14 +211,14 @@ test('DSH manual and automatic saves for the same job share progress and allow r
   await saves.saveWorkspaceFile(id, account)
   assert.equal(calls, 1)
   assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'pending')
-  finish('cancelled')
+  finish({ status: 'cancelled' })
   await automatic
   assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'cancelled')
   const retried = saves.saveWorkspaceFile(id, account)
   assert.equal(calls, 2)
-  finish('saved')
+  finish({ status: 'saved', path: 'D:/测试导出/岁末来信' })
   await retried
-  assert.equal(saves.workspaceFileSaveProgress(id, account).status, 'saved')
+  assert.deepEqual(saves.workspaceFileSaveProgress(id, account), { status: 'saved', path: 'D:/测试导出/岁末来信' })
 })
 
 test('DSH roster submission queues a ready CSV for the current account and optional group', async () => {
@@ -235,6 +240,49 @@ test('DSH roster submission queues a ready CSV for the current account and optio
     assert.deepEqual(JSON.parse(request.body), { account_ref: account, ...(group ? { group_id: group } : {}) })
     assert.equal(api.exportDownloadUrl(job, account), '/api/reader/exports/chat/' + job.id + '/csv?account_ref=' + account)
   }
+})
+
+test('folder exports save through DSH and never expose a browser file URL', async () => {
+  const account = 'a'.repeat(24)
+  const id = 'b'.repeat(32)
+  const api = load('workspaceExports', { './api': { readerImageUrl: value => value } }, {})
+  const filename = path.join(__dirname, '../src/WorkspaceExportSave.vue')
+  const { descriptor } = parse(readFileSync(filename, 'utf8'), { filename })
+  const script = compileScript(descriptor, { id: 'native-folder-save', inlineTemplate: true })
+  const { outputText } = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+  })
+  const saves = []
+  let clicked
+  async function render(format, hasDshFileSave, progress) {
+    const exports = {}
+    const deps = { vue, './workspaceExports': api, './dshWorkbench': { hasDshFileSave },
+      './workspaceFileSave': { workspaceFileSaveProgress: () => progress, saveWorkspaceFile: (...args) => saves.push(args) } }
+    new Function('require', 'exports', 'window', outputText)(
+      key => deps[key], exports, { location: new URL('http://127.0.0.1:8000') })
+    const app = vue.createSSRApp(exports.default, { jobId: id, accountRef: account, format })
+    app.component('a-button', (_, { attrs, slots }) => {
+      clicked = attrs.onClick
+      return vue.h('button', null, slots.default())
+    })
+    return renderToString(app)
+  }
+  assert.throws(() => api.exportDownloadUrl({ id, format: 'folder' }, account), /DSH/)
+  const folder = await render('folder', true, { status: 'saved', path: 'D:/测试导出/岁末来信' })
+  assert.match(folder, /保存文件夹/)
+  assert.match(folder, /文件夹已保存到 D:\/测试导出\/岁末来信/)
+  assert.doesNotMatch(folder, /下载地址/)
+  clicked()
+  assert.deepEqual(saves, [[id, account]])
+  const noGrant = await render('folder', false)
+  assert.match(noGrant, /DSH 工作台/)
+  assert.doesNotMatch(noGrant, /下载地址/)
+  const folderError = await render('folder', true, { status: 'failed', detail: '目录不可写' })
+  assert.match(folderError, /目录不可写/)
+  assert.doesNotMatch(folderError, /下载地址/)
+  const legacy = await render('html', false)
+  assert.match(legacy, /下载地址/)
+  assert.ok(legacy.includes('/' + id + '/zip?account_ref=' + account))
 })
 
 for (const [format, kind] of [['txt', 'chat'], ['html', 'moments']]) {

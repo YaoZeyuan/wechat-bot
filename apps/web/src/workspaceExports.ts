@@ -23,18 +23,21 @@ type MomentsImageProgress = {
 
 export interface ChatExport {
   id: string
-  kind?: 'chat' | 'moments' | 'roster'
+  kind?: 'chat' | 'moments' | 'roster' | 'annual'
   session_id: string
   session_name: string
   scope: string
   created_at: string
   request_id?: string
   run_id?: string
-  format: ExportFormat | 'csv'
+  format: ExportFormat | 'csv' | 'folder'
   status: 'queued' | 'running' | 'cancelling' | 'cancelled' | 'completed' | 'failed'
   can_cancel?: boolean
   count: number
   total_count: number | null
+  processed_sessions?: number
+  total_sessions?: number
+  current_session?: string
   missing_media: number
   missing_media_unit?: 'image'
   image_progress?: MomentsImageProgress
@@ -116,7 +119,7 @@ export class ExportRequestError extends Error {
   }
 }
 
-async function exportResponse(path: string, options?: RequestInit) {
+export async function exportResponse(path: string, options?: RequestInit) {
   const response = await fetch(readerImageUrl('/api/reader/exports/' + path), options)
   if (!response.ok) {
     const failure = await response.json().catch(() => null)
@@ -157,9 +160,11 @@ export const exportFileTypes = {
   html: { suffix: 'zip', label: 'ZIP' },
   txt: { suffix: 'txt', label: 'TXT' },
   csv: { suffix: 'csv', label: 'CSV' },
+  folder: { label: 'TXT 文件夹' },
 }
 
 export function exportDownloadUrl(job: Pick<ChatExport, 'id' | 'format'>, account: string) {
+  if (job.format === 'folder') throw new Error('请在 DSH 工作台保存文件夹。')
   const query = new URLSearchParams({ account_ref: account })
   return readerImageUrl('/api/reader/exports/chat/' + encodeURIComponent(job.id) + '/' + exportFileTypes[job.format].suffix + '?' + query)
 }

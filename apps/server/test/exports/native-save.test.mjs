@@ -21,12 +21,18 @@ const fixture = `
   })
   let reads = 0
   let status = 'queued'
+  let format = 'html'
   const controller = new ChatExportController({
     detail(account, id) {
       reads++
       assert.equal(account, body.account_ref)
       assert.equal(id, body.id)
-      return { status }
+      return { status, format }
+    },
+    folderSource(account, id) {
+      assert.equal(account, body.account_ref)
+      assert.equal(id, body.id)
+      return { id, filename: '合成目录', path: process.cwd() }
     },
   })
   await assert.rejects(controller.nativeSave(body, 'd'.repeat(64), response()), { status: 403 })
@@ -48,6 +54,15 @@ const fixture = `
   assert.equal(closing.listenerCount('close'), 0)
 
   assert.deepEqual(await controller.nativeSave(body, grant, response()), { status: 'cancelled' })
+
+  format = 'folder'
+  assert.throws(() => controller.folder(body.id, body.account_ref, 'd'.repeat(64)), { status: 403 })
+  assert.deepEqual(controller.folder(body.id, body.account_ref, grant), {
+    id: body.id, filename: '合成目录', path: process.cwd(),
+  })
+  await assert.rejects(controller.nativeSave(body, grant, response()), { status: 502, message: /文件夹位置/ })
+  await assert.rejects(controller.nativeSave(body, grant, response()), { status: 502, message: /不支持选择保存目录/ })
+  assert.deepEqual(await controller.nativeSave(body, grant, response()), { status: 'saved', path: process.cwd() })
   process.send({ type: 'fixture-completed' }, () => process.disconnect())
 `
 
@@ -89,6 +104,12 @@ test('native save authorizes the request, correlates the result and cleans up br
   const retry = await message('wechat-native-save-request')
   assert.notEqual(retry.requestId, cancel.requestId)
   worker.send({ type: 'wechat-native-save-result', requestId: retry.requestId, status: 'cancelled' })
+  const badPath = await message('wechat-native-save-request')
+  worker.send({ type: 'wechat-native-save-result', requestId: badPath.requestId, status: 'saved', path: '../relative' })
+  const unsupported = await message('wechat-native-save-request')
+  worker.send({ type: 'wechat-native-save-result', requestId: unsupported.requestId, status: 'failed', reason: 'directory-unavailable' })
+  const folder = await message('wechat-native-save-request')
+  worker.send({ type: 'wechat-native-save-result', requestId: folder.requestId, status: 'saved', path: process.cwd() })
   await message('fixture-completed')
   assert.equal((await closed)[0], 0, stderr)
 })

@@ -51,7 +51,13 @@ import WorkbenchFlow from '../../.vitepress/theme/WorkbenchFlow.vue'
 
 [Agent 调试](../guide/agent)从 DSH 面板直接启动一轮运行，保留模型与工具交互轨迹，止于预览。群内自动回复可在[运行日志](../guide/group-bot#diagnosis)查看请求和入队阶段，再按任务 ID 对照[发送记录](../guide/sender#diagnosis)。
 
-## 岁末来信怎样续写 {#year-end-letter}
+## 岁末来信怎样导出聊天 {#year-end-letter}
+
+岁末来信页面用 `POST /api/reader/exports/annual/preview` 创建会话统计任务。后台线程在确认的北京时间范围内统计本人发言，返回按数量排序的清单。页面默认勾选前 50 项，用户提交 `preview_id` 和会话编号后，`ChatExportService` 将任务加入现有导出队列。读取账号引用和时间范围随任务固定。
+
+`annual-export-worker.ts` 使用 `annual-material.ts` 找到每个会话最后一条本人发言，选取主窗口，再仅从主窗口内的本人引用补查原消息。按原消息位置合并重叠窗口。工作线程边读边写独立 TXT，每 1,000 条或会话结束时刷新计数。任务完成后，DSH 用原生目录选择器取得目标位置，经宿主核对当前读取账号和导出任务后，把 TXT 文件夹复制过去。
+
+### 旧版写信流程
 
 [岁末来信](../guide/year-end-letter)从 DSH 个人面板发起。桌面扩展核对嵌入页面的来源和窗口，宿主验证本机请求及 DSH 所有者身份，通过 `src/letter-bridge.ts` 把任务指令发送给工作台服务。任务列表、笔记和信件只在这个入口提供。
 

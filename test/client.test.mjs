@@ -27,7 +27,7 @@ function find(tree, match) {
   }
 }
 
-function session(fetch, fileActions = {}) {
+function session(fetch, fileActions = {}, directoryPicker) {
   let registration
   const panels = new Map()
   const navigation = []
@@ -41,6 +41,7 @@ function session(fetch, fileActions = {}) {
   runInNewContext(client, {
     window: {
       __ModuleLoader__: { load(plugin) { registration = plugin } },
+      __DSH_DIRECTORY_PICKER__: directoryPicker,
       location: { href: 'dsh-app://app/' },
       setInterval: callback => { timers.add(callback); return callback },
       clearInterval(callback) { timers.delete(callback) },
@@ -168,6 +169,34 @@ test('an embedded export invokes native Save As while the workbench tab is close
   await turn()
   await turn()
   assert.deepEqual(saved, ['saveAs', '朋友圈.md', 'export contents', { requestId, status: 'saved' }])
+})
+
+test('annual folders use the existing native picker and report directory selections, cancellation and unsupported clients', async t => {
+  const id = 'a'.repeat(32)
+  const requestId = 'b'.repeat(32)
+  const directory = 'D:\\用户导出目录'
+  const cases = [
+    [{ pick: async () => directory }, { requestId, status: 'saved', directory }],
+    [{ pick: async () => null }, { requestId, status: 'cancelled' }],
+    [undefined, { requestId, status: 'failed', reason: 'directory-unavailable' }],
+  ]
+  for (const [picker, expected] of cases) {
+    const result = Promise.withResolvers()
+    const renderer = session(async (path, options) => {
+      if (path === '/wechat-workbench/native-save/claim') {
+        return Response.json({ request: { requestId, item: { id, title: '岁末来信', format: 'folder' } } })
+      }
+      assert.equal(path, '/wechat-workbench/native-save/result')
+      result.resolve(JSON.parse(options.body))
+      return Response.json({ ok: true })
+    }, {
+      canSaveAs: true,
+      async save() { assert.fail('目录保存不走文件下载') },
+    }, picker)
+    t.after(renderer.dispose)
+    renderer.tick()
+    assert.deepEqual(await result.promise, expected)
+  }
 })
 
 test('the same tab opens the workbench on startup and restores its settings on stop', async (t) => {

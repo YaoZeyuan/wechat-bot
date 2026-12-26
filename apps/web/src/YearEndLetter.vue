@@ -2,18 +2,17 @@
 import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { selectedReaderAccount, readerContextError, readerContextLoaded } from './readerContext'
 import { dateTime, errorText, letterStatus, requestLetter, type LetterTask } from './letterBridge'
-import LetterScope from './LetterScope.vue'
+import AnnualExport from './AnnualExport.vue'
 import LetterReading from './LetterReading.vue'
 
 const accountRef = computed(() => readerContextError.value ? undefined : selectedReaderAccount.value?.account_ref)
 const accountName = computed(() => selectedReaderAccount.value?.nickname || selectedReaderAccount.value?.wechat_id || selectedReaderAccount.value?.account)
+const view = ref<'annual' | 'archive'>('annual')
 const tasks = shallowRef<LetterTask[]>([])
 const active = ref('')
-const creating = ref(false)
 const listing = ref(false)
 const notice = ref('')
 const inProgress = computed(() => tasks.value.find(item => item.status === 'running'))
-const running = computed(() => !!inProgress.value)
 const current = computed(() => tasks.value.find(item => item.id === active.value))
 let timer: number | undefined
 let pending: AbortController | undefined
@@ -22,10 +21,10 @@ function stop() {
   pending?.abort()
   window.clearTimeout(timer)
 }
-async function refresh(selectId?: string) {
+async function refresh() {
   stop()
   const account = accountRef.value
-  if (!account) return
+  if (!account || view.value !== 'archive') return
   const controller = pending = new AbortController()
   listing.value = true
   notice.value = ''
@@ -33,44 +32,34 @@ async function refresh(selectId?: string) {
     const { items } = await requestLetter(account, 'list', {}, controller.signal)
     if (controller.signal.aborted) return
     tasks.value = items
-    if (!creating.value) active.value = selectId || current.value?.id || inProgress.value?.id || items[0]?.id || ''
+    active.value = current.value?.id || inProgress.value?.id || items[0]?.id || ''
   } catch (error) {
     if (!controller.signal.aborted) notice.value = errorText(error)
   } finally {
     if (!controller.signal.aborted) {
       listing.value = false
-      if (running.value && !notice.value) timer = window.setTimeout(() => refresh(), 3000)
+      if (inProgress.value && !notice.value) timer = window.setTimeout(() => refresh(), 3000)
     }
   }
 }
-function showProgress() {
-  if (!inProgress.value) return
-  creating.value = false
-  active.value = inProgress.value.id
-  void refresh(active.value)
-}
-function created(id: string) {
-  creating.value = false
-  active.value = id
-  void refresh(id)
-}
 watch(accountRef, () => {
+  stop()
   tasks.value = []
   active.value = notice.value = ''
-  creating.value = listing.value = false
+  listing.value = false
   void refresh()
 }, { immediate: true, flush: 'sync' })
+watch(view, () => {
+  if (view.value === 'archive') void refresh()
+  else stop()
+}, { flush: 'sync' })
 onUnmounted(stop)
 </script>
 
 <template>
   <main class="console-page letters">
     <header class="console-page-heading">
-      <div><h1>岁末来信</h1><p>从一年里说过的话、收到的回应中，写一封只给你看的信。只有本人能在本页发起写信。</p></div>
-      <a-button v-if="inProgress && (creating || current?.id !== inProgress.id)" type="primary" @click="showProgress">
-        查看写信进度
-      </a-button>
-      <a-button v-else-if="accountRef && current && !creating" :disabled="running" type="primary" @click="creating = true">写一封新信</a-button>
+      <div><h1>岁末来信</h1><p>选择一段时间和聊天会话，在本机生成便于回顾的 TXT 文件。</p></div>
     </header>
     <p v-if="readerContextError" class="message error" role="alert">{{ readerContextError }}</p>
     <p v-else-if="!readerContextLoaded" role="status">正在读取微信账号…</p>
@@ -78,22 +67,30 @@ onUnmounted(stop)
     <template v-else>
       <div class="account-summary line">
         <span>当前读取账号 <strong>{{ accountName }}</strong></span>
-        <label v-if="tasks.length" class="line">写信记录
-          <select :value="creating ? '' : active" @change="active = ($event.target as HTMLSelectElement).value; creating = !active">
-            <option v-if="creating" value="">新的一封</option>
-            <option v-for="item in tasks" :key="item.id" :value="item.id">
-              {{ item.year }} 年 · {{ item.localFallback ? '旧版来信' : letterStatus[item.status] }} · {{ dateTime(item.startedAt) }}
-            </option>
-          </select>
-        </label>
+        <nav class="line" aria-label="岁末来信视图">
+          <button class="view" type="button" :aria-pressed="view === 'annual'" @click="view = 'annual'">年度聊天导出</button>
+          <button class="view" type="button" :aria-pressed="view === 'archive'" @click="view = 'archive'">历史来信</button>
+        </nav>
       </div>
       <p v-if="selectedReaderAccount?.current_login === false" class="message warning" role="status">
-        电脑微信当前登录状态与读取账号可能不一致。请登录 {{ accountName }}，再到 <RouterLink to="/setup">账号与读取</RouterLink> 核对后继续。
+        请在电脑微信登录 {{ accountName }}，再到 <RouterLink to="/setup">账号与读取</RouterLink> 核对当前读取账号。
       </p>
-      <p v-if="notice" class="message error" role="alert">{{ notice }} <button class="link" @click="refresh()">重试</button></p>
-      <LetterReading v-if="!creating && current" :key="accountRef + current.id" :account-ref="accountRef" :task="current" @refresh="refresh()" />
-      <p v-else-if="!creating && listing" role="status">正在读取写信记录…</p>
-      <LetterScope v-else-if="!notice" :key="accountRef" :account-ref="accountRef" :busy="running" @created="created" />
+      <AnnualExport v-show="view === 'annual'" :key="accountRef" :account-ref="accountRef" />
+      <template v-if="view === 'archive'">
+        <div class="archive-intro line">
+          <span>查看既有信稿、笔记和运行轨迹。</span>
+          <label v-if="tasks.length" class="line">写信记录
+            <select v-model="active">
+              <option v-for="item in tasks" :key="item.id" :value="item.id">
+                {{ item.year }} 年 · {{ item.localFallback ? '旧版来信' : letterStatus[item.status] }} · {{ dateTime(item.startedAt) }}
+              </option>
+            </select>
+          </label>
+        </div>
+        <p v-if="notice" class="message error" role="alert">{{ notice }} <button class="link" type="button" @click="refresh">重试</button></p>
+        <LetterReading v-if="current" :key="accountRef + current.id" :account-ref="accountRef" :task="current" read-only />
+        <p v-else-if="!notice" role="status">{{ listing ? '正在读取历史来信…' : '当前账号暂无历史来信。' }}</p>
+      </template>
     </template>
   </main>
 </template>
@@ -102,6 +99,9 @@ onUnmounted(stop)
 .letters { container-type: inline-size; max-width: 1250px; overflow-wrap: anywhere; }
 .line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .account-summary { color: var(--console-muted); margin: 0 0 16px; justify-content: space-between; gap: 10px 20px; }
+.archive-intro { margin-bottom: 12px; justify-content: space-between; color: var(--console-muted); }
+.view { border: 0; background: transparent; border-radius: 6px; color: var(--console-muted); padding: 7px 10px; font: inherit; cursor: pointer; }
+.view[aria-pressed=true] { color: var(--console-accent); font-weight: 600; background: var(--console-hover); }
 strong { color: var(--console-ink); }
 select { font: inherit; max-width: 100%; min-width: 0; color: var(--console-ink); padding: 7px 10px; border-radius: 6px; border: 1px solid var(--console-border); }
 label { min-width: 0; max-width: 100%; }

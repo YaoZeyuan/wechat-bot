@@ -24,7 +24,12 @@ type Contact = {
   avatar_url: string
 }
 
-export type CursorPosition = readonly [bigint, bigint, string]
+export type CursorPosition = readonly [sequence: bigint, localId: bigint, shard: string, stamp?: bigint]
+type MessageDates = { startSeconds?: number; endSeconds?: number }
+const senderFilter = 'm.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)'
+const plainNoticeTypes = '10000,10002,570425393'
+const ambiguousNoticeTypes = '49,2415919110' // App messages and location-sharing records.
+const primaryType = '(m.local_type & 4294967295)'
 const MAX_IDLE_CONNECTIONS = 32
 const IDLE_TIMEOUT_MS = 5_000
 const idleConnections = new Map<string, IdleConnection>()
@@ -163,7 +168,7 @@ function messageLayout(columns: Set<string>, hasNames: boolean) {
   return { hasSenders, senderJoin, seq, fields }
 }
 
-function messageDates({ startSeconds, endSeconds }: { startSeconds?: number; endSeconds?: number }) {
+function messageDates({ startSeconds, endSeconds }: MessageDates) {
   const conditions: string[] = []
   const parameters: Value[] = []
   if (startSeconds !== undefined) {
@@ -194,6 +199,7 @@ function intField(field: unknown) {
 }
 
 export function comparePositions(a: CursorPosition, b: CursorPosition) {
+  if (a[3] !== undefined && b[3] !== undefined && a[3] !== b[3]) return a[3] > b[3] ? 1 : -1
   if (a[0] !== b[0]) return a[0] > b[0] ? 1 : -1
   if (a[1] !== b[1]) return a[1] > b[1] ? 1 : -1
   return a[2] === b[2] ? 0 : a[2] > b[2] ? 1 : -1
@@ -484,30 +490,51 @@ export class SqlcipherReader {
   }
 
   // Only look in the enclosing conversation. A forwarded server ID is not a global file handle.
-  localMessageId(sessionId: string, serverId: string) {
+  localMessageId(sessionId: string, serverId: string, range: MessageDates = {}) {
     if (!/^[1-9]\d{0,19}$/.test(serverId) || BigInt(serverId) >= 1n << 64n) return
     const table = 'Msg_' + createHash('md5').update(sessionId).digest('hex')
+    const { conditions, parameters } = messageDates(range)
+    conditions.unshift('m.server_id=?')
+    parameters.unshift(BigInt.asIntN(64, BigInt(serverId)))
     for (const shard of this.#messageShards(sessionId)) {
       const row = this.open('message/' + shard, db => {
         if (!tableExists(db, table)) return
         const columns = db.prepare<[], Row>('PRAGMA table_info("' + table + '")').all()
         if (!columns.some(c => c.name === 'server_id')) return
-        return db.prepare<[bigint], Row>('SELECT local_id FROM "' + table + '" WHERE server_id=? LIMIT 1')
-          .safeIntegers().get(BigInt.asIntN(64, BigInt(serverId)))
+        return db.prepare<Value[], Row>(`SELECT m.local_id FROM "${table}" m WHERE ${conditions.join(' AND ')} LIMIT 1`)
+          .safeIntegers().get(...parameters)
       })
       if (typeof row?.local_id === 'bigint') return shard.slice(0, -3) + ':' + row.local_id
     }
   }
 
-  historyCount(sessionId: string, range: { startSeconds?: number; endSeconds?: number }) {
+  historyCount(sessionId: string, range: MessageDates & { memberId?: string }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
     const { conditions, parameters } = messageDates(range)
+    const member = range.memberId
+    if (member !== undefined) {
+      conditions.push(senderFilter, `${primaryType} NOT IN (${plainNoticeTypes})`)
+      parameters.push(member)
+    }
     const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
     let count = 0
     for (const shard of this.#messageShards(sessionId)) {
-      count += this.open(`message/${shard}`, db => tableExists(db, table)
-        ? db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
-        : 0)
+      count += this.open(`message/${shard}`, db => {
+        if (!tableExists(db, table)) return 0
+        const columns = member !== undefined ? selectedColumns(db, table) : undefined
+        if (columns && (!columns.has('real_sender_id') || !selectedColumns(db, 'Name2Id').has('user_name'))) return 0
+        let total = db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
+        if (!columns || member === undefined || !total) return total
+        // Some app notices and location-sharing endings have the same primary
+        // type as ordinary user messages. Inspect just these ambiguous rows.
+        const { fields } = messageLayout(columns, false)
+        const candidates = db.prepare<Value[], Row>(`SELECT ${fields} FROM "${table}" m ${where}
+          AND ${primaryType} IN (${ambiguousNoticeTypes})`).safeIntegers(true)
+        for (const row of candidates.iterate(...parameters)) {
+          if (decodeMessage(row.message_content, null, intField(row.local_type), member).is_system_notice) total--
+        }
+        return total
+      })
     }
     return count
   }
@@ -516,6 +543,8 @@ export class SqlcipherReader {
     limit: number; offset: number; before?: CursorPosition; after?: CursorPosition; ascending?: boolean
     message?: { shard: string; localId: bigint }
     memberId?: string; startSeconds?: number; endSeconds?: number; primaryTypes?: number[]
+    orderByTime?: boolean; positions?: { start: CursorPosition; end: CursorPosition }
+    quoteBounds?: MessageDates
     // Private year-end scan only. Resolve profiles later for the selected
     // speakers and defer original quote lookup until a context is requested.
     letterScan?: { byteLimit: number; countUnknown: boolean; unknown: number }
@@ -536,7 +565,8 @@ export class SqlcipherReader {
       const rows = this.open(`message/${shard}`, db => {
         if (!tableExists(db, table)) return []
         const columns = selectedColumns(db, table)
-        const names = !!tableExists(db, 'Name2Id') && (!scan || selectedColumns(db, 'Name2Id').has('user_name'))
+        const names = !!tableExists(db, 'Name2Id') &&
+          (!(scan || options.orderByTime) || selectedColumns(db, 'Name2Id').has('user_name'))
         const { hasSenders, senderJoin, seq, fields } = messageLayout(columns, names)
         if (!scan && columns.has('server_id')) quoteShards.push({ name: shard, fields, join: senderJoin })
         // Other shards may still supply the original text of a quoted message.
@@ -546,7 +576,7 @@ export class SqlcipherReader {
           // Filtering by sender skips both incomplete name mappings and old
           // shards with no sender column. Count the gap once without reading
           // the bodies of unknown or incoming messages.
-          const filters = [...conditions, '(m.local_type & 4294967295) NOT IN (10000,10002,570425393)']
+          const filters = [...conditions, `${primaryType} NOT IN (${plainNoticeTypes})`]
           if (hasSenders) filters.push("(n.user_name IS NULL OR n.user_name='')")
           const sql = `SELECT count(*) AS count FROM "${table}" m ${senderJoin} WHERE ${filters.join(' AND ')}`
           scan.unknown += db.prepare<Value[], { count: number }>(sql).get(...parameters)!.count
@@ -557,21 +587,30 @@ export class SqlcipherReader {
           parameters.push(options.message.localId)
         }
         if (options.memberId !== undefined) {
-          conditions.push('m.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)')
+          conditions.push(senderFilter)
           parameters.push(options.memberId)
         }
         if (options.primaryTypes?.length) {
-          conditions.push(`(m.local_type & 4294967295) IN (${options.primaryTypes.map(() => '?').join(',')})`)
+          conditions.push(`${primaryType} IN (${options.primaryTypes.map(() => '?').join(',')})`)
           parameters.push(...options.primaryTypes)
         }
-        const cursor = options.after ?? options.before
-        if (cursor) {
-          const [ordering, id, lastShard] = cursor
-          // Equal sequences and local IDs in another shard are ordered by the shard name.
-          const comparison = options.after ? '>' : '<'
-          const includeTie = options.after ? stem > lastShard : stem < lastShard
-          conditions.push(`(${seq}, m.local_id) ${comparison}${includeTie ? '=' : ''} (?, ?)`)
+        const addCursor = (cursor: CursorPosition, after: boolean, inclusive = false) => {
+          const [ordering, id, lastShard, stamp] = cursor
+          // Equal positions in another shard are ordered by the shard name.
+          const includeTie = (after ? stem > lastShard : stem < lastShard) || (inclusive && stem === lastShard)
+          const comparison = (after ? '>' : '<') + (includeTie ? '=' : '')
+          if (options.orderByTime) {
+            if (stamp === undefined) throw new ReaderError(422, '时间顺序游标不完整')
+            conditions.push(`(m.create_time, ${seq}, m.local_id) ${comparison} (?, ?, ?)`)
+            parameters.push(stamp)
+          } else conditions.push(`(${seq}, m.local_id) ${comparison} (?, ?)`)
           parameters.push(ordering, id)
+        }
+        if (options.after) addCursor(options.after, true)
+        else if (options.before) addCursor(options.before, false)
+        if (options.positions) {
+          addCursor(options.positions.start, true, true)
+          addCursor(options.positions.end, false, true)
         }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
         const mediaFields = options.mediaRows ? ['packed_info_data', 'compress_content'].map((column, index) => columns.has(column)
@@ -579,7 +618,7 @@ export class SqlcipherReader {
         const sql = `
           SELECT ${fields}${mediaFields}
           FROM "${table}" m ${senderJoin} ${where}
-          ORDER BY ${seq} ${order}, m.local_id ${order} LIMIT ?
+          ORDER BY ${options.orderByTime ? `m.create_time ${order}, ` : ''}${seq} ${order}, m.local_id ${order} LIMIT ?
         `
         const bindings = [...parameters, target]
         return readBusinessSql(sql, bindings, () => {
@@ -609,7 +648,12 @@ export class SqlcipherReader {
             })),
           }))
       })
-      for (const row of rows) gathered.push({ row, position: [intField(row.sort_seq), intField(row.local_id), stem] })
+      for (const row of rows) {
+        const position: CursorPosition = options.orderByTime
+          ? [intField(row.sort_seq), intField(row.local_id), stem, intField(row.create_time)]
+          : [intField(row.sort_seq), intField(row.local_id), stem]
+        gathered.push({ row, position })
+      }
       gathered.sort((a, b) => ascending ? comparePositions(a.position, b.position) : comparePositions(b.position, a.position))
       if (gathered.length > target) gathered.length = target
     }
@@ -628,12 +672,14 @@ export class SqlcipherReader {
     options.measure?.('sender_profiles', profilesStarted)
     const decodeStarted = performance.now()
     const quotes = new Map<string, { content: unknown; sender: string } | undefined>()
+    const quoteRange = messageDates(options.quoteBounds ?? {})
+    const whereQuote = ['m.server_id=?', ...quoteRange.conditions].join(' AND ')
     const lookupQuote = (serverId: string) => {
       if (quotes.has(serverId)) return quotes.get(serverId)
       for (const shard of quoteShards) {
-        const row = this.open(`message/${shard.name}`, db => db.prepare<string[], Row>(
-          `SELECT ${shard.fields} FROM "${table}" m ${shard.join} WHERE m.server_id=? LIMIT 1`,
-        ).safeIntegers(true).get(serverId))
+        const row = this.open(`message/${shard.name}`, db => db.prepare<Value[], Row>(
+          `SELECT ${shard.fields} FROM "${table}" m ${shard.join} WHERE ${whereQuote} LIMIT 1`,
+        ).safeIntegers(true).get(serverId, ...quoteRange.parameters))
         if (row) {
           const quote = { content: row.message_content, sender: stringField(row.user_name) }
           quotes.set(serverId, quote)

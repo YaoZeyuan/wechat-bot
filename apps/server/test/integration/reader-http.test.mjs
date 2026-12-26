@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, relative, join, sep } from 'node:path'
@@ -625,6 +625,54 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.match(file.headers.get('content-disposition'), /filename\*=UTF-8''/)
     return { file, task }
   }
+
+  await t.test('V3 ranks selected-account conversations and publishes a text folder through the export queue', async () => {
+    const account_ref = selected.account_ref
+    const post = (path, body) => fetch(endpoint + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ account_ref, ...body }),
+    })
+    const queryAccount = '?account_ref=' + account_ref
+    const settle = async (url, message) => {
+      const stop = AbortSignal.timeout(15000)
+      while (!stop.aborted) {
+        const response = await fetch(endpoint + url + queryAccount)
+        const state = await response.json()
+        if (state.status === 'completed') return state
+        assert.ok(['queued', 'running'].includes(state.status), message + ' ' + JSON.stringify(state))
+        await wait(40)
+      }
+      assert.fail(message + ' took too long')
+    }
+    const previewResponse = await post('/annual/preview', { year: 2024 })
+    assert.equal(previewResponse.status, 202)
+    const { id } = await previewResponse.json()
+    const preview = await settle('/annual/preview/' + id, 'Annual rank')
+    assert.equal(preview.checked, preview.total)
+    assert.ok(preview.sessions.some(item => item.id === group && item.count > 0))
+    assert.ok(preview.sessions.every((item, index, arr) => index === 0 || item.count <= arr[index - 1].count))
+    const invalid = await post('/annual', { preview_id: id, session_ids: ['unlisted@chatroom'] })
+    assert.equal(invalid.status, 409)
+    const submit = await post('/annual', { preview_id: id, session_ids: [group] })
+    assert.equal(submit.status, 202)
+    const task = await settle('/chat/' + (await submit.json()).id, 'Annual export')
+    assert.equal(task.kind, 'annual')
+    assert.equal(task.format, 'folder')
+    assert.equal(Object.hasOwn(task, 'path'), false)
+    assert.equal(task.total_sessions, 1)
+    assert.equal(task.processed_sessions, 1)
+    assert.ok(task.count > 0)
+    assert.equal((await fetch(endpoint + '/chat/' + task.id + '/zip' + queryAccount)).status, 404)
+    assert.equal((await fetch(endpoint + '/chat/' + task.id + '/folder' + queryAccount)).status, 403)
+    const jobFolder = join(data, 'exports', task.created_at.slice(0, 10).replaceAll('-', '') + '-' + task.id)
+    assert.deepEqual(await readdir(jobFolder), ['wechat-annual'])
+    const folder = join(jobFolder, 'wechat-annual')
+    const files = await readdir(folder)
+    assert.equal(files.length, 2)
+    const text = files.find(name => name !== '导出索引.txt')
+    assert.match(text, /^C[\da-f]{14}-群聊-.*\.txt$/)
+    assert.match(await readFile(join(folder, text), 'utf8'), /第三条/)
+    assert.ok((await readFile(join(folder, '导出索引.txt'), 'utf8')).includes(text))
+  })
 
   const textExport = await exportAndDownload('chat', 'txt', 'txt')
   assert.equal(textExport.task.count, 3)

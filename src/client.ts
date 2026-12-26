@@ -294,15 +294,34 @@ wechatWorkbenchLoader.load({
               const requestId = request?.requestId
               if (typeof requestId !== 'string' || !/^[a-f0-9]{32}$/.test(requestId) || lifetime.signal.aborted) return
               let status: 'saved' | 'cancelled' | 'failed' = 'failed'
-              const item = wechatWorkbenchExport(request?.item)
-              if (item) {
+              let directory: string | undefined
+              let reason: 'directory-unavailable' | undefined
+              const source = wechatWorkbenchRecord(request?.item)
+              const item = wechatWorkbenchExport(source)
+              if (source?.format === 'folder' && typeof source.id === 'string' && /^[a-f0-9]{32}$/.test(source.id)) {
+                const picker = (window as Window & { __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> } })
+                  .__DSH_DIRECTORY_PICKER__
+                if (typeof picker?.pick !== 'function') reason = 'directory-unavailable'
+                else {
+                  savingFile = true
+                  try {
+                    const selected = await picker.pick()
+                    if (selected === null) status = 'cancelled'
+                    else if (typeof selected === 'string' && selected.length <= 4096 && selected && !/[\p{Cc}]/u.test(selected)) {
+                      directory = selected
+                      status = 'saved'
+                    }
+                  } catch { /* Report picker failures the same way as other native failures. */ }
+                  finally { savingFile = false }
+                }
+              } else if (item) {
                 try {
                   const result = await saveWorkbenchFile(item)
                   if (result.status === 'saved' || result.status === 'cancelled') status = result.status
                 } catch { /* Report a native failure to the export page. */ }
               }
-              const resultSignal = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
-              await wechatWorkbenchRequest('/native-save/result', resultSignal, { requestId, status })
+              const resultSignal = directory ? lifetime.signal : AbortSignal.any([lifetime.signal, AbortSignal.timeout(5000)])
+              await wechatWorkbenchRequest('/native-save/result', resultSignal, { requestId, status, directory, reason })
             } catch {
               // Control requests resume after the local DSH connection becomes available.
             } finally {
