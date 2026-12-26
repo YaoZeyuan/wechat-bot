@@ -7,6 +7,7 @@ export type AnnualPreview = {
   status: 'queued' | 'running' | 'completed' | 'failed'
   checked: number
   total: number
+  session_total?: number
   scope?: string
   sessions?: AnnualSession[]
   error?: string
@@ -29,6 +30,9 @@ export async function getAnnualPreview(account: string, id: string, signal: Abor
   return (await exportResponse('annual/preview/' + encodeURIComponent(id) + '?' + query, { signal })).json()
 }
 
-export async function startAnnualExport(account: string, preview: string, sessions: string[], signal: AbortSignal): Promise<ChatExport> {
-  return (await post('annual', { account_ref: account, preview_id: preview, session_ids: sessions }, signal)).json()
+export async function startAnnualExport(
+  account: string, preview: string, sessions: string[], signal: AbortSignal, time?: AnnualRange,
+): Promise<ChatExport> {
+  const scope = time === 'last365' ? { range: time } : time === undefined ? {} : { year: time }
+  return (await post('annual', { account_ref: account, preview_id: preview, session_ids: sessions, ...scope }, signal)).json()
 }

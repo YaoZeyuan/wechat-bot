@@ -59,7 +59,7 @@ onUnmounted(stop)
 <template>
   <main class="console-page letters">
     <header class="console-page-heading">
-      <div><h1>岁末来信</h1><p>选择一段时间和聊天会话，在本机生成便于回顾的 TXT 文件。</p></div>
+      <div><h1>岁末来信</h1><p>按当年发言数挑选会话，确认导出范围后在本机生成 TXT 文件。</p></div>
     </header>
     <p v-if="readerContextError" class="message error" role="alert">{{ readerContextError }}</p>
     <p v-else-if="!readerContextLoaded" role="status">正在读取微信账号…</p>
@@ -72,7 +72,7 @@ onUnmounted(stop)
           <button class="view" type="button" :aria-pressed="view === 'archive'" @click="view = 'archive'">历史来信</button>
         </nav>
       </div>
-      <p v-if="selectedReaderAccount?.current_login === false" class="message warning" role="status">
+      <p v-if="view === 'archive' && selectedReaderAccount?.current_login === false" class="message warning" role="status">
         请在电脑微信登录 {{ accountName }}，再到 <RouterLink to="/setup">账号与读取</RouterLink> 核对当前读取账号。
       </p>
       <AnnualExport v-show="view === 'annual'" :key="accountRef" :account-ref="accountRef" />

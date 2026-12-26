@@ -26,6 +26,8 @@ type Contact = {
 
 export type CursorPosition = readonly [sequence: bigint, localId: bigint, shard: string, stamp?: bigint]
 type MessageDates = { startSeconds?: number; endSeconds?: number }
+type MessageShardSources = { ordinary: string[]; business: string[]; businessSessions: string[] }
+type SenderQuery = { name: string; condition: string; parameters: Value[] }
 const senderFilter = 'm.real_sender_id IN (SELECT rowid FROM Name2Id WHERE user_name COLLATE BINARY=?)'
 const plainNoticeTypes = '10000,10002,570425393'
 const ambiguousNoticeTypes = '49,2415919110' // App messages and location-sharing records.
@@ -180,6 +182,28 @@ function messageDates({ startSeconds, endSeconds }: MessageDates) {
     parameters.push(endSeconds)
   }
   return { conditions, parameters }
+}
+
+function countMessageTable(db: Database, table: string, range: MessageDates, sender?: SenderQuery) {
+  const columns = sender && selectedColumns(db, table)
+  if (columns && !columns.has('real_sender_id')) return 0
+  const { conditions, parameters } = messageDates(range)
+  if (sender) {
+    conditions.push(sender.condition, `${primaryType} NOT IN (${plainNoticeTypes})`)
+    parameters.push(...sender.parameters)
+  }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+  let total = db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
+  if (!sender || !columns || !total) return total
+  // App notices and location-sharing endings share their primary type with some
+  // user messages. Decode only those candidate rows after the SQL count.
+  const { fields } = messageLayout(columns, false)
+  const candidates = db.prepare<Value[], Row>(`SELECT ${fields} FROM "${table}" m ${where}
+    AND ${primaryType} IN (${ambiguousNoticeTypes})`).safeIntegers(true)
+  for (const row of candidates.iterate(...parameters)) {
+    if (decodeMessage(row.message_content, null, intField(row.local_type), sender.name).is_system_notice) total--
+  }
+  return total
 }
 
 function contactFields(db: Database) {
@@ -434,23 +458,29 @@ export class SqlcipherReader {
     return [...this.contacts(ids, groupId).values()].sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
   }
 
-  #messageShards(sessionId?: string) {
+  #messageShardFiles() {
     let files: string[]
     try {
       files = readdirSync(join(this.root, 'message'))
     } catch {
       files = []
     }
-    const business = files.filter(name => /^biz_message_\d+\.db$/.test(name))
+    return {
+      business: files.filter(name => /^biz_message_\d+\.db$/.test(name)).sort(),
+      ordinary: files.filter(name => /^message_\d+\.db$/.test(name)).sort(),
+    }
+  }
+
+  #messageShards(sessionId?: string) {
+    const { ordinary, business } = this.#messageShardFiles()
     // Some service accounts have a named ID instead of gh_*. Keep the general
     // recent-message stream and ordinary chats independent of the business shards.
     if (sessionId && business.length && !sessionId.endsWith('@chatroom') &&
         (sessionId.startsWith('gh_') || this.open('contact/contact.db', db =>
           tableExists(db, 'biz_info') && db.prepare('SELECT 1 FROM biz_info WHERE username = ? LIMIT 1').get(sessionId)))) {
-      return business.sort()
+      return business
     }
-    const shards = files.filter(name => /^message_\d+\.db$/.test(name)).sort()
-    if (shards.length) return shards
+    if (ordinary.length) return ordinary
     throw new ReaderError(502, '未找到微信消息分库')
   }
 
@@ -510,33 +540,75 @@ export class SqlcipherReader {
 
   historyCount(sessionId: string, range: MessageDates & { memberId?: string }) {
     const table = `Msg_${createHash('md5').update(sessionId).digest('hex')}`
-    const { conditions, parameters } = messageDates(range)
     const member = range.memberId
-    if (member !== undefined) {
-      conditions.push(senderFilter, `${primaryType} NOT IN (${plainNoticeTypes})`)
-      parameters.push(member)
-    }
-    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''
+    const sender = member === undefined ? undefined : { name: member, condition: senderFilter, parameters: [member] }
     let count = 0
     for (const shard of this.#messageShards(sessionId)) {
       count += this.open(`message/${shard}`, db => {
-        if (!tableExists(db, table)) return 0
-        const columns = member !== undefined ? selectedColumns(db, table) : undefined
-        if (columns && (!columns.has('real_sender_id') || !selectedColumns(db, 'Name2Id').has('user_name'))) return 0
-        let total = db.prepare<Value[], { count: number }>(`SELECT count(*) AS count FROM "${table}" m ${where}`).get(...parameters)!.count
-        if (!columns || member === undefined || !total) return total
-        // Some app notices and location-sharing endings have the same primary
-        // type as ordinary user messages. Inspect just these ambiguous rows.
-        const { fields } = messageLayout(columns, false)
-        const candidates = db.prepare<Value[], Row>(`SELECT ${fields} FROM "${table}" m ${where}
-          AND ${primaryType} IN (${ambiguousNoticeTypes})`).safeIntegers(true)
-        for (const row of candidates.iterate(...parameters)) {
-          if (decodeMessage(row.message_content, null, intField(row.local_type), member).is_system_notice) total--
-        }
-        return total
+        if (!tableExists(db, table) || (sender && !selectedColumns(db, 'Name2Id').has('user_name'))) return 0
+        return countMessageTable(db, table, range, sender)
       })
     }
     return count
+  }
+
+  historyCountSources(sessionIds: readonly string[]): MessageShardSources {
+    if (!sessionIds.length) return { ordinary: [], business: [], businessSessions: [] }
+    const { ordinary, business } = this.#messageShardFiles()
+    const businessSessions = new Set<string>()
+    if (business.length) {
+      const privateIds = [...new Set(sessionIds.filter(id => !id.endsWith('@chatroom')))]
+      for (const id of privateIds) if (id.startsWith('gh_')) businessSessions.add(id)
+      const named = privateIds.filter(id => !businessSessions.has(id))
+      if (named.length) this.open('contact/contact.db', db => {
+        if (!tableExists(db, 'biz_info')) return
+        for (let i = 0; i < named.length; i += 300) {
+          const batch = named.slice(i, i + 300)
+          // Keep the same username collation as an individual history lookup.
+          const query = `WITH candidates(id) AS (VALUES ${batch.map(() => '(?)').join(',')})
+            SELECT id FROM candidates WHERE EXISTS(SELECT 1 FROM biz_info WHERE username=candidates.id)`
+          for (const row of db.prepare<string[], { id: string }>(query).iterate(...batch)) businessSessions.add(row.id)
+        }
+      })
+    }
+    const hasOrdinary = sessionIds.some(id => !businessSessions.has(id))
+    if (hasOrdinary && !ordinary.length) throw new ReaderError(502, '未找到微信消息分库')
+    return {
+      ordinary: hasOrdinary ? ordinary : [],
+      business: businessSessions.size ? business : [],
+      businessSessions: [...businessSessions],
+    }
+  }
+
+  historyCountsInShard(shard: string, sessionIds: readonly string[], range: MessageDates & { memberId: string }): Map<string, number> {
+    const counts = new Map<string, number>()
+    if (!sessionIds.length || !range.memberId) return counts
+    if (!/^(?:biz_)?message_\d+\.db$/.test(shard)) throw new ReaderError(422, '无效的消息分库名称')
+    const sessions = new Map<string, string[]>()
+    for (const id of new Set(sessionIds)) {
+      const key = createHash('md5').update(id).digest('hex')
+      const sameTable = sessions.get(key) ?? []
+      sameTable.push(id)
+      sessions.set(key, sameTable)
+    }
+    this.open(`message/${shard}`, db => {
+      if (!selectedColumns(db, 'Name2Id').has('user_name')) return
+      const senderIds = db.prepare<string[], { id: bigint }>('SELECT rowid AS id FROM Name2Id WHERE user_name COLLATE BINARY=?')
+        .safeIntegers(true).all(range.memberId).map(row => row.id)
+      if (!senderIds.length) return
+      const sender: SenderQuery = senderIds.length <= 300
+        ? { name: range.memberId, condition: `m.real_sender_id IN (${senderIds.map(() => '?').join(',')})`, parameters: senderIds }
+        : { name: range.memberId, condition: senderFilter, parameters: [range.memberId] }
+      const tables = db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table'").all()
+      for (const { name } of tables) {
+        if (!/^Msg_[a-f0-9]{32}$/i.test(name)) continue
+        const ids = sessions.get(name.slice(4).toLowerCase())
+        if (!ids) continue
+        const count = countMessageTable(db, name, range, sender)
+        if (count) for (const id of ids) counts.set(id, count)
+      }
+    })
+    return counts
   }
 
   history(sessionId: string, options: {

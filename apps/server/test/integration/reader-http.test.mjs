@@ -643,11 +643,17 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
       }
       assert.fail(message + ' took too long')
     }
-    const previewResponse = await post('/annual/preview', { year: 2024 })
+    const [previewResponse, resumedResponse] = await Promise.all([
+      post('/annual/preview', { year: 2024 }),
+      post('/annual/preview', { year: 2024 }),
+    ])
     assert.equal(previewResponse.status, 202)
     const { id } = await previewResponse.json()
+    assert.equal(resumedResponse.status, 202)
+    assert.equal((await resumedResponse.json()).id, id)
     const preview = await settle('/annual/preview/' + id, 'Annual rank')
     assert.equal(preview.checked, preview.total)
+    assert.equal(preview.session_total >= preview.sessions.length, true)
     assert.ok(preview.sessions.some(item => item.id === group && item.count > 0))
     assert.ok(preview.sessions.every((item, index, arr) => index === 0 || item.count <= arr[index - 1].count))
     const invalid = await post('/annual', { preview_id: id, session_ids: ['unlisted@chatroom'] })
@@ -672,6 +678,17 @@ test('reads a local encrypted fixture and keeps the existing MCP contract over l
     assert.match(text, /^C[\da-f]{14}-群聊-.*\.txt$/)
     assert.match(await readFile(join(folder, text), 'utf8'), /第三条/)
     assert.ok((await readFile(join(folder, '导出索引.txt'), 'utf8')).includes(text))
+
+    const otherRange = await post('/annual', { preview_id: id, session_ids: [group], year: 2023 })
+    assert.equal(otherRange.status, 202)
+    const older = await settle('/chat/' + (await otherRange.json()).id, 'Annual export in a different range')
+    assert.equal(older.scope, '北京时间 2023-01-01 至 2023-12-31')
+    assert.equal(older.count, 0)
+    const olderFolder = join(data, 'exports', older.created_at.slice(0, 10).replaceAll('-', '') + '-' + older.id, 'wechat-annual')
+    assert.deepEqual(await readdir(olderFolder), ['导出索引.txt'])
+    const olderIndex = await readFile(join(olderFolder, '导出索引.txt'), 'utf8')
+    assert.match(olderIndex, /会话排序范围[^\n]*2024-01-01 至 2024-12-31/)
+    assert.match(olderIndex, /所选时段没有可确认的本人发言/)
   })
 
   const textExport = await exportAndDownload('chat', 'txt', 'txt')

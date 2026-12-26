@@ -25,6 +25,7 @@ function fixture(t) {
   writeFileSync(manifest, JSON.stringify({ 'contact/contact.db': '0'.repeat(64) }))
   mkdirSync(join(folder.path, 'message'))
   const databases = new Map()
+  const opened = []
   const contacts = new Database(':memory:')
   databases.set('contact/contact.db', contacts)
   contacts.exec(`
@@ -40,6 +41,7 @@ function fixture(t) {
   class PlainReader extends SqlcipherReader {
     open(name, query) {
       assert.ok(databases.has(name), '测试只读取已注册的合成数据库')
+      opened.push(name)
       return query(databases.get(name))
     }
     groupNames(_db, id) {
@@ -52,21 +54,24 @@ function fixture(t) {
     folder.remove()
   })
   function shard(n, variant) {
-    const name = 'message/message_' + n + '.db'
+    const name = 'message/' + (typeof n === 'number' ? 'message_' + n + '.db' : n)
     const db = new Database(':memory:')
     writeFileSync(join(folder.path, name), '')
     databases.set(name, db)
     if (variant === 'missing-column') db.exec('CREATE TABLE Name2Id (unused TEXT)')
     else if (variant !== 'missing-table') db.exec(`CREATE TABLE Name2Id (user_name TEXT);
       INSERT INTO Name2Id VALUES ('${owner}'), ('${chat.id}'), ('guest-a'), ('guest-b'), ('guest-c'), ('FIXTURE-OWNER');`)
+    if (variant === 'duplicate-owner') db.exec(`INSERT INTO Name2Id VALUES ('${owner}');`)
     const prepared = new Map()
     return (session, row) => {
       let insert = prepared.get(session.id)
       if (!insert) {
-        const table = 'Msg_' + createHash('md5').update(session.id).digest('hex')
+        const hash = createHash('md5').update(session.id).digest('hex')
+        const table = variant === 'uppercase-table' ? 'MSG_' + hash.toUpperCase() : 'Msg_' + hash
+        const sender = variant === 'missing-sender' ? 'unused' : 'real_sender_id'
         db.exec(`CREATE TABLE ${table} (
           local_id INTEGER PRIMARY KEY, sort_seq INTEGER, create_time INTEGER, local_type INTEGER,
-          message_content TEXT, real_sender_id INTEGER, server_id INTEGER, source TEXT
+          message_content TEXT, ${sender} INTEGER, server_id INTEGER, source TEXT
         )`)
         insert = db.prepare(`INSERT INTO ${table} VALUES(?,?,?,?,?,?,?,NULL)`)
         prepared.set(session.id, insert)
@@ -75,7 +80,7 @@ function fixture(t) {
         row.sender ?? 2, row.server ?? row.id)
     }
   }
-  return { reader, shard }
+  return { reader, shard, opened }
 }
 
 function quote(text, target, summary = '原有摘要') {
@@ -123,6 +128,104 @@ test('ranking counts confirmed own media and words, excludes system notices and 
   b(group, { id: 1, time: stamp, sender: 1, text: '归属无法确认' })
   const unanswered = await exportText(reader, group)
   assert.deepEqual(unanswered, { count: 0, text: '', messages: [] })
+})
+
+test('batched counts use each eligible shard once and match independent ranking across current and old layouts', t => {
+  const { reader, shard, opened } = fixture(t)
+  const named = { id: 'named-service', name: '服务号', kind: 'private' }
+  const prefixed = { id: 'gh_service', name: '公众号', kind: 'private' }
+  const missing = { id: 'empty-friend', name: '没有发言', kind: 'private' }
+  const eligible = [chat, group, missing, named, prefixed]
+  const a = shard(0, 'duplicate-owner')
+  const b = shard(1, 'uppercase-table')
+  const empty = shard(2, 'missing-table')
+  const brokenMapping = shard(3, 'missing-column')
+  const old = shard(4, 'missing-sender')
+  const biz = shard('biz_message_0.db')
+  reader.open('contact/contact.db', db => {
+    db.exec("CREATE TABLE biz_info (username TEXT COLLATE NOCASE); INSERT INTO biz_info VALUES ('NAMED-SERVICE')")
+  })
+  const stamp = first + 1000
+  a(chat, { id: 1, time: stamp, sender: 1, type: 3 })
+  a(chat, { id: 2, time: stamp, sender: 7, ...quote('重复本人映射下的消息', '1') })
+  a(chat, { id: 3, time: stamp, sender: 7, type: 10002, text: '撤回提示' })
+  a(chat, { id: 4, time: stamp, sender: 6, text: '同字不同大小写' })
+  a(chat, { id: 5, time: bounds.end, sender: 1, text: '结束边界不纳入' })
+  a(chat, { id: 6, time: stamp, sender: 1, type: 49, text: '<msg><appmsg><type>62</type></appmsg></msg>' })
+  a(named, { id: 1, time: stamp, sender: 1, text: '业务号不能混入普通分库' })
+  b(group, { id: 1, time: bounds.start, sender: 1 })
+  b(group, { id: 2, time: stamp, sender: 1, type: 2415919110, text: '位置共享已结束' })
+  b({ id: 'other@chatroom' }, { id: 1, time: stamp, sender: 1, text: '超出候选名单' })
+  empty(chat, { id: 1, time: stamp, sender: 1 })
+  brokenMapping(group, { id: 1, time: stamp, sender: 1 })
+  old(group, { id: 1, time: stamp, sender: 1 })
+  biz(named, { id: 1, time: stamp, sender: 1 })
+  biz(prefixed, { id: 1, time: stamp, sender: 1 })
+  biz(chat, { id: 1, time: stamp, sender: 1, text: '普通账号不能混入业务分库' })
+  opened.length = 0
+  const expected = new Map(eligible.map(session => [session.id, rankAnnual(reader, session, bounds)]))
+  assert.deepEqual([...expected.values()], [2, 1, 0, 1, 1])
+  assert.equal(opened.filter(name => name.startsWith('message/')).length, 17)
+  opened.length = 0
+  const { ordinary, business, businessSessions } = reader.historyCountSources(eligible.map(session => session.id))
+  assert.deepEqual(ordinary, ['message_0.db', 'message_1.db', 'message_2.db', 'message_3.db', 'message_4.db'])
+  assert.deepEqual(business, ['biz_message_0.db'])
+  assert.deepEqual(new Set(businessSessions), new Set([named.id, prefixed.id]))
+  assert.deepEqual(opened, ['contact/contact.db'])
+  const args = { memberId: owner, startSeconds: bounds.start / 1000, endSeconds: bounds.end / 1000 }
+  const regular = eligible.filter(session => !businessSessions.includes(session.id)).map(session => session.id)
+  const partials = [
+    ...ordinary.map(name => reader.historyCountsInShard(name, [...regular, chat.id], args)),
+    ...business.map(name => reader.historyCountsInShard(name, businessSessions, args)),
+  ]
+  assert.ok(partials.every(partial => !partial.has(missing.id) && !partial.has('other@chatroom')))
+  assert.deepEqual(eligible.map(session => partials.reduce((n, part) => n + (part.get(session.id) ?? 0), 0)), [...expected.values()])
+  assert.deepEqual(opened, ['contact/contact.db', ...[...ordinary, ...business].map(name => 'message/' + name)])
+  opened.length = 0
+  assert.deepEqual(reader.historyCountSources([]), { ordinary: [], business: [], businessSessions: [] })
+  assert.deepEqual(reader.historyCountsInShard(ordinary[0], [], args), new Map())
+  assert.throws(() => reader.historyCountsInShard('../message_0.db', regular, args), { status: 422 })
+  assert.deepEqual(opened, [])
+})
+
+test('source batch accepts a business-only scope and preserves the missing ordinary shard diagnostic', t => {
+  const { reader, shard } = fixture(t)
+  shard('biz_message_7.db')
+  assert.deepEqual(reader.historyCountSources(['gh_only']), {
+    ordinary: [], business: ['biz_message_7.db'], businessSessions: ['gh_only'],
+  })
+  assert.throws(() => reader.historyCountSources(['gh_only', chat.id]), { status: 502 })
+})
+
+test('a synthetic annual shard inventory replaces per-conversation open loops', {
+  skip: !process.env.LETTER_BENCHMARK,
+}, t => {
+  const { reader, shard, opened } = fixture(t)
+  const put = Array.from({ length: 8 }, (_, index) => shard(index))
+  const sessions = Array.from({ length: 2141 }, (_, index) => ({ id: 'room-' + index + '@chatroom', kind: 'group' }))
+  const stamp = first + 24 * hour
+  for (const [index, session] of sessions.entries()) {
+    // Sparse coverage is common, while a couple of busy rooms span every shard.
+    const shards = index < 2 ? put : [put[index % put.length]]
+    for (const insert of shards) {
+      const size = index < 2 ? 3_000 : 24
+      for (let n = 1; n <= size; n++) insert(session, { id: n, time: stamp + n * 1000, sender: n % 12 === 0 ? 1 : 2 })
+    }
+  }
+  const before = performance.now()
+  const expected = sessions.map(session => rankAnnual(reader, session, bounds))
+  const priorMs = performance.now() - before
+  const priorOpen = opened.length
+  opened.length = 0
+  const batchStart = performance.now()
+  const ids = sessions.map(session => session.id)
+  const args = { memberId: owner, startSeconds: bounds.start / 1000, endSeconds: bounds.end / 1000 }
+  const counts = reader.historyCountSources(ids).ordinary.map(name => reader.historyCountsInShard(name, ids, args))
+  const batchMs = performance.now() - batchStart
+  assert.deepEqual(ids.map(id => counts.reduce((total, count) => total + (count.get(id) ?? 0), 0)), expected)
+  assert.equal(priorOpen, sessions.length * put.length)
+  assert.equal(opened.length, put.length)
+  t.diagnostic(`eligible=${sessions.length} opens=${priorOpen}→${opened.length} old=${priorMs.toFixed(1)}ms batch=${batchMs.toFixed(1)}ms`)
 })
 
 test('private windows include their exact 72-hour boundary, merge quotes once and avoid recursive or out-of-scope lookup', async t => {

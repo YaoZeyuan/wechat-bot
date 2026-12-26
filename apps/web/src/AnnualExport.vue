@@ -6,7 +6,9 @@ import type { ChatExport } from './workspaceExports'
 
 const props = defineProps<{ accountRef: string }>()
 const currentYear = Number(new Intl.DateTimeFormat('en', { timeZone: 'Asia/Shanghai', year: 'numeric' }).format())
-const range = ref<AnnualRange>(currentYear)
+const exportRange = ref<AnnualRange | 'preview'>('preview')
+const confirming = ref(false)
+const previewRequested = ref(false)
 const preview = shallowRef<AnnualPreview>()
 const selected = ref(new Set<string>())
 const search = ref('')
@@ -26,7 +28,8 @@ const matching = computed(() => {
 })
 const pages = computed(() => Math.max(1, Math.ceil(matching.value.length / pageSize)))
 const visible = computed(() => matching.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
-const pending = computed(() => !previewError.value && preview.value?.status !== 'completed' && preview.value?.status !== 'failed')
+const pending = computed(() => previewRequested.value && !previewError.value &&
+  preview.value?.status !== 'completed' && preview.value?.status !== 'failed')
 const canSubmit = computed(() => !!selected.value.size && preview.value?.status === 'completed' && !submitting.value)
 let scan: AbortController | undefined
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -46,21 +49,30 @@ function choose(id: string, checked: boolean) {
   else selected.value.delete(id)
 }
 
-async function refreshPreview() {
+function resetPreview() {
   stopPreview()
-  const controller = scan = new AbortController()
-  const { signal } = controller
-  const account = props.accountRef
+  previewRequested.value = false
   preview.value = undefined
   previewError.value = submitError.value = ''
+  confirming.value = false
+  exportRange.value = 'preview'
   search.value = ''
   onlySelected.value = false
   page.value = 0
   selected.value.clear()
+}
+
+async function refreshPreview() {
+  if (pending.value || submitting.value) return
+  resetPreview()
+  previewRequested.value = true
+  const controller = scan = new AbortController()
+  const { signal } = controller
+  const account = props.accountRef
 
   async function read(id?: string) {
     try {
-      const result = id ? await getAnnualPreview(account, id, signal) : await startAnnualPreview(account, range.value, signal)
+      const result = id ? await getAnnualPreview(account, id, signal) : await startAnnualPreview(account, currentYear, signal)
       if (signal.aborted) return
       preview.value = result
       if (result.status === 'completed') selectTop()
@@ -73,15 +85,30 @@ async function refreshPreview() {
   await read()
 }
 
+function openExport() {
+  if (!canSubmit.value) return
+  submitError.value = ''
+  exportRange.value = 'preview'
+  confirming.value = true
+}
+
+function closeExport() {
+  if (!submitting.value) confirming.value = false
+}
+
 async function submit() {
-  if (!canSubmit.value || !preview.value) return
+  if (!confirming.value || !canSubmit.value || !preview.value) return
   const controller = submission = new AbortController()
   submitting.value = true
   submitError.value = ''
   try {
     const ids = sessions.value.filter(row => selected.value.has(row.id)).map(row => row.id)
-    const result = await startAnnualExport(props.accountRef, preview.value.id, ids, controller.signal)
-    if (!controller.signal.aborted) submitted.value = result
+    const time = exportRange.value === 'preview' ? undefined : exportRange.value
+    const result = await startAnnualExport(props.accountRef, preview.value.id, ids, controller.signal, time)
+    if (!controller.signal.aborted) {
+      submitted.value = result
+      confirming.value = false
+    }
   } catch (error) {
     if (!controller.signal.aborted) submitError.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -95,33 +122,32 @@ watch(() => props.accountRef, () => {
   submission?.abort()
   submitted.value = undefined
   submitting.value = false
+  resetPreview()
 }, { flush: 'sync' })
-watch([() => props.accountRef, range], refreshPreview, { immediate: true, flush: 'sync' })
 onUnmounted(() => { stopPreview(); submission?.abort() })
 </script>
 
 <template>
   <div class="annual-layout">
     <section class="console-panel" aria-labelledby="annual-scope">
-      <div class="line">
-        <h2 id="annual-scope">选择会话</h2>
-        <select v-model="range" aria-label="导出时间范围" :disabled="submitting">
-          <option v-for="n in currentYear - 2010" :key="n" :value="currentYear - n + 1">{{ currentYear - n + 1 }} 年</option>
-          <option value="last365">最近 365 天</option>
-        </select>
-      </div>
-      <p class="muted">按北京时间统计所选范围内的本人发言。默认勾选本人发言数最多的 50 个会话。</p>
-      <p v-if="preview?.scope" class="muted">{{ preview.scope }}</p>
-      <template v-if="pending">
-        <p class="progress-label" role="status">{{ preview?.status === 'running' ? '正在统计本人发言' : '等待统计本人发言' }}
-          <span v-if="preview?.total"> · 已查 {{ format.format(preview.checked) }} / {{ format.format(preview.total) }} 个会话</span>
+      <h2 id="annual-scope">选择会话</h2>
+      <p class="muted">按 {{ currentYear }} 年本人发言数排序，默认选中前 50 个会话。</p>
+      <a-button v-if="!previewRequested" type="primary" @click="refreshPreview">统计当年发言数</a-button>
+      <template v-else-if="pending">
+        <p class="progress-label" role="status">{{ preview?.total ? '正在统计本人发言' : '正在准备会话清单' }}
+          <span v-if="preview?.total"> · {{ preview.session_total == null ? '已查' : '已扫' }}
+            {{ format.format(preview.checked) }} / {{ format.format(preview.total) }}
+            {{ preview.session_total == null ? '个会话' : '个消息分库' }}
+          </span>
+          <span v-if="preview?.session_total != null"> · {{ format.format(preview.session_total) }} 个候选会话</span>
         </p>
-        <progress v-if="preview?.total" :max="preview.total" :value="preview.checked" aria-label="统计会话进度" />
+        <progress v-if="preview?.total" :max="preview.total" :value="preview.checked"
+          :aria-label="preview.session_total == null ? '统计会话进度' : '消息分库扫描进度'" />
       </template>
       <p v-else-if="previewError" class="error" role="alert">{{ previewError }}
         <button class="link" type="button" @click="refreshPreview">重新统计</button>
       </p>
-      <p v-else-if="!sessions.length" class="muted">这段时间没有查到可导出的会话。
+      <p v-else-if="!sessions.length" class="muted">今年没有查到本人发言。
         <button class="link" type="button" @click="refreshPreview">重新统计</button>
       </p>
       <fieldset v-else :disabled="submitting">
@@ -155,13 +181,30 @@ onUnmounted(() => { stopPreview(); submission?.abort() })
           <button class="link" type="button" :disabled="page >= pages - 1" @click="page++">下一页</button>
         </div>
       </fieldset>
-      <div class="submit">
+      <div v-if="preview?.status === 'completed' && sessions.length" class="submit">
         <p class="muted">从每个会话的最后一次本人发言向前取对话，补入引用原文及上下文。本人发言数用于排序，导出的消息数以实际写入为准。</p>
-        <a-button type="primary" :loading="submitting" :disabled="!canSubmit" @click="submit">导出 TXT</a-button>
-        <p v-if="submitError" class="error" role="alert">{{ submitError }}</p>
+        <a-button type="primary" :disabled="!canSubmit" @click="openExport">导出 TXT</a-button>
       </div>
     </section>
     <AnnualExportJobs :key="accountRef" :account-ref="accountRef" :submitted="submitted" />
+    <a-modal :visible="confirming" title="确认导出 TXT" :footer="false" :mask-closable="!submitting"
+      :esc-to-close="!submitting" :closable="!submitting" :width="'min(480px, 94vw)'" @cancel="closeExport">
+      <p>已选 {{ format.format(selected.size) }} 个会话。</p>
+      <label class="line export-range">导出时间范围
+        <select v-model="exportRange" :disabled="submitting">
+          <option value="preview">本次统计的当年范围</option>
+          <option v-for="n in currentYear - 2011" :key="n" :value="currentYear - n">{{ currentYear - n }} 年</option>
+          <option value="last365">最近 365 天</option>
+        </select>
+      </label>
+      <p v-if="exportRange === 'preview' && preview?.scope" class="muted">{{ preview.scope }}</p>
+      <p v-else-if="exportRange !== 'preview'" class="muted">排序和所选会话按当年统计结果保留。导出会在新时间范围内查找对话。</p>
+      <p v-if="submitError" class="error" role="alert">{{ submitError }}</p>
+      <div class="confirm-actions">
+        <a-button :disabled="submitting" @click="closeExport">取消</a-button>
+        <a-button type="primary" :loading="submitting" :disabled="!canSubmit" @click="submit">开始导出</a-button>
+      </div>
+    </a-modal>
   </div>
 </template>
 
@@ -188,5 +231,7 @@ input[type=checkbox] { accent-color: var(--console-accent); }
 .session strong, .progress-label, .pagination { font-variant-numeric: tabular-nums; }
 .pagination { margin-top: 12px; }
 .submit { margin-top: 18px; }
+.export-range { margin-block: 12px; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
 progress { width: 100%; accent-color: var(--console-accent); }
 </style>

@@ -1,6 +1,6 @@
 import {
   Body, Controller, Get, Header, Headers, HttpCode, Inject, Injectable, Param, Post, Query, Res,
-  type OnApplicationShutdown,
+  type OnApplicationShutdown, type OnModuleInit,
 } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -13,6 +13,7 @@ import { serverSettings, type ServerSettings } from '../shared/server-settings.j
 import { boundedInt, boundedText, ReaderError, record } from '../shared/input.js'
 import type { ChatExportStep, ChatWorkerInput } from './chat-export-worker.js'
 import type { AnnualBounds, AnnualSession, AnnualWorkerInput } from './annual-export-worker.js'
+import { runAnnualPreview } from './annual-preview.js'
 import { RuntimeLogService } from '../observability/runtime-logs.js'
 import { requestNativeSave, requireNativeSaveGrant } from './native-save.js'
 
@@ -27,6 +28,7 @@ type Job = {
   image_progress?: object
   processed_sessions?: number; total_sessions?: number; current_session?: string
   annual_bounds?: AnnualBounds; annual_sessions?: AnnualSession[]
+  annual_ranking_scope?: string
 } & ({ kind: 'chat' | 'moments'; format: Format }
   | { kind: 'annual'; format: 'folder' | 'html' }
   | { kind: 'roster'; format: 'csv'; download_name: string })
@@ -112,14 +114,11 @@ export function exportScope(request: Record<string, unknown>, moments: boolean, 
 }
 
 type AnnualPreview = {
-  id: string; account: string; scope: string; bounds: AnnualBounds; started: number
+  id: string; account: string; scope: string; bounds: AnnualBounds; finished?: number
   status: 'queued' | 'running' | 'completed' | 'failed'
-  checked: number; total: number; sessions?: AnnualSession[]; error?: string
+  checked: number; total: number; session_total?: number; sessions?: AnnualSession[]; error?: string
 }
-type AnnualPreviewResult =
-  | { type: 'progress'; checked: number; total: number }
-  | { type: 'complete'; sessions: AnnualSession[]; checked: number; total: number }
-  | { type: 'error'; message?: string }
+const ANNUAL_PREVIEW_TTL = 30 * 60_000
 
 export function annualExportScope(input: Record<string, unknown>, now = Date.now()) {
   const today = DATE.format(now)
@@ -137,12 +136,12 @@ export function annualExportScope(input: Record<string, unknown>, now = Date.now
 }
 
 function visiblePreview(preview: AnnualPreview) {
-  const { id, status, checked, total, sessions, error, scope } = preview
-  return { id, status, checked, total, sessions, error, scope }
+  const { id, status, checked, total, session_total, sessions, error, scope } = preview
+  return { id, status, checked, total, session_total, sessions, error, scope }
 }
 
 function visibleJob(job: Job, owner?: () => string) {
-  const { account_ref, startSeconds, endSeconds, annual_bounds, annual_sessions, path, ...result } = job
+  const { account_ref, startSeconds, endSeconds, annual_bounds, annual_sessions, annual_ranking_scope, path, ...result } = job
   const name = owner && momentsDownloadName(job, owner)
   return { ...result, ...(path && job.format !== 'folder' ? { path } : {}),
     ...(name ? { download_name: name } : {}), can_cancel: job.status === 'queued' || job.status === 'running' }
@@ -187,12 +186,13 @@ function endOfError(error: unknown) {
 }
 
 @Injectable()
-export class ChatExportService implements OnApplicationShutdown {
+export class ChatExportService implements OnApplicationShutdown, OnModuleInit {
   readonly #root: string
   #database?: DatabaseSync
   #active?: { worker: Worker; id: string }
   readonly #annualPreviews = new Map<string, AnnualPreview>()
-  #annualCounting?: { worker: Worker; task: AnnualPreview }
+  #annualCounting?: { abort: AbortController; task: AnnualPreview; done: Promise<void> }
+  #unsubscribeAnnual?: () => void
   #scheduled = false
   #closed = false
 
@@ -202,6 +202,13 @@ export class ChatExportService implements OnApplicationShutdown {
     @Inject(RuntimeLogService) private readonly logs: RuntimeLogService,
   ) {
     this.#root = join(settings.dataDir, ROOT)
+  }
+
+  onModuleInit() {
+    this.#unsubscribeAnnual = this.readers.onSelectionChanged(() => {
+      this.stopAnnualPreview('当前读取账号已切换，请重新统计')
+      this.#annualPreviews.clear()
+    })
   }
 
   private index() {
@@ -330,10 +337,17 @@ export class ChatExportService implements OnApplicationShutdown {
     const ref = accountRef(reference)
     this.readers.selected(ref)
     const task = this.#annualPreviews.get(jobId(id))
-    if (!task || task.account !== ref || Date.now() - task.started >= 30 * 60_000) {
+    if (!task || task.account !== ref || (task.finished !== undefined && Date.now() - task.finished >= ANNUAL_PREVIEW_TTL)) {
       throw new ReaderError(404, '年度会话清单已失效，请重新统计')
     }
     return visiblePreview(task)
+  }
+
+  private stopAnnualPreview(error: string) {
+    const running = this.#annualCounting
+    if (!running || running.task.finished !== undefined) return
+    Object.assign(running.task, { status: 'failed', error, finished: Date.now() })
+    running.abort.abort()
   }
 
   previewAnnual(body: unknown) {
@@ -341,54 +355,41 @@ export class ChatExportService implements OnApplicationShutdown {
     if (this.#closed) throw new ReaderError(503, '服务正在退出')
     const ref = accountRef(body.account_ref)
     this.readers.currentUser(ref)
-    const input = { ...this.readers.workerCredentials(ref), ...annualExportScope(body), mode: 'preview' }
-    const started = Date.now()
+    const { bounds, scope } = annualExportScope(body)
     const previous = this.#annualCounting
-    if (previous) {
-      previous.task.status = 'failed'
-      previous.task.error = '已按新范围重新统计'
-      this.#annualCounting = undefined
-      void previous.worker.terminate()
+    if (previous && previous.task.finished === undefined && previous.task.account === ref && previous.task.scope === scope) {
+      return visiblePreview(previous.task)
     }
-    const sorted = [...this.#annualPreviews.values()].sort((a, b) => b.started - a.started)
-    for (const [index, task] of sorted.entries()) {
-      if (index >= 7 || started - task.started >= 30 * 60_000) this.#annualPreviews.delete(task.id)
-    }
-    const task: AnnualPreview = { id: randomUUID().replaceAll('-', ''), account: ref, started,
-      bounds: input.bounds, scope: input.scope, status: 'running', checked: 0, total: 0 }
-    this.#annualPreviews.set(task.id, task)
-    try {
-      const worker = new Worker(new URL('./annual-export-worker.js', import.meta.url), { workerData: input })
-      this.#annualCounting = { worker, task }
-      worker.on('message', (message: AnnualPreviewResult) => {
-        if (this.#annualCounting?.worker !== worker || task.status !== 'running') return
-        if (message.type === 'error') {
-          task.status = 'failed'
-          task.error = message.message || '统计会话失败，请核对电脑微信和工作台读取账号'
-        } else {
-          task.checked = message.checked
-          task.total = message.total
-          if (message.type === 'complete') {
-            task.sessions = message.sessions.filter(item => item.count > 0).sort((a, b) =>
-              b.count - a.count || a.name.localeCompare(b.name, 'zh-Hans') || a.id.localeCompare(b.id))
-            task.status = 'completed'
-          }
-        }
-      })
-      const failed = () => {
-        if (task.status !== 'running') return
-        task.status = 'failed'
-        task.error = '会话统计中断，请重新统计'
+    const credentials = this.readers.workerCredentials(ref)
+    const started = Date.now()
+    this.stopAnnualPreview('已按新范围重新统计')
+    const recent = [...this.#annualPreviews.values()].reverse()
+    for (const [index, task] of recent.entries()) {
+      if (index >= 7 || (task.finished !== undefined && started - task.finished >= ANNUAL_PREVIEW_TTL)) {
+        this.#annualPreviews.delete(task.id)
       }
-      worker.on('error', failed)
-      worker.on('exit', () => {
-        if (this.#annualCounting?.worker === worker) this.#annualCounting = undefined
-        failed()
-      })
-    } catch {
-      task.status = 'failed'
-      task.error = '未能启动会话统计，请重新统计'
     }
+    const task: AnnualPreview = { id: randomUUID().replaceAll('-', ''), account: ref,
+      bounds, scope, status: previous ? 'queued' : 'running', checked: 0, total: 0 }
+    this.#annualPreviews.set(task.id, task)
+    const abort = new AbortController()
+    const done = (previous?.done ?? Promise.resolve()).then(async () => {
+      abort.signal.throwIfAborted()
+      task.status = 'running'
+      const result = await runAnnualPreview(credentials, bounds, progress => {
+        if (!abort.signal.aborted) Object.assign(task, progress)
+      }, abort.signal)
+      abort.signal.throwIfAborted()
+      Object.assign(task, result, { status: 'completed', finished: Date.now() })
+    }).catch((error: unknown) => {
+      if (abort.signal.aborted) return
+      task.status = 'failed'
+      task.error = error instanceof ReaderError ? error.message : '会话统计中断，请重新统计'
+      task.finished = Date.now()
+    }).finally(() => {
+      if (this.#annualCounting?.task === task) this.#annualCounting = undefined
+    })
+    this.#annualCounting = { abort, task, done }
     return visiblePreview(task)
   }
 
@@ -409,12 +410,14 @@ export class ChatExportService implements OnApplicationShutdown {
       throw new ReaderError(429, '导出队列已满，请稍后再试')
     }
     const task = this.#annualPreviews.get(preview.id)!
+    const range = body.year != null || body.range != null ? annualExportScope(body) : task
     const now = new Date(Date.now() + 8 * 3_600_000).toISOString().replace('Z', '+08:00')
     const job: Job = {
       id: randomUUID().replaceAll('-', ''), account_ref: ref, kind: 'annual', format: 'folder',
-      session_id: '', session_name: '岁末来信聊天文本', scope: task.scope, created_at: now, request_id: traceId,
+      session_id: '', session_name: '岁末来信聊天文本', scope: range.scope, created_at: now, request_id: traceId,
       status: 'queued', count: 0, total_count: null, missing_media: 0, processed_sessions: 0, total_sessions: sessions.length,
-      annual_bounds: task.bounds, annual_sessions: sessions,
+      annual_bounds: range.bounds, annual_sessions: sessions,
+      ...(range.scope !== task.scope ? { annual_ranking_scope: task.scope } : {}),
     }
     this.transition(job, 'queued')
     this.schedule()
@@ -604,7 +607,7 @@ export class ChatExportService implements OnApplicationShutdown {
         this.readers.currentUser(job.account_ref)
         if (!job.annual_bounds || !job.annual_sessions?.length) throw new ReaderError(503, '年度导出任务缺少范围，请重新发起')
         workerData = { ...credentials, mode: 'export', bounds: job.annual_bounds, sessions: job.annual_sessions,
-          target: partial, scope: job.scope }
+          target: partial, scope: job.scope, rankingScope: job.annual_ranking_scope }
       } else {
         workerData = {
           ...credentials, sessionId: job.session_id, title: job.session_name, scope: job.scope,
@@ -694,7 +697,10 @@ export class ChatExportService implements OnApplicationShutdown {
 
   async onApplicationShutdown() {
     this.#closed = true
-    if (this.#annualCounting) await this.#annualCounting.worker.terminate()
+    this.#unsubscribeAnnual?.()
+    const counting = this.#annualCounting
+    counting?.abort.abort()
+    await counting?.done
     this.#annualPreviews.clear()
     if (this.#active) await this.#active.worker.terminate()
     this.#database?.close()

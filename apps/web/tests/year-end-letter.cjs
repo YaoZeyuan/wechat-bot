@@ -370,15 +370,19 @@ test('annual export submits the exact preview and selected session list to the l
   await api.startAnnualPreview(account, 'last365', signal)
   await api.getAnnualPreview(account, id, signal)
   await api.startAnnualExport(account, id, ['alice', 'example@chatroom'], signal)
+  await api.startAnnualExport(account, id, ['alice'], signal, 2025)
+  await api.startAnnualExport(account, id, ['alice'], signal, 'last365')
   assert.deepEqual(calls.map(({ url, options }) => [url, options.method, options.body && JSON.parse(options.body), options.signal]), [
     ['annual/preview', 'POST', { account_ref: account, year: 2026 }, signal],
     ['annual/preview', 'POST', { account_ref: account, range: 'last365' }, signal],
     ['annual/preview/' + id + '?account_ref=' + account, undefined, undefined, signal],
     ['annual', 'POST', { account_ref: account, preview_id: id, session_ids: ['alice', 'example@chatroom'] }, signal],
+    ['annual', 'POST', { account_ref: account, preview_id: id, session_ids: ['alice'], year: 2025 }, signal],
+    ['annual', 'POST', { account_ref: account, preview_id: id, session_ids: ['alice'], range: 'last365' }, signal],
   ])
 })
 
-test('annual session ranking defaults to the first 50 and keeps selections across filtering and pages until range changes', async t => {
+test('annual ranking and top 50 stay independent of the export confirmation range', async t => {
   const scans = []
   const exports = []
   const sessions = Array.from({ length: 63 }, (_, i) => ({
@@ -390,7 +394,14 @@ test('annual session ranking defaults to the first 50 and keeps selections acros
     startAnnualExport: async (...args) => { exports.push(args); return { id: 'finished' } },
   }
   const page = component(t, 'AnnualExport.vue', props, undefined,
-    '{currentYear,range,preview,search,onlySelected,page,visible,selected,selectTop,choose,submit,submitted}', { './annualExport': stub })
+    '{currentYear,exportRange,confirming,preview,search,onlySelected,page,visible,selected,selectTop,choose,openExport,closeExport,submit,submitted,refreshPreview,pending}',
+    { './annualExport': stub })
+  await tick()
+  assert.equal(scans.length, 0)
+  assert.equal(page.pending.value, false)
+  void page.refreshPreview()
+  void page.refreshPreview()
+  assert.equal(scans.length, 1)
   assert.equal(scans[0].range, page.currentYear)
   scans[0].resolve({ id, status: 'completed', sessions })
   await tick()
@@ -405,35 +416,55 @@ test('annual session ranking defaults to the first 50 and keeps selections acros
   page.onlySelected.value = true
   assert.ok(!page.visible.value.some(item => item.id === 'sample-2'))
   assert.equal(page.selected.value.has('sample-50'), true)
+  assert.equal(page.confirming.value, false)
+  await page.submit()
+  assert.equal(exports.length, 0)
+  page.openExport()
+  assert.equal(page.exportRange.value, 'preview')
+  page.exportRange.value = page.currentYear - 1
+  page.closeExport()
+  assert.equal(page.confirming.value, false)
+  assert.equal(exports.length, 0)
+  page.openExport()
+  assert.equal(page.exportRange.value, 'preview')
+  page.exportRange.value = 'last365'
   await page.submit()
   const scope = sessions.slice(0, 51).filter(item => item.id !== 'sample-2').map(item => item.id)
   assert.deepEqual(exports[0].slice(0, 3), [account, id, scope])
+  assert.equal(exports[0][4], 'last365')
+  assert.equal(page.confirming.value, false)
+  assert.equal(scans.length, 1)
   assert.equal(page.submitted.value.id, 'finished')
   page.selectTop()
   assert.equal(page.selected.value.has('sample-50'), false)
   assert.equal(page.selected.value.has('sample-2'), true)
-  page.range.value = page.currentYear - 1
+  void page.refreshPreview()
   assert.equal(page.selected.value.size, 0)
   assert.equal(page.search.value, '')
   assert.equal(page.onlySelected.value, false)
-  page.range.value = 'last365'
+  assert.equal(scans[1].range, page.currentYear)
+  props.accountRef = 'c'.repeat(24)
   assert.equal(scans[1].signal.aborted, true)
-  scans[2].resolve({ status: 'completed', id: 'last', sessions: sessions.slice(-2) })
+  assert.equal(scans.length, 2)
+  assert.equal(page.pending.value, false)
+  assert.equal(page.submitted.value, undefined)
+  assert.equal(page.selected.value.size, 0)
   scans[1].resolve({ status: 'completed', id: 'stale', sessions })
+  await tick()
+  assert.equal(page.preview.value, undefined)
+  void page.refreshPreview()
+  assert.equal(scans[2].account, props.accountRef)
+  assert.equal(scans[2].range, page.currentYear)
+  scans[2].resolve({ status: 'completed', id: 'last', sessions: sessions.slice(-2) })
   await tick()
   assert.equal(page.preview.value.id, 'last')
   assert.equal(page.selected.value.size, 2)
-  props.accountRef = 'c'.repeat(24)
-  assert.equal(scans[2].signal.aborted, true)
-  assert.equal(scans[3].account, props.accountRef)
-  assert.equal(page.submitted.value, undefined)
-  assert.equal(page.selected.value.size, 0)
 })
 
 test('the annual preview polls while counting, preserves the status and defaults after the final page', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const responses = [{ id, status: 'running', checked: 3, total: 51 }, {
-    id, status: 'completed', checked: 51, total: 51,
+  const responses = [{ id, status: 'running', checked: 3, total: 5, session_total: 51 }, {
+    id, status: 'completed', checked: 5, total: 5, session_total: 51,
     sessions: [{ id: 'room', name: '测试群', kind: 'group', count: 3 }],
   }]
   const requests = []
@@ -442,14 +473,19 @@ test('the annual preview polls while counting, preserves the status and defaults
     getAnnualPreview: async (...args) => { requests.push(args); return responses.shift() },
   }
   const page = component(t, 'AnnualExport.vue', { accountRef: account }, undefined,
-    '{preview,pending,canSubmit,selected}', { './annualExport': stub })
-  await tick()
+    '{preview,pending,canSubmit,selected,refreshPreview}', { './annualExport': stub })
+  t.mock.timers.tick(1000)
+  assert.equal(page.pending.value, false)
+  assert.equal(requests.length, 0)
+  await page.refreshPreview()
   assert.equal(page.pending.value, true)
   assert.equal(page.canSubmit.value, false)
   t.mock.timers.tick(1000)
   await tick()
   assert.deepEqual(requests[0].slice(0, 2), [account, id])
   assert.equal(page.preview.value.checked, 3)
+  assert.equal(page.preview.value.total, 5)
+  assert.equal(page.preview.value.session_total, 51)
   assert.equal(page.canSubmit.value, false)
   t.mock.timers.tick(1000)
   await tick()

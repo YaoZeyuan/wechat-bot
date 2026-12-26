@@ -5,31 +5,9 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { ChatExportService } from '../../dist/exports/chat-exports.js'
-import { exportAnnual, previewAnnual } from '../../dist/exports/annual-export-worker.js'
+import { exportAnnual } from '../../dist/exports/annual-export-worker.js'
 
 const bounds = { start: Date.UTC(2026, 0, 1), end: Date.UTC(2027, 0, 1) }
-
-test('annual preview checks eligible conversations and sorts by own messages then name and ID', () => {
-  const items = [
-    { id: 'owner', name: '本人', kind: 'private' },
-    { id: 'beta', name: '同名', kind: 'private' },
-    { id: 'first@chatroom', name: '群聊', kind: 'group' },
-    { id: 'alpha', name: '同名', kind: 'private' },
-    { id: 'nothing', name: '范围之外', kind: 'private' },
-  ]
-  const reader = { ownerUsername: () => 'owner', conversations: () => ({ items, has_more: false }) }
-  const progress = []
-  const { sessions, checked, total } = previewAnnual(reader, bounds, v => progress.push(v), (source, session, scope) => {
-    assert.equal(source, reader)
-    assert.equal(scope, bounds)
-    assert.notEqual(session.id, 'owner')
-    return { beta: 2, 'first@chatroom': 6, alpha: 2, nothing: 0 }[session.id]
-  })
-  assert.deepEqual(progress.map(event => event.checked), [0, 1, 2, 3, 4])
-  assert.equal(total, 4)
-  assert.equal(checked, 4)
-  assert.deepEqual(sessions.map(({ id, count }) => [id, count]), [['first@chatroom', 6], ['alpha', 2], ['beta', 2]])
-})
 
 test('annual folder holds one UTF-8 TXT per written conversation, with cross-file progress and skipped entries', async t => {
   const root = await mkdtemp(join(tmpdir(), 'wechat-annual-fixture-'))
@@ -41,7 +19,7 @@ test('annual folder holds one UTF-8 TXT per written conversation, with cross-fil
     { id: 'empty_fixture_id@chatroom', name: '没有锚点', kind: 'group', count: 2 },
   ]
   const input = { account: 'authorized-account-fixture', mode: 'export', bounds, sessions,
-    target, scope: '2026 年 · 合成资料' }
+    target, scope: '2026 年 · 合成资料', rankingScope: '2025 年 · 排序' }
   const progress = []
   async function* rows(_reader, session, window) {
     assert.equal(window, bounds)
@@ -63,6 +41,8 @@ test('annual folder holds one UTF-8 TXT per written conversation, with cross-fil
   const index = entries.get('导出索引.txt')
   assert.match(index, /所选时段没有可确认的本人发言/)
   assert.match(index, /共 1100 条消息/)
+  assert.match(index, /会话排序范围 · 2025 年 · 排序/)
+  assert.match(index, /统计范围内本人 30 条 · 导出 600 条/)
   assert.doesNotMatch(index, /fixture_id|authorized-account/)
   entries.delete('导出索引.txt')
   for (const [name, content] of entries) {
